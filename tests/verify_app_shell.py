@@ -329,19 +329,23 @@ def browser_contract():
                 # box and font the page really uses. 2026-11-29: the 360px box left 278px, under
                 # the German and French text and ~10px over English (GitHub's runner clipped
                 # even that); the box is 440px now. A failure reports every deciding number.
+                # Room comes from the border box, not clientWidth: Google Chrome 157 (CI's
+                # browser) reports an input's clientWidth WITHOUT its padding, Playwright's
+                # Chromium with it, so subtracting the padding from clientWidth counted it twice.
                 fit = page.locator("#topsearch-q").evaluate(
                     """(e, texts) => {
                     const s = getComputedStyle(e), c = """
                     """document.createElement('canvas').getContext('2d');
                     c.font = s.font;
                     const w = el => el ? Math.round(el.getBoundingClientRect().width) : null;
-                    const room = e.clientWidth - parseFloat(s.paddingLeft) """
-                    """- parseFloat(s.paddingRight);
+                    const px = k => parseFloat(s[k]);
+                    const room = e.getBoundingClientRect().width - px('borderLeftWidth') """
+                    """- px('borderRightWidth') - px('paddingLeft') - px('paddingRight');
                     const widths = Object.fromEntries(Object.entries(texts).map(
                         ([lang, t]) => [lang, Math.round(c.measureText(t).width * 10) / 10]));
                     const widest = Math.max(...Object.values(widths));
                     return {ok: widest <= room * 0.95, widest, room, widths,
-                        clientWidth: e.clientWidth, font: s.font,
+                        box: w(e), clientWidth: e.clientWidth, font: s.font,
                         form: w(e.form), actions: w(document.querySelector('.topactions')),
                         crumbs: w(document.querySelector('.crumbs')),
                         inner: window.innerWidth, dpr: window.devicePixelRatio};
