@@ -137,6 +137,17 @@ def nav_contract():
     print(f"  Navigation href, label, active-match parity: {cases} role/flag/locale renders")
 
 
+def _search_placeholders() -> dict:
+    """lang -> the top search placeholder, from every UI catalog in app/i18n."""
+    out = {}
+    for path in sorted((ROOT / "app" / "i18n").glob("*.json")):
+        text = json.loads(path.read_bytes()).get("chrome", {}).get("search_placeholder")
+        if text:
+            out[path.stem] = text
+    assert {"en", "de", "fr", "es"} <= set(out), sorted(out)
+    return out
+
+
 def launch_chrome(pw):
     from playwright.sync_api import Error
 
@@ -314,15 +325,30 @@ def browser_contract():
                     """async () => { await document.fonts.ready;
                     return document.fonts.check('16px "Public Sans"'); }"""
                 ), "Public Sans did not load"
-                assert page.locator("#topsearch-q").evaluate(
-                    """e => {
+                # Every UI language's placeholder must fit at 1440 with room to spare, in the
+                # box and font the page really uses. 2026-11-29: the 360px box left 278px, under
+                # the German and French text and ~10px over English (GitHub's runner clipped
+                # even that); the box is 440px now. A failure reports every deciding number.
+                fit = page.locator("#topsearch-q").evaluate(
+                    """(e, texts) => {
                     const s = getComputedStyle(e), c = """
                     """document.createElement('canvas').getContext('2d');
                     c.font = s.font;
-                    return c.measureText(e.placeholder).width <= e.clientWidth """
-                    """- parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
-                }"""
-                ), "Search placeholder clips at 1440"
+                    const w = el => el ? Math.round(el.getBoundingClientRect().width) : null;
+                    const room = e.clientWidth - parseFloat(s.paddingLeft) """
+                    """- parseFloat(s.paddingRight);
+                    const widths = Object.fromEntries(Object.entries(texts).map(
+                        ([lang, t]) => [lang, Math.round(c.measureText(t).width * 10) / 10]));
+                    const widest = Math.max(...Object.values(widths));
+                    return {ok: widest <= room * 0.95, widest, room, widths,
+                        clientWidth: e.clientWidth, font: s.font,
+                        form: w(e.form), actions: w(document.querySelector('.topactions')),
+                        crumbs: w(document.querySelector('.crumbs')),
+                        inner: window.innerWidth, dpr: window.devicePixelRatio};
+                }""",
+                    _search_placeholders(),
+                )
+                assert fit["ok"], f"Search placeholder clips at 1440 (5% margin): {fit}"
         # Disclosure Enter/Space and rail retain every link and name.
         disclosure = page.locator('[data-nav-key="language-assets"] .nav-disclosure')
         disclosure.focus()

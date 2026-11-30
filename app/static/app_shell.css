@@ -16,10 +16,17 @@
 .sidebar.editing .nav-disclosure { pointer-events: none; }
 .sidebar .newbtn { background: var(--panel); color: var(--text); border: 1px solid var(--input-border); min-height: 36px; padding: 7px 10px; }
 .topbar2 { gap: 16px; }
-.topbar2 .crumbs { flex: 1; min-width: 0; font-family: var(--font-body); font-size: .8125rem; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
+/* min-width (was 0): with a wide saved sidebar and a long user label the crumbs used to reach
+   0px and wrap one letter per line, making the sticky top bar 100-980px tall. The floor makes
+   the search box shrink first instead (its placeholder ends in an ellipsis). */
+.topbar2 .crumbs { flex: 1; min-width: min(9rem, 30%); font-family: var(--font-body); font-size: .8125rem; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
 .crumbs a { color: inherit; }
-.topsearch-form { position: relative; order: 1; flex: 0 1 360px; min-width: 100px; margin: 0; }
-.topbar2 .topsearch { border-radius: var(--radius-sm) !important; padding: 8px 68px 8px 12px !important; }
+/* 440px (was 360): the box keeps 68px on the right for the Ctrl+K hint, so 360 left 278px for
+   the placeholder, under the German (302px) and French (292px) text and only ~10px over the
+   English one (268px); GitHub's Linux runner clipped even English. Where the box must shrink,
+   the placeholder ends in an ellipsis instead of being cut mid-letter. */
+.topsearch-form { position: relative; order: 1; flex: 0 1 440px; min-width: 100px; margin: 0; }
+.topbar2 .topsearch { border-radius: var(--radius-sm) !important; padding: 8px 68px 8px 12px !important; text-overflow: ellipsis; }
 .search-hint { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--muted); border: 1px solid var(--input-border); border-radius: 4px; padding: 1px 4px; font-size: .6875rem; pointer-events: none; }
 .topactions { order: 2; margin-left: 0; gap: 8px; }
 .usermenu > summary { border-radius: var(--radius-sm); min-height: 36px; }
