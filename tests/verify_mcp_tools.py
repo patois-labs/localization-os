@@ -2735,6 +2735,28 @@ def check_install_admin() -> None:
                 resolved = httpx.URL("http://x" + sent_path).path
                 assert resolved.startswith("/api/admin/providers/"), (act, resolved)
                 assert resolved != "/api/customers/1/archive", (act, resolved)
+            # quote() leaves dots alone, so a BARE "..",
+            # "." or "" was still one "segment" that httpx removes or collapses, and the
+            # request reached the parent route. _seg() refuses them before anything is
+            # sent: a ToolError, and the _call seam is never reached.
+            for act in ("clear_provider_key", "show_provider_key"):
+                for dots in ("..", ".", ""):
+                    captured.clear()
+                    try:
+                        call("manage_install", action=act, provider=dots)
+                    except mcp_server.ToolError:
+                        pass
+                    else:
+                        raise AssertionError(f"{act}: provider={dots!r} was not refused")
+                    assert captured == [], (act, dots, captured)
+            assert mcp_server._seg("en-US") == "en-US"
+            assert mcp_server._seg("a/b") == "a%2Fb"
+            for dots in ("..", ".", ""):
+                try:
+                    mcp_server._seg(dots)
+                except mcp_server.ToolError:
+                    continue
+                raise AssertionError(f"_seg({dots!r}) was not refused")
         finally:
             mcp_server._call = real_call
         print(

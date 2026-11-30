@@ -1379,10 +1379,20 @@ def _seg(value) -> str:
     can only ever be one path segment. Without it, `card="../../etc/passwd"` is
     normalised by httpx into a request for a completely different path - the tool
     would then report on whatever that path happened to answer. Ids go through
-    int() and need no quoting; anything free-text goes through here."""
+    int() and need no quoting; anything free-text goes through here.
+
+    quote() leaves dots alone, so a BARE "..", "." or "" would still be removed or
+    collapsed by httpx and the request would reach the parent route: those are
+    refused before anything is sent."""
     from urllib.parse import quote
 
-    return quote(str(value), safe="")
+    text = str(value)
+    if text in ("", ".", ".."):
+        raise ToolError(
+            f"{text!r} is not a valid value here: a name in a URL path must not be empty, "
+            "'.' or '..'. Nothing was sent."
+        )
+    return quote(text, safe="")
 
 
 def _clean_locales(targets) -> list[str]:

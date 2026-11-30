@@ -13,6 +13,8 @@ from app import config
 from app.filters import zip_guard
 from app.filters.base import InputLimitError
 
+#: How much of a part the guard hands libxml at a time: a refusal stops within one block.
+_FEED_BLOCK = 64 * 1024
 _SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
@@ -55,7 +57,17 @@ def _parse(zf, path, label, start, end=lambda name: None, characters=lambda text
                 huge_tree=False,
                 encoding=encoding,
             )
-            etree.parse(member, parser)
+            # Fed in 64 KiB blocks, not etree.parse(member): when a Target callback raises
+            # (a limit reached), libxml2 2.14 (the Linux wheels, so production) keeps
+            # tokenising the stream for a long while before lxml re-raises, so a refusal
+            # cost grew with the attacker's file. feed() returns after each block and
+            # re-raises at once, on every libxml version.
+            while True:
+                block = member.read(_FEED_BLOCK)
+                if not block:
+                    break
+                parser.feed(block)
+            parser.close()
     except InputLimitError:
         raise
     except Exception as exc:
