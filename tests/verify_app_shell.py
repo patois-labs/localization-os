@@ -307,6 +307,13 @@ def browser_contract():
             if name == "project":
                 assert page.locator(".crumbs").inner_text().strip() == "Workspace / Projects"
             if name == "dashboard":
+                # Public Sans is a webfont with font-display: swap: on a slow runner (GitHub CI)
+                # the fallback face was measured before it arrived and the check failed there
+                # only. Wait for the fonts, and require Public Sans itself, not a fallback.
+                assert page.evaluate(
+                    """async () => { await document.fonts.ready;
+                    return document.fonts.check('16px "Public Sans"'); }"""
+                ), "Public Sans did not load"
                 assert page.locator("#topsearch-q").evaluate(
                     """e => {
                     const s = getComputedStyle(e), c = """
