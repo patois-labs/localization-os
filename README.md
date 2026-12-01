@@ -51,12 +51,15 @@ setup wizard.
   content types and context packages, all sent to the model and verified on the way back.
 - Automated quality checks: MQM-style scoring, tags, numbers, terms, placeholders, refusals.
 - A post-editing editor for the segments that need a person.
-- Engines behind one switch: Claude, Gemini, OpenAI, DeepL, Google, Microsoft, Amazon, local self-hosted models and any
-  OpenAI-compatible endpoint, with failover and a spend cap.
+- Engines behind one switch: Claude, Gemini, OpenAI, DeepL, Google, Microsoft, Amazon, Cohere, Lara (experimental),
+  local self-hosted models and any OpenAI-compatible endpoint, with failover and a monthly spend cap.
 
 **Content in and out**
-- More than 80 file formats (Office, PDF, HTML, XML/DITA, Markdown, InDesign, subtitles, software strings, XLIFF and
-  CAT packages, images) returned in the same format and layout. An untouched file comes back byte for byte.
+- 87 file formats under 151 file extensions (Office, PDF, HTML, XML/DITA, Markdown, InDesign, subtitles, software
+  strings, XLIFF and CAT packages, images) returned in the same format and layout. An untouched file comes back byte
+  for byte. `GET /api/formats` lists them for your install.
+- 161 language codes covering about 100 languages, 30 of them offered by default. The interface itself is in English,
+  Spanish, French and German.
 - Files are parsed by [Bilingua](https://github.com/patois-labs/bilingua), the open source Rust parsing engine,
   installed with the app on x86_64 Linux and Windows x64. On other platforms (for example macOS) the built-in Python
   filters read every format instead.

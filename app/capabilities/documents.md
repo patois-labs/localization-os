@@ -4,7 +4,7 @@ title: Documents and the editor
 summary: Documents are the actual content - upload a file, translate it, review the segments a person needs to look at, and export it back in its original format.
 nouns:
   Project: "The container. It has one source language, one or more target languages, and belongs to a customer."
-  Document: "One uploaded file inside a project - docx, pptx, txt, html, md, po, srt, json, xlsx, idml, xml, DITA, DocBook, resx, Android strings.xml, a MadCap Flare project zip, epub, csv/tsv, icml, OpenDocument, Visio, CAT bilingual files and about 85 formats in all (GET /api/formats lists them)."
+  Document: "One uploaded file inside a project - docx, pptx, txt, html, md, po, srt, json, xlsx, idml, xml, DITA, DocBook, resx, Android strings.xml, a MadCap Flare project zip, epub, csv/tsv, icml, OpenDocument, Visio, CAT bilingual files and 87 formats in all (GET /api/formats lists them)."
   Segment: "One sentence-sized unit of the document, per target language. This is what gets translated, scored, flagged and approved."
   Segmented mode: "The document is split into segments and translated unit by unit. The normal mode."
   Full-text mode: "The document is treated as one block. Used where segmenting would destroy meaning; it has its own paragraph-level repair tools."
