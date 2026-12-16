@@ -345,7 +345,9 @@ def test_render():
     assert both.count("<style_guide") == 1 and both.endswith("</style_guide>")
     assert style_guides.style_guide_prefix(g, sie) == both + "\n\n"
     # A body at the cap is truncated, the formality sentence never is.
-    big = StyleGuide(name="Big", body="x" * 5000, status=StyleGuideStatus.APPROVED)
+    big = StyleGuide(  # #843: over the budget (body_cap), whatever it is set to
+        name="Big", body="x" * (style_guides.body_cap() + 3000), status=StyleGuideStatus.APPROVED
+    )
     out = style_guides.render_style_guide(big, sie)
     assert "truncated" in out and 'formal "Sie"' in out
     # a hostile guide body cannot forge the formality sentence's fence

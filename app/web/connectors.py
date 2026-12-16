@@ -171,6 +171,17 @@ def _conn_or_404(request, cid):
     return conn, None
 
 
+def _conn_write_block(request, conn):
+    """#468 write ring for a connection's config and credential: a customer-bound account
+    may change only its own customer's connections. A shared global one (customer_id NULL)
+    is readable through _conn_or_404 but read-only here (403), so a bound linguist cannot
+    swap its credential or site for every other customer (security,
+    #913). No-op for internal staff and with auth off."""
+    if access.customer_write_blocks(_my_customer_id(request), getattr(conn, "customer_id", None)):
+        return _error_page(request, 403, access.SHARED_ASSET_READ_ONLY)
+    return None
+
+
 _srp_piece_router = connectors_common_router
 connectors_common_router = _srp_copy(connectors_common_router)
 connectors_common_router.routes = connectors_common_router.routes[0:5]
@@ -252,7 +263,7 @@ async def connector_create(kind: str, request: Request):
             content_type_id=form.get("content_type_id"),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     except (ArchivedCustomerScopeError, ConnectorError) as exc:
         # ConnectorError: a refused destination URL (gate round 2, an unreadable origin).
         # T2-01: an archived (or otherwise not-selectable) explicit customer_id is a
@@ -353,6 +364,9 @@ async def connector_oauth_start(kind: str, request: Request):
         # to-create path as a stale id, never an unhandled 500.
         existing, _notfound = _conn_or_404(request, reuse_cid)
         if existing and existing.kind == kind:
+            blocked = _conn_write_block(request, existing)
+            if blocked:
+                return blocked
             conn = existing
             # mcp_cms never takes a posted base_url: its OAuth discovery and token traffic go
             # only to the SAVED connection's MCP URL, and a reconnect form must not be able to
@@ -372,7 +386,7 @@ async def connector_oauth_start(kind: str, request: Request):
                         actor=_actor_email(request),
                     )
                 except deps.WorkerBusy as exc:
-                    return deps.busy_response(str(exc))
+                    return deps.busy_response(exc)
                 except ConnectorError as exc:  # an unreadable base URL (gate round 2)
                     from urllib.parse import quote
 
@@ -395,14 +409,18 @@ async def connector_oauth_start(kind: str, request: Request):
                 status_code=303,
             )
         try:
-            url = await deps.offload_blocking(
-                conn_oauth.begin_authorize, request, kind, conn.id, connection=conn
+            # #1376: discovery and registration talk to a server the connection names, so the
+            # door is a capped long holder (per-principal and per-org), not the full pool
+            url = await deps.offload_long(
+                request, conn_oauth.begin_authorize, request, kind, conn.id, connection=conn
             )
         except deps.WorkerBusy as exc:
-            return deps.busy_response(str(exc))
+            return deps.busy_response(exc)
         except (ConnectorError, ValueError) as exc:
+            # #1277: one text for a blocked or unresolvable MCP / authorization server
+            shown = conn_store.target_safe(str(exc), conn.id)
             return RedirectResponse(
-                f"/connectors/connection/{conn.id}?ok=0&msg=" + quote(str(exc)), status_code=303
+                f"/connectors/connection/{conn.id}?ok=0&msg=" + quote(shown), status_code=303
             )
         return _mcp_consent_page(url)
     if conn is None:
@@ -449,7 +467,7 @@ async def connector_oauth_start(kind: str, request: Request):
                 bound_customer_id=_my_customer_id(request),
             )
         except deps.WorkerBusy as exc:
-            return deps.busy_response(str(exc))
+            return deps.busy_response(exc)
         except ConnectorError as exc:  # an unreadable base URL (gate round 2)
             from urllib.parse import quote
 
@@ -559,6 +577,9 @@ def connection_detail(cid: int, request: Request):
             # for why, including GATE R5 HIGH-1, where this predicate was can_manage and
             # let a MANAGER read the token and then bypass can_tune_ai through /api.
             "can_see_token": security.is_admin(security.session_user(request)),
+            # Delete is admin only (#912), so the button is offered to admins only.
+            "can_delete": (not security.auth_required())
+            or security.is_admin(security.session_user(request)),
             "base_url": settings.external_base_url(request),
             "api_token": (
                 connector_api_token()
@@ -578,6 +599,9 @@ def connection_detail(cid: int, request: Request):
             # tunnel-required guidance instead of an unreachable URL.
             "public_base_url": _public_base_url(),
             "jira_pending": conn_store.jira_pending(cid) if conn.kind == "jira" else [],
+            "jira_pending_dropped": (
+                conn_store.jira_pending_dropped(cid) if conn.kind == "jira" else 0
+            ),
             "language_sets": languages.list_sets(org_id=_my_org_id(request)),
             "language_set_id": (conn.config or {}).get("language_set_id", ""),
             "effective_locales": conn_store.effective_locales(conn),
@@ -606,6 +630,9 @@ async def connection_update(cid: int, request: Request):
     if blocked:
         return blocked
     conn, blocked = _conn_or_404(request, cid)
+    if blocked:
+        return blocked
+    blocked = _conn_write_block(request, conn)
     if blocked:
         return blocked
     sp = connectors_registry.spec(conn.kind)
@@ -685,7 +712,7 @@ async def connection_update(cid: int, request: Request):
             **kwargs,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     except ConnectorError as exc:  # an unreadable base URL (gate round 2), a language refusal
         from urllib.parse import quote
 
@@ -707,34 +734,56 @@ async def connection_rotate(cid: int, request: Request):
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
     sp = connectors_registry.spec(conn.kind)
     if not sp:
         return RedirectResponse("/connectors", status_code=303)
     form = await request.form()
     _cfg, secret = _form_to_cfg_secret(sp, form)
     try:
-        ok, msg = await deps.offload_blocking(
-            conn_store.rotate_secret, cid, secret, actor=_actor_email(request)
+        ok, msg = await deps.offload_long(
+            request, conn_store.rotate_secret, cid, secret, actor=_actor_email(request)
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return _conn_action_redirect(cid, ok, msg)
 
 
 @router.post("/connectors/connection/{cid}/test")
-def connection_test(cid: int, request: Request):
+async def connection_test(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_test_work."""
+    return await _long_web(request, _connection_test_work, cid, request)
+
+
+def _connection_test_work(cid: int, request: Request):
     _me, blocked = _ai_block(request)
     if blocked:
         return blocked
     _conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
-    ok, msg = conn_store.test_connection(cid, actor=_actor_email(request))
+    # #1117: only an admin sees why a target was blocked or unreachable.
+    ok, msg = conn_store.test_connection(
+        cid,
+        actor=_actor_email(request),
+        # #1285: under multi-org an org admin is a tenant (no raw resolver/egress detail).
+        show_detail=(not security.auth_required())
+        or (security.is_admin(_me) and not access.multi_org_active()),
+    )
     return _conn_action_redirect(cid, ok, msg)
 
 
 @router.post("/connectors/connection/{cid}/pull")
-def connection_pull(cid: int, request: Request):
+async def connection_pull(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_pull_work."""
+    return await _long_web(request, _connection_pull_work, cid, request)
+
+
+def _connection_pull_work(cid: int, request: Request):
     _me, blocked = _ai_block(request)
     if blocked:
         return blocked
@@ -748,7 +797,13 @@ def connection_pull(cid: int, request: Request):
 
 
 @router.post("/connectors/connection/{cid}/push")
-def connection_push(cid: int, request: Request):
+async def connection_push(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_push_work."""
+    return await _long_web(request, _connection_push_work, cid, request)
+
+
+def _connection_push_work(cid: int, request: Request):
     _me, blocked = _ai_block(request)
     if blocked:
         return blocked
@@ -757,6 +812,16 @@ def connection_push(cid: int, request: Request):
         return blocked
     ok, msg, _n = conn_store.push_connection(cid, actor=_actor_email(request))
     return _conn_action_redirect(cid, ok, msg)
+
+
+async def _long_web(request: Request, work, *args):
+    """Run a web connector action that calls a remote system as a capped long holder
+    (#1405 hardening): 429 too_many_streams over the caller's share, 503 when no worker is
+    free, the same JSON shape as the other offloaded connector doors."""
+    try:
+        return await deps.offload_long(request, work, *args)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 def _jira_batch_web_block(request: Request, cid: int, kind: str):
@@ -826,6 +891,22 @@ async def connection_retry(cid: int, request: Request):
         return RedirectResponse(
             f"/connectors/connection/{cid}?ok=0&msg=Job does not belong to this connection.",
             status_code=303,
+        )
+    # Same reader rule as the /api twin (security run 2): only the job's creator or a
+    # manager (same org, visible projects) may re-run its failures, so a linguist cannot
+    # re-run a scheduler's or an admin's paid Jira batch under their own name.
+    from app.web.api_discovery import _job_readable
+
+    me = security.session_user(request)
+    ident = {
+        "kind": "user",
+        "user": me,
+        "actor": _actor_email(request),
+        "org_id": access.current_org_id(me),
+    }
+    if not _job_readable(ident, job):
+        return RedirectResponse(
+            f"/connectors/connection/{cid}?ok=0&msg=No failed items to retry.", status_code=303
         )
     # Retry the run's real failures AND any INCOMPLETE pairs (review M1 — Contentful
     # partial writes where some fields were held back). `incomplete` is absent for every
@@ -929,8 +1010,41 @@ def connection_translate_pending(cid: int, request: Request):
     return RedirectResponse(url, status_code=303)
 
 
+@router.post("/connectors/connection/{cid}/jira-clear-pending")
+def connection_jira_clear_pending(cid: int, request: Request):
+    """Admin only (#1273): empty a Jira connection's pending issue keys (for example a list
+    filled with forged keys by a webhook-secret holder). Nothing is translated. CLI twin:
+    `connector jira-clear-pending`."""
+    me, blocked = _ai_block(request)
+    if blocked:
+        return blocked
+    conn, blocked = _conn_or_404(request, cid)
+    if blocked:
+        return blocked
+    if security.auth_required() and not security.is_admin(me):
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse("Only an admin can clear the pending list.", status_code=403)
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
+    if not conn or conn.kind != "jira":
+        return RedirectResponse(f"/connectors/connection/{cid}", status_code=303)
+    n = conn_store.jira_clear_pending(cid, actor=_actor_email(request))
+    return RedirectResponse(
+        f"/connectors/connection/{cid}?ok=1&msg=Cleared {n} pending issue key(s).",
+        status_code=303,
+    )
+
+
 @router.post("/connectors/connection/{cid}/salesforce/rediscover-fields")
-def connection_salesforce_rediscover_fields(cid: int, request: Request):
+async def connection_salesforce_rediscover_fields(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_salesforce_rediscover_fields_work."""
+    return await _long_web(request, _connection_salesforce_rediscover_fields_work, cid, request)
+
+
+def _connection_salesforce_rediscover_fields_work(cid: int, request: Request):
     """Re-run Salesforce Describe and persist the per-record-type translatable field
     map (the 'rediscover fields' action). Runs synchronously via the store; web/CLI/
     api all call conn_store.salesforce_rediscover_fields."""
@@ -938,6 +1052,10 @@ def connection_salesforce_rediscover_fields(cid: int, request: Request):
     if blocked:
         return blocked
     conn, blocked = _conn_or_404(request, cid)
+    if blocked:
+        return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
     if blocked:
         return blocked
     if conn.kind != "salesforce":
@@ -959,13 +1077,18 @@ async def connection_notion_resolve_link(cid: int, request: Request):
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
     if conn.kind != "notion":
         return RedirectResponse(
             f"/connectors/connection/{cid}?ok=0&msg=Not a Notion connection.", status_code=303
         )
     form = await request.form()
     try:
-        ok, msg, _s = await deps.offload_blocking(
+        ok, msg, _s = await deps.offload_long(
+            request,
             conn_store.notion_resolve_link,
             cid,
             (form.get("source_id") or "").strip(),
@@ -974,7 +1097,7 @@ async def connection_notion_resolve_link(cid: int, request: Request):
             actor=_actor_email(request),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return _conn_action_redirect(cid, ok, msg)
 
 
@@ -990,13 +1113,18 @@ async def connection_helpscout_resolve_link(cid: int, request: Request):
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
     if conn.kind != "helpscout":
         return RedirectResponse(
             f"/connectors/connection/{cid}?ok=0&msg=Not a Help Scout connection.", status_code=303
         )
     form = await request.form()
     try:
-        ok, msg, _s = await deps.offload_blocking(
+        ok, msg, _s = await deps.offload_long(
+            request,
             conn_store.helpscout_resolve_link,
             cid,
             (form.get("source_id") or "").strip(),
@@ -1005,7 +1133,7 @@ async def connection_helpscout_resolve_link(cid: int, request: Request):
             actor=_actor_email(request),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return _conn_action_redirect(cid, ok, msg)
 
 
@@ -1020,13 +1148,18 @@ async def connection_wordpress_resolve_link(cid: int, request: Request):
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
     if conn.kind != "wordpress":
         return RedirectResponse(
             f"/connectors/connection/{cid}?ok=0&msg=Not a WordPress connection.", status_code=303
         )
     form = await request.form()
     try:
-        ok, msg, _s = await deps.offload_blocking(
+        ok, msg, _s = await deps.offload_long(
+            request,
             conn_store.wordpress_resolve_link,
             cid,
             (form.get("source_id") or "").strip(),
@@ -1035,7 +1168,7 @@ async def connection_wordpress_resolve_link(cid: int, request: Request):
             actor=_actor_email(request),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return _conn_action_redirect(cid, ok, msg)
 
 
@@ -1051,13 +1184,18 @@ async def connection_servicenow_resolve_link(cid: int, request: Request):
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
     if conn.kind != "servicenow":
         return RedirectResponse(
             f"/connectors/connection/{cid}?ok=0&msg=Not a ServiceNow connection.", status_code=303
         )
     form = await request.form()
     try:
-        ok, msg, _s = await deps.offload_blocking(
+        ok, msg, _s = await deps.offload_long(
+            request,
             conn_store.servicenow_resolve_link,
             cid,
             (form.get("source_id") or "").strip(),
@@ -1066,12 +1204,18 @@ async def connection_servicenow_resolve_link(cid: int, request: Request):
             actor=_actor_email(request),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return _conn_action_redirect(cid, ok, msg)
 
 
 @router.post("/connectors/connection/{cid}/airtable-webhook/register")
-def connection_airtable_webhook_register(cid: int, request: Request):
+async def connection_airtable_webhook_register(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_airtable_webhook_register_work."""
+    return await _long_web(request, _connection_airtable_webhook_register_work, cid, request)
+
+
+def _connection_airtable_webhook_register_work(cid: int, request: Request):
     """Register the official Airtable webhook for this connection (Phase 2). Refuses
     with an actionable message when app_base_url is not a public https URL (Airtable
     cannot reach localhost)."""
@@ -1079,6 +1223,10 @@ def connection_airtable_webhook_register(cid: int, request: Request):
     if blocked:
         return blocked
     conn, blocked = _conn_or_404(request, cid)
+    if blocked:
+        return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
     if blocked:
         return blocked
     if conn.kind != "airtable":
@@ -1090,12 +1238,22 @@ def connection_airtable_webhook_register(cid: int, request: Request):
 
 
 @router.post("/connectors/connection/{cid}/airtable-webhook/unregister")
-def connection_airtable_webhook_unregister(cid: int, request: Request):
+async def connection_airtable_webhook_unregister(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_airtable_webhook_unregister_work."""
+    return await _long_web(request, _connection_airtable_webhook_unregister_work, cid, request)
+
+
+def _connection_airtable_webhook_unregister_work(cid: int, request: Request):
     """Delete the official Airtable webhook + clear its stored state."""
     _me, blocked = _ai_block(request)
     if blocked:
         return blocked
     conn, blocked = _conn_or_404(request, cid)
+    if blocked:
+        return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, conn)
     if blocked:
         return blocked
     if conn.kind != "airtable":
@@ -1107,27 +1265,43 @@ def connection_airtable_webhook_unregister(cid: int, request: Request):
 
 
 @router.post("/connectors/connection/{cid}/airtable-webhook/translate-pending")
-def connection_airtable_webhook_translate_pending(cid: int, request: Request):
+async def connection_airtable_webhook_translate_pending(cid: int, request: Request):
     """Translate the records a ping recorded as pending (auto-translate-on-change
-    off). Runs synchronously via the store (drains pending + pulls newer payloads)."""
-    _me, blocked = _ai_block(request)
-    if blocked:
-        return blocked
-    conn, blocked = _conn_or_404(request, cid)
-    if blocked:
-        return blocked
-    if conn.kind != "airtable":
-        return RedirectResponse(
-            f"/connectors/connection/{cid}?ok=0&msg=Not an Airtable connection.", status_code=303
+    off). Runs synchronously via the store (drains pending + pulls newer payloads), as a
+    capped long holder (#1405), never on the event loop or the sync-route pool."""
+
+    def work():
+        _me, blocked = _ai_block(request)
+        if blocked:
+            return blocked
+        conn, blocked = _conn_or_404(request, cid)
+        if blocked:
+            return blocked
+        if conn.kind != "airtable":
+            return RedirectResponse(
+                f"/connectors/connection/{cid}?ok=0&msg=Not an Airtable connection.",
+                status_code=303,
+            )
+        # #1245: recorded so the run's spend reaches the project meter.
+        ok, msg, _summary = jobs.connector_run_recorded(
+            cid, conn_store.consume_airtable_payloads, actor=_actor_email(request), force=True
         )
-    ok, msg, _summary = conn_store.consume_airtable_payloads(
-        cid, actor=_actor_email(request), force=True
-    )
-    return _conn_action_redirect(cid, ok, msg)
+        return _conn_action_redirect(cid, ok, msg)
+
+    try:
+        return await deps.offload_long(request, work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 @router.post("/connectors/connection/{cid}/airtable-webhook/health")
-def connection_airtable_webhook_health(cid: int, request: Request):
+async def connection_airtable_webhook_health(cid: int, request: Request):
+    """#1405 hardening: the remote call runs as a capped long holder (deps.offload_long),
+    never inline on the sync-route pool; see _connection_airtable_webhook_health_work."""
+    return await _long_web(request, _connection_airtable_webhook_health_work, cid, request)
+
+
+def _connection_airtable_webhook_health_work(cid: int, request: Request):
     """Probe the official webhook's health (round-2 #6): detect + surface a
     watched-field-deleted / paused error state Airtable does not 404. Persists the
     state so the connection page shows it."""
@@ -1155,6 +1329,10 @@ def connection_schedule(cid: int, request: Request, every_minutes: str = Form("0
     _conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    # #1166: a shared global connection is read-only for a customer-bound account.
+    blocked = _conn_write_block(request, _conn)
+    if blocked:
+        return blocked
     try:
         minutes = max(0, int((every_minutes or "0").strip()))
     except ValueError:
@@ -1175,16 +1353,29 @@ def connection_schedule(cid: int, request: Request, every_minutes: str = Form("0
 
 @router.post("/connectors/connection/{cid}/delete")
 def connection_delete(cid: int, request: Request):
-    _me, blocked = _ai_block(request)
+    """Admin only and audited, like the /api twin and the CLI (#268): a delete also removes
+    the connection's id maps, automation bindings and every project lane it feeds (security,
+    #912). Ring before role, so a foreign cid stays a 404."""
+    conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
-    conn, blocked = _conn_or_404(request, cid)
+    _me, blocked = _admin_block(request)
+    if blocked:
+        return blocked
+    blocked = _conn_write_block(request, conn)
     if blocked:
         return blocked
     from urllib.parse import quote
 
     kind = conn.kind if conn else ""
     retained = conn_store.delete(cid)
+    audit.log(
+        actor=_actor_email(request),
+        action="connector.delete",
+        target=f"connection:{cid}",
+        detail=f"kind={kind}",
+        customer_id=conn.customer_id,
+    )
     # Surface the retention truth (audit Finding 4): the connection's synced project +
     # its pulled content are NOT deleted with the connection — full erasure needs a
     # separate project delete. Parity with the CLI's identical wording.
@@ -1207,7 +1398,7 @@ def connection_delete(cid: int, request: Request):
 # other live-network route. All POST + JSON, per the codebase convention that no
 # GET does outbound network I/O.
 @router.post("/connectors/connection/{cid}/browse/containers")
-def connection_browse_containers(cid: int, request: Request):
+async def connection_browse_containers(cid: int, request: Request):
     """List the connection's pickable scopes (Airtable bases+tables, Jira
     projects, Confluence spaces) for the settings-form pickers."""
     _me, blocked = _ai_block(request)
@@ -1221,7 +1412,11 @@ def connection_browse_containers(cid: int, request: Request):
     _conn, notfound = _conn_or_404(request, cid)
     if notfound:
         return JSONResponse({"ok": False, "error": "Connection not found."}, status_code=404)
-    return JSONResponse({"ok": True, "containers": conn_store.containers(cid)})
+    try:
+        containers = await deps.offload_long(request, conn_store.containers, cid)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+    return JSONResponse({"ok": True, "containers": containers})
 
 
 @router.post("/connectors/connection/{cid}/browse/fields")
@@ -1243,11 +1438,11 @@ async def connection_browse_fields(
             {"ok": False, "error": "Field browsing is Airtable-only."}, status_code=400
         )
     try:
-        fields = await deps.offload_blocking(
-            conn_store.schema_fields, cid, base.strip(), table.strip()
+        fields = await deps.offload_long(
+            request, conn_store.schema_fields, cid, base.strip(), table.strip()
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     except ConnectorError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     return JSONResponse({"ok": True, "fields": fields})
@@ -1277,11 +1472,11 @@ async def connector_browse_unsaved(kind: str, request: Request):
         if form.get(f.name) is not None
     }
     try:
-        containers = await deps.offload_blocking(
-            conn_store.browse_containers_unsaved, kind, cfg, secret
+        containers = await deps.offload_long(
+            request, conn_store.browse_containers_unsaved, kind, cfg, secret
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": True, "containers": containers})
 
 
@@ -1434,6 +1629,15 @@ def connection_languages(
     conn, blocked = _conn_or_404(request, cid)
     if blocked:
         return blocked
+    blocked = _conn_write_block(request, conn)
+    if blocked:
+        return blocked
+    if language_set_id.strip():
+        # Org-scoped (security run 2): another org's set is a 404 like a missing one, so its
+        # locales are never read, fanned out to, or pinned against its owner's delete.
+        _ls, blocked = _langset_or_404(request, language_set_id.strip())
+        if blocked:
+            return blocked
     if conn:
         # Patch only the keys this card owns — language_set_id always, and
         # target_locales only when non-blank (a blank submit keeps the stored

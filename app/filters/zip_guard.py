@@ -27,6 +27,7 @@ to the library, which raises its own "not a valid file" error as before.
 from __future__ import annotations
 
 import io
+import re
 import struct
 import zipfile
 import zlib
@@ -34,10 +35,13 @@ import zlib
 from app import config
 from app.filters.base import InputLimitError
 from app.filters.xml_guard import _RUN as _TAG_RUN
-from app.filters.xml_guard import MAX_TAG_ATTRIBUTES, tag_budget_exceeded
-
-_BOM_AND_SPACE = b"\xef\xbb\xbf \t\r\n"  # what may precede the '<' of an XML part
-_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+from app.filters.xml_guard import (
+    MAX_TAG_ATTRIBUTES,
+    XML_HEAD_BYTES,
+    AttributeStream,
+    sniff_codec,
+    unsafe_declared_encoding,
+)
 
 
 def _mb(n: int) -> str:
@@ -69,26 +73,52 @@ def _verify_member(data: bytes, info: zipfile.ZipInfo, label: str) -> None:
     decoder = zlib.decompressobj(-15) if method == zipfile.ZIP_DEFLATED else None
     total = crc = 0
     chunk_size = 64 * 1024
-    # #792 gate: an XML part (it starts with '<', after a BOM) is kept for the per-tag
-    # attribute budget, checked here because every package format calls check() before
-    # its XML library (lxml, python-docx, openpyxl) opens a part.
-    xml_part: list | None = [] if info.file_size >= _TAG_RUN else None
-    first = True
+    # #792 gate: an XML part gets the per-tag attribute budget, checked here because every
+    # package format calls check() before its XML library (lxml, python-docx, openpyxl)
+    # opens a part. #1213: a part whose declared encoding hides its markup from the byte
+    # counts (UTF-7, EBCDIC) is refused. #1266: the scan streams over the inflated chunks
+    # instead of keeping and joining the whole member.
+    head = bytearray()
+    scan: AttributeStream | None = None
+    decided = False
+
+    def too_many_attributes():
+        return InputLimitError(
+            f"This {label} has a part ({info.filename}) with a start tag of more than "
+            f"{MAX_TAG_ATTRIBUTES} attributes or namespace declarations; refused (it would "
+            "take far too long to read)."
+        )
+
+    def decide():
+        nonlocal decided, scan
+        decided = True
+        reason = unsafe_declared_encoding(bytes(head))
+        if reason:
+            raise InputLimitError(
+                f"This {label} has a part ({info.filename}) that declares {reason}, which "
+                "is not supported. Save it again as UTF-8."
+            )
+        codec = sniff_codec(head)
+        if codec is not None and info.file_size >= _TAG_RUN:
+            scan = AttributeStream(codec)
+            if scan.feed(bytes(head)):
+                raise too_many_attributes()
+        head.clear()
 
     def count(piece):
-        nonlocal total, crc, xml_part, first
+        nonlocal total, crc
         total += len(piece)
         if total > info.file_size:
             raise invalid()
         crc = zlib.crc32(piece, crc)
-        if xml_part is not None and piece:
-            if first:
-                first = False
-                head = piece[:4].lstrip(_BOM_AND_SPACE)
-                if not (head.startswith(b"<") or piece[:2] in _UTF16_BOMS):
-                    xml_part = None
-                    return
-            xml_part.append(piece)
+        if not piece:
+            return
+        if not decided:
+            head.extend(piece)
+            if len(head) >= XML_HEAD_BYTES:
+                decide()
+        elif scan is not None and scan.feed(piece):
+            raise too_many_attributes()
 
     try:
         for pos in range(start, end, chunk_size):
@@ -107,12 +137,10 @@ def _verify_member(data: bytes, info: zipfile.ZipInfo, label: str) -> None:
         raise invalid() from exc
     if total != info.file_size or crc != info.CRC:
         raise invalid()
-    if xml_part and tag_budget_exceeded(b"".join(xml_part)):
-        raise InputLimitError(
-            f"This {label} has a part ({info.filename}) with a start tag of more than "
-            f"{MAX_TAG_ATTRIBUTES} attributes or namespace declarations; refused (it would "
-            "take far too long to read)."
-        )
+    if not decided:
+        decide()
+    if scan is not None and scan.feed(b"", final=True):
+        raise too_many_attributes()
 
 
 def unsafe_name(raw: str) -> bool:
@@ -140,10 +168,14 @@ def _is_control(c: str) -> bool:
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def name_key(raw: str) -> str:
+def name_key(raw: str, *, windows: bool = False) -> str:
     """The name two members collide on: `\\` read as `/`, `.` and empty components
     dropped, ASCII case folded (Windows and the Office readers; Bilingua's read_zip)."""
     name = raw.replace("\\", "/")
+    if windows:  # #1633: return packages are extracted on Windows, beyond ZIP reader aliases
+        return "/".join(
+            c.rstrip(". ").upper().casefold() for c in name.split("/") if c not in ("", ".")
+        )
     key = "/".join(c for c in name.split("/") if c not in ("", "."))
     if name.endswith("/"):
         key += "/"
@@ -287,3 +319,80 @@ def refuse_disguised_macro(data: bytes, ext: str) -> None:
         ct = (el.get("ContentType") or "").lower()
         if "macroenabled" in ct or ct == _VBA_PART_TYPE:
             raise MacroExtensionMismatch(msg)
+
+
+#: A run start tag in any OOXML vocabulary, whatever its prefix and however its name ends
+#: (`<w:r>`, `<a:r/>`, `<q:r\n>`; #928).
+RUN_START_TAG = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?r(?=[\s/>])")
+
+
+#: An attribute (or namespace declaration): '=' then its opening quote, blanks between
+#: allowed. NUL bytes are skipped too, so the count also holds on raw UTF-16/32 bytes.
+#: Text that holds `="` is counted as well, which only errs on the safe side (#1374).
+_ATTRIBUTE = re.compile(rb"=(?:\x00|[ \t\r\n])*[\"']")
+
+
+def attribute_count(raw: bytes) -> int:
+    """Attributes and namespace declarations in an XML part, on its raw bytes (#1374)."""
+    return sum(1 for _ in _ATTRIBUTE.finditer(raw))
+
+
+def attribute_budget() -> int:
+    """#1374: attributes (namespace declarations included) a package or part may hold
+    before lxml builds it: forty per allowed segment, as the element budgets. The
+    per-tag cap (MAX_TAG_ATTRIBUTES) bounds the parse time of one tag, not the size of
+    the tree: thousands of tags of about 2000 attributes each built about 28 times the
+    part. Real documents carry well under three attributes per element."""
+    return 40 * config.MAX_DOCUMENT_SEGMENTS
+
+
+def check_package_markup(data: bytes, label: str) -> None:
+    """#1521/#1564: one #1374 budget across all XML parts, before the first tree."""
+    try:
+        _, elements, attributes = markup_counts(data)
+    except zipfile.BadZipFile:
+        return  # The format reader supplies its existing invalid-package refusal.
+    if elements > 40 * config.MAX_DOCUMENT_SEGMENTS or attributes > attribute_budget():
+        raise InputLimitError(
+            f"This {label} has far more markup or attributes than MAX_DOCUMENT_SEGMENTS allows. "
+            f"The budget is based on {config.MAX_DOCUMENT_SEGMENTS} segments. "
+            "Split it into smaller files."
+        )
+
+
+def markup_counts(data: bytes, wanted=None) -> tuple[int, int, int]:
+    """(run start tags, '<' characters, attributes) over every member of the package that
+    reads as XML, whatever its name (`wanted(name)` narrows it): package readers find
+    their parts through relationships, not by name (#1035). Call after check(), which has
+    bounded every member's inflated size and refused a part whose declared encoding hides
+    its markup (#1213). Streams each member in chunks (#1266)."""
+    import codecs
+
+    runs = elements = attributes = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for info in zf.infolist():
+            if info.is_dir() or (wanted is not None and not wanted(info.filename)):
+                continue
+            with zf.open(info) as fh:
+                piece = fh.read(XML_HEAD_BYTES)
+                codec = sniff_codec(piece)
+                if codec is None:
+                    continue
+                dec = codecs.getincrementaldecoder(codec)("replace") if codec else None
+                carry = b""
+                while True:
+                    final = not piece
+                    text = dec.decode(piece, final).encode("utf-8", "replace") if dec else piece
+                    elements += text.count(b"<")
+                    attributes += attribute_count(text)  # #1374
+                    buf = carry + text
+                    last = len(buf) if final else buf.rfind(b"<")
+                    if last > 0:
+                        runs += sum(1 for _ in RUN_START_TAG.finditer(buf, 0, last))
+                    # a run tag straddling the chunk boundary; one whose name is longer
+                    # than 4 KB is not counted (at most one per 64 KB chunk)
+                    carry = buf[last:] if last >= 0 and len(buf) - last <= 4096 else b""
+                    if final:
+                        break
+                    piece = fh.read(64 * 1024)
+    return runs, elements, attributes

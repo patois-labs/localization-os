@@ -310,9 +310,20 @@ def has_residual_sentinel(text: str | None, source: str | None = None) -> bool:
 
     #726 gate: with `source`, a fragment the source itself carries (an identifier such as
     `BUILD_TAG20241011_rc1` copied through) is content, not debris. A generated nonce is
-    never in its source (`_fresh_nonce`), so a real residual is never excused."""
+    never in its source (`_fresh_nonce`), so a real residual is never excused.
+
+    #1251: one substring search of `source` per target match was quadratic (10,000
+    sentinels against a 100,000-character source took seconds). A fragment `TAG<hex>_`
+    is a substring of `source` exactly when it is one of the source's own matches (`T`,
+    `G` and `_` are not hex, so matches never overlap and the hex run is maximal), so the
+    source matches are collected once into a set."""
     t = text or ""
     if source is None:
         return bool(_GEN_RESIDUAL_RE.search(t))
-    src = source or ""
-    return any(m.group(0) not in src for m in _GEN_RESIDUAL_RE.finditer(t))
+    in_source = None
+    for m in _GEN_RESIDUAL_RE.finditer(t):
+        if in_source is None:
+            in_source = {s.group(0) for s in _GEN_RESIDUAL_RE.finditer(source or "")}
+        if m.group(0) not in in_source:
+            return True
+    return False

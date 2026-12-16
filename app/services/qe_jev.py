@@ -26,7 +26,7 @@ import httpx
 
 from app import config
 from app.services import egress, qe, settings, spend
-from app.services.providers_common import DeadEngineError
+from app.services.providers_common import DeadEngineError, ProviderStalled
 from app.services.qe import QE_CATEGORIES, _score_from_categories, _skipped
 
 log = logging.getLogger("loc.qe_jev")
@@ -263,6 +263,8 @@ class JevTarget:
     provider_ref: str  # "jev" (legacy env target) or "engine:<id>"
     profile_id: int | None = None
     name: str = ""
+    #: #817: an org-owned judge under multi-org dials under the tenant (public) egress policy.
+    tenant: bool = False
 
     @property
     def legacy(self) -> bool:
@@ -329,6 +331,10 @@ def resolve_target(ref: str | None) -> JevTarget:
     if pid is None:
         raise ValueError(f"{raw!r} is not a Jev judge ref (use 'jev' or engine:<id>)")
     prof = engines.get_profile(pid)
+    from app.services.providers_hub import _engine_org_refused
+
+    if prof is not None and _engine_org_refused(prof):
+        prof = None  # #818: another org's judge reads exactly like a dead one
     if prof is not None and prof.kind not in engines.JUDGE_KINDS:
         raise ValueError(f"engine:{pid} is not a quality-judge engine (kind {prof.kind!r})")
     if not _profile_is_live(prof):
@@ -364,6 +370,7 @@ def resolve_target(ref: str | None) -> JevTarget:
         provider_ref=f"engine:{pid}",
         profile_id=pid,
         name=prof.name,
+        tenant=engines._tenant_profile(prof),
     )
 
 
@@ -425,22 +432,32 @@ def _post(
         headers = {"Authorization": f"Bearer {judge.key}"} if judge.key else {}
         if judge.kind == "jev_local":
             from app.services import engines
-            from app.services.providers_common import local_engine_client_kwargs
+            from app.services.providers_common import local_engine_client_kwargs, tenant_egress
 
             # Transport-level twin of the save door (gate M-1): an UNPRICED target never
             # reaches TypeSafe, however the target was built. Raises before any request.
             engines.assert_not_typesafe(judge.base_url)
 
-            kwargs = local_engine_client_kwargs(
-                judge.base_url, timeout=judge.timeout_s, transport=_TRANSPORT
-            )
+            with tenant_egress(judge.tenant):
+                kwargs = local_engine_client_kwargs(
+                    judge.base_url,
+                    timeout=judge.timeout_s,
+                    transport=_TRANSPORT,
+                    total_s=(
+                        max(0.001, deadline - time.perf_counter()) if deadline is not None else None
+                    ),
+                )
         else:
             # #354: hosted Jev is the pinned TypeSafe host, but the profile's own base URL
             # is still guarded (pin + peer check) so a repointed/rebinding name is refused.
             kwargs = {
                 "base_url": judge.base_url,
                 "timeout": judge.timeout_s,
-                **egress.guarded_transport_kwargs("qe_jev", transport=_TRANSPORT),
+                **egress.guarded_transport_kwargs(
+                    "qe_jev",
+                    transport=_TRANSPORT,
+                    remaining=(lambda: _try_remaining(deadline)) if deadline is not None else None,
+                ),
             }
         # Never follow a redirect: a 30x would carry the bearer key to a host the
         # operator never configured. A redirect answer is simply a provider_error.
@@ -462,6 +479,13 @@ class JevDeadlineExceeded(httpx.ReadTimeout):
     """The overall wall-clock deadline of a caller that set one (the judge Inspect try)
     passed while the answer was still arriving. httpx timeouts are per read, so a server
     trickling a byte at a time never trips them (review gate L-3)."""
+
+
+def _try_remaining(deadline):
+    left = deadline - time.perf_counter()
+    if left <= 0:
+        raise JevDeadlineExceeded("the judge answer exceeded the try deadline")
+    return left
 
 
 def _post_until(client, headers, body, deadline) -> tuple[int, object]:
@@ -720,7 +744,10 @@ def score_segment(
             trace["response"] = redact(data, judge.key)
 
         for attempt in range(2):
-            if deadline is not None and time.perf_counter() >= deadline:
+            if deadline is not None and (
+                time.perf_counter() >= deadline
+                or (attempt and deadline - time.perf_counter() < judge.timeout_s)
+            ):
                 # The caller's overall deadline already passed: no (further) attempt.
                 return skip("provider_error", JevDeadlineExceeded.__name__, cost, tin, tout)
             if judge.priced:
@@ -738,14 +765,14 @@ def score_segment(
                     status, data = _post(body, judge)
                 else:
                     status, data = _post(body, judge, deadline)
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, ProviderStalled) as exc:
                 elapsed = (time.perf_counter() - start) * 1000
                 error = operator_error(exc, judge.timeout_s, judge.key)
                 note(attempt + 1, None, elapsed, error)
                 _tap(
                     body, None, tap_meta, None, attempt + 1, elapsed, 0.0, error=error, judge=judge
                 )
-                if isinstance(exc, JevDeadlineExceeded):
+                if isinstance(exc, (JevDeadlineExceeded, ProviderStalled)):
                     return {
                         **skip("provider_error", error, cost, tin, tout),
                         "timed_out": True,
@@ -871,6 +898,12 @@ def score_segment(
     except Exception as exc:
         # Do not leak request text or credentials through unexpected exception messages.
         log.warning("Jev QE skipped: %s", type(exc).__name__)
+        from app.services.egress import EgressBlocked
+
+        if getattr(judge, "tenant", False) and isinstance(exc, EgressBlocked):
+            from app.services.engines import TENANT_TARGET_REFUSED
+
+            return skip("provider_error", TENANT_TARGET_REFUSED, cost, tin, tout)
         return skip("provider_error", type(exc).__name__, cost, tin, tout)
 
 

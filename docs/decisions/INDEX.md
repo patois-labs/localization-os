@@ -43,6 +43,8 @@ records that are not part of the public repository.
 - [0109 Postgres reuses query plans across pooled checkouts](0109-postgres-plan-reuse.md) - psycopg connections keep their prepared statements across the rollback that ends every checkout when the transaction was clean; failed, DDL and savepoint rollbacks still clear (Accepted)
 - [0110 Cross-process live events](0110-cross-process-live-events.md) - app/services/events.py: Postgres LISTEN/NOTIFY (one listen connection per process), SQLite liveevent table polled with an id cursor (Accepted)
 - [0111 Bilingua is the LocOS parsing engine, per format behind a setting](0111-bilingua-parsing-engine.md) - setting bilingua_formats (default `all`, wheel from PyPI, 0.10.0 since 1.3.0); a document keeps its engine via the bilingua stamp; Dockerfile source stage optional (Accepted, amended 2026-11-09 and 2026-11-22)
+- [0112 The style guide budget follows the engine](0112-style-guide-budget-per-engine.md) - `style_guide_body_cap` 16,000 for cloud engines, `style_guide_body_cap_local` 7,000 for local and openai_compatible ones; a workflow uses the smallest of its AI steps (Accepted)
+- [0113 Tools are declared once; the manifest is generated](0113-tool-registry-and-manifest.md) - @locos_tool on the handler or an app/tools/<name>.tool.json file; build_manifest writes manifest.json and registry.py's TOOLS block; no LCEL chaining (Accepted)
 
 ## Hosting and deploys
 - [0007 Release identity and clean deploys](0007-release-identity-and-clean-deploys.md) - RELEASE build args always; build from a clean detached worktree (Accepted)

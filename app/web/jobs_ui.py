@@ -49,12 +49,17 @@ def _owner_filter(request: Request) -> str | None:
 
 
 def _job_in_org(request: Request, job) -> bool:
-    """Multi-org isolation for a single Job: True unless the gate is ON and the
-    job belongs to another org. Byte-identical no-op (always True) while the gate
-    is OFF."""
+    """Isolation for a single Job: False when the job names a project or document the
+    caller cannot view (as on /api/jobs/{id}), or when the gate is ON and the job belongs to
+    another org. Always True with auth off."""
+    me = security.session_user(request)
+    # The project/document ring /api/jobs/{id} applies (_job_readable): a job never grants a
+    # read of a project the caller cannot view (a no-op with auth off).
+    with Session(engine) as session:
+        if not access.can_view_job_projects(session, me, job):
+            return False
     if not access.multi_org_active():
         return True
-    me = security.session_user(request)
     return access.same_org(me, jobs.job_org_id(job))
 
 
@@ -134,20 +139,55 @@ def jobs_index(
                     "on": _spend.cap_enabled(),
                 }
                 if security.can_manage(security.session_user(request))
+                and not access.multi_org_active()  # #1141: install-wide, a host read
                 else None
             ),
         },
     )
 
 
+def _api_task_status(request: Request, job, out: dict) -> dict | None:
+    """#1173: the /api/jobs/{id} rules for a kept /api answer (kind api_task) on the web
+    twin. Only its creator or a manager sees the row at all (None -> 404), and the kept
+    response goes only to the creator while the call's projects are still visible to them
+    (a web session carries no key grants to compare, so a manager sees the status only)."""
+    from app.web import background_calls
+
+    if getattr(job, "kind", None) != background_calls.KIND or not security.auth_required():
+        return out
+    me = security.session_user(request)
+    creator = access.owns_job(me, job)
+    if not (creator or security.can_manage(me)):
+        return None
+    # #1332: and only while the creator's role has not dropped since the call (#1169).
+    if (
+        creator
+        and not background_calls._project_hidden({"user": me}, job)
+        and not background_calls._role_dropped({"user": me}, job)
+    ):
+        return out
+    if isinstance(out.get("result"), dict):
+        res = {k: v for k, v in out["result"].items() if k not in ("response", "response_text")}
+        res["response_withheld"] = "only the account that made the call can read its answer"
+        out["result"] = res
+    return out
+
+
 @router.get("/jobs/{jid}/status")
 def job_status(jid: int, request: Request):
     job = jobs.get(jid)
     owner = _owner_filter(request)
-    if not job or (owner is not None and job.created_by != owner) or not _job_in_org(request, job):
+    if (
+        not job
+        or (owner is not None and not access.owns_job(security.session_user(request), job))
+        or not _job_in_org(request, job)
+    ):
         # 404 (not 403) so ids cannot be enumerated for existence
         return JSONResponse({"error": "not found"}, status_code=404)
-    return JSONResponse(jobs.status_dict(job))
+    out = _api_task_status(request, job, jobs.status_dict_for(job, security.session_user(request)))
+    if out is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse(out)
 
 
 def _leverage_job_or_404(jid: int, request: Request):
@@ -155,7 +195,11 @@ def _leverage_job_or_404(jid: int, request: Request):
     unowned or missing job is the same 404)."""
     job = jobs.get(jid)
     owner = _owner_filter(request)
-    if not job or (owner is not None and job.created_by != owner) or not _job_in_org(request, job):
+    if (
+        not job
+        or (owner is not None and not access.owns_job(security.session_user(request), job))
+        or not _job_in_org(request, job)
+    ):
         return None, JSONResponse({"error": "not found"}, status_code=404)
     return job, None
 

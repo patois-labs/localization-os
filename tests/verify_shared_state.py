@@ -53,7 +53,6 @@ def _wipe() -> None:
 def _new_process() -> None:
     """A fresh process has no local slabs, no consumed-id dict and no stash entries."""
     ratelimit.reset()
-    saml._REPLAY.clear()
     one_time_stash._entries.clear()
 
 
@@ -128,10 +127,9 @@ def test_saml_replay_shared():
     _wipe()
     _new_process()
     assert saml._remember_assertion("_assertion-1", None) is True
-    saml._REPLAY.clear()  # another process knows nothing in memory
     assert saml._remember_assertion("_assertion-1", None) is False, "replay refused across procs"
     assert saml._remember_assertion("_assertion-2", None) is True
-    assert saml._REPLAY == {}, "multi_web keeps nothing in this process's dict"
+    assert not hasattr(saml, "_REPLAY"), "no per-process consumed-id dict (#826)"
     assert all(r[0].startswith("saml:") and len(r[0]) == 5 + 64 for r in _rows("saml:"))
     print("  saml: a consumed assertion id is refused from another process OK")
 
@@ -162,16 +160,21 @@ def test_single_process_is_in_memory():
     config.WEB_PROCESSES = 1
     assert not config.multi_web()
     _new_process()
+    assert saml._remember_assertion("_single", None) is True
+    # #826: the SAML replay guard is the one store that is shared even in one process, so a
+    # restart does not forget a consumed assertion.
+    _new_process()
+    assert saml._remember_assertion("_single", None) is False, "a restart keeps the replay"
+    assert len(_rows("saml:")) == 1
     for _ in range(3):
         ratelimit.check("api:read:single", limit=100)
-    assert saml._remember_assertion("_single", None) is True
-    assert saml._remember_assertion("_single", None) is False
     req = FakeRequest()
     one_time_stash.put(req, "k", "v")
     assert one_time_stash.pop(req, "k") == (True, "v")
-    assert _rows() == [], f"single-process mode must not write sharedstate: {_rows()}"
-    assert ratelimit._hits and saml._REPLAY, "the in-memory paths were used"
-    print("  single: multi_web False writes no sharedstate rows OK")
+    non_saml = [r for r in _rows() if not r[0].startswith("saml:")]
+    assert non_saml == [], f"single-process mode must not write sharedstate: {non_saml}"
+    assert ratelimit._hits, "the in-memory paths were used"
+    print("  single: multi_web False writes only the SAML replay row; restart keeps it OK")
 
 
 if __name__ == "__main__":

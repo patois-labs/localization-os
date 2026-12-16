@@ -41,6 +41,7 @@ from app.filters.base import (
     InputLimitError,
     ParseResult,
     TextUnit,
+    check_key_path,
     check_segment_cap,
     check_unit_texts,
     note_source_encoding,
@@ -345,6 +346,7 @@ class _Parser:
                 path.append(self._key())
             self._expect("punct", "]", "']'")
         self._expect("punct", "=", "'='")
+        check_key_path(path)  # #1088: refused once built, whatever the value
         self._value(path, 0)
         self._end_statement()
 
@@ -373,6 +375,7 @@ class _Parser:
                 pieces.append(nxt)
             value = "".join(p.value for p in pieces)
             if any(ch.isalnum() for ch in value):
+                check_key_path(path)  # #887: no huge parent copied per value
                 self.units.append(
                     {
                         "start": pieces[0].start,
@@ -399,6 +402,8 @@ class _Parser:
         _refuse(self.text, t.start, f"{t.raw[:20]!r} is not a literal value")
 
     def _items(self, path: list, depth: int, closer: str):
+        # #1088: every item copies `path`; a long one was copied per number or empty item
+        check_key_path([*path, ""])
         auto = 0
         while True:
             if self._is(self._peek(), "punct", closer):

@@ -45,6 +45,12 @@ POLL_MAX_PER_SWEEP = 25
 
 
 POLL_TIMEOUT_SECONDS = 8.0
+#: #1402: the TOTAL wall-clock budget of one poll (POLL_TIMEOUT_SECONDS is per read, so a
+#: vendor dripping its answer held the single scheduler thread for as long as it liked).
+POLL_TOTAL_S = 15.0
+#: #1402: a scheduler poll or retry sweep starts no new leg after this many seconds; the rest
+#: wait for the next tick, so one slow vendor cannot stall every other org's scheduled work.
+VENDOR_SWEEP_BUDGET_S = 60.0
 
 
 #: The signature header a vendor's callback must carry, same name + `sha256=<hex>` shape
@@ -280,6 +286,14 @@ def assert_leg_admitting(session: Session, leg: VendorDispatch) -> WorkflowRun:
     if status != VendorDispatchStatus.DISPATCHED:
         raise ReturnStateError(
             f"dispatch {leg.id} is in state {status!r} and cannot admit a return."
+        )
+    # #1152: the customer link is the dispatch authorization (vendors.vendor_for_customer), so
+    # a vendor unlinked from the customer or archived while the leg waited is cut off inbound
+    # too, like the retry path (#978): its return is never written into the customer's text.
+    if vendors.vendor_for_customer(session, leg.vendor_id, leg.customer_id) is None:
+        raise ReturnStateError(
+            f"dispatch {leg.id}: the vendor is no longer linked to this customer or was "
+            "archived; the return is DROPPED and nothing was written."
         )
     run = session.get(WorkflowRun, leg.workflow_run_id)
     if run is None:
@@ -576,6 +590,9 @@ def open_legs(session: Session, *, vendor_id=None, org_id=None) -> list[VendorDi
     return list(session.exec(q.order_by(VendorDispatch.id.desc())).all())
 
 
+_POLL_ORG_TURNS: dict = {}
+
+
 def pollable_legs(
     session: Session,
     *,
@@ -611,6 +628,10 @@ def pollable_legs(
         vendor = session.get(Vendor, leg.vendor_id)
         if not poll_url_for(vendor):
             continue
+        # #1152: never poll (and forward the bearer + claim token to) a vendor that was
+        # unlinked from the customer or archived; its return would be refused anyway.
+        if vendors.vendor_for_customer(session, leg.vendor_id, leg.customer_id) is None:
+            continue
         # A non-native transport (e.g. `manual` file-exchange) has NO poll wire: poll_leg
         # refuses it, and a manual vendor normally has no poll_url anyway. Skip it here so the
         # sweep never picks a leg it cannot poll -- defence-in-depth for a manual vendor that
@@ -631,6 +652,5 @@ def pollable_legs(
         if throttle and last is not None and (now - last) < floor:
             continue
         out.append(leg)
-        if len(out) >= POLL_MAX_PER_SWEEP:
-            break
-    return out
+    # #1602: apply the cap AFTER org interleave, preserving vendor/leg rotation.
+    return vendor_dispatch._round_robin_by_vendor(out, turns=_POLL_ORG_TURNS)[:POLL_MAX_PER_SWEEP]

@@ -452,6 +452,28 @@ def _prompt_source_fact(step, template_row):
     return _fact("prompt", "Prompt", value)
 
 
+def _reader_templates(session, bound: dict, customer_id, org_id) -> dict:
+    """#1132: `bound` minus the templates outside the reader's ring (a customer-bound
+    reader: global or its own customer's; staff: any customer; under multi-org its org)."""
+    from app.models import PromptTemplate
+    from app.services.workflows_part2 import template_in_ring
+
+    out = {}
+    for tid, row in bound.items():
+        t = session.get(PromptTemplate, tid)
+        if t is not None and template_in_ring(
+            t, customer_id, org_id, any_customer=customer_id is None
+        ):
+            out[tid] = row
+    return out
+
+
+def hidden_template_ids(session, steps, customer_id, org_id) -> set:
+    """#1132: the bound template ids of `steps` the reader may not see (shown as unset)."""
+    bound = _bound_templates(session, steps)
+    return set(bound) - set(_reader_templates(session, bound, customer_id, org_id))
+
+
 def _bound_templates(session, steps) -> dict:
     """{template_id: (body, name)} for every llm_agent step that BINDS a PromptTemplate,
     in one batch query (mirrors the glossary-name batch). Empty when no step binds one."""
@@ -586,8 +608,35 @@ def _glossary_names(session, steps) -> dict:
     return {g.id: g.name for g in session.exec(select(Glossary).where(Glossary.id.in_(gids))).all()}
 
 
+#: #1162: what a pinned glossary the caller may not see reads as (no id, no name).
+HIDDEN_GLOSSARY = "(not available to you)"
+
+
+def visible_glossary_names(session, steps, *, org_id=None, customer_id=None) -> dict:
+    """`_glossary_names` through the glossary read ring (`glossary_module.visible`): a
+    pinned glossary outside the caller's org/customer maps to HIDDEN_GLOSSARY, so neither
+    its name nor (in the package facts) its id reaches a caller who could not open it."""
+    gids = {_g(s, "glossary_id") for s in steps if _g(s, "glossary_id") is not None}
+    if not gids:
+        return {}
+    from app.services import glossary_module as gm
+
+    out = {}
+    for gid in gids:
+        g = gm.visible(session, gid, org_id=org_id, customer_id=customer_id)
+        out[gid] = g.name if g is not None else HIDDEN_GLOSSARY
+    return out
+
+
 def workflow_package_view(
-    session, wf, steps, *, has_guide=None, has_context=None, glossary_names=None
+    session,
+    wf,
+    steps,
+    *,
+    has_guide=None,
+    has_context=None,
+    glossary_names=None,
+    template_reader=None,
 ) -> list:
     """One ``{index, id, name, type, role, package, verify}`` object per step — the whole
     workflow's package view, single-sourced for the builder panel, the CLI block +
@@ -597,7 +646,10 @@ def workflow_package_view(
     computed them (the web route, the CLI/api read path) to avoid a duplicate query; each
     is computed here once per workflow when omitted (QA-8 #38: `has_context` gates the
     per-document Context fact exactly as `has_guide` gates the style-guide fact, and the
-    CLI/api callers get it for free by not passing it — one cheap LIMIT-1 query, no N+1)."""
+    CLI/api callers get it for free by not passing it — one cheap LIMIT-1 query, no N+1).
+
+    `template_reader` = (customer_id, org_id) of the READER (#1132): a bound template
+    outside that ring is shown as if missing, so its name never reaches the reader."""
     steps = list(steps or [])
     if has_guide is None:
         has_guide = workflow_has_guide(session, wf)
@@ -609,6 +661,8 @@ def workflow_package_view(
     # so each llm_agent step's RESOLVED prompt-source fact ("inline prompt" / "template:
     # <name>" / "default") is single-sourced + N+1-free across the builder/CLI/api.
     bound_templates = _bound_templates(session, steps)
+    if template_reader is not None and bound_templates:
+        bound_templates = _reader_templates(session, bound_templates, *template_reader)
     # #153: one workflow-scope question, asked once -- does ANY step in this workflow judge
     # the text? Without one, the DNT / glossary-adherence verifications cannot run at all.
     has_check = any(_g(x, "step_type") == StepType.LQA for x in steps)

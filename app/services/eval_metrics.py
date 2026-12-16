@@ -435,9 +435,31 @@ def _metric_for(metric_id: str, target_locale: str):
     raise UnknownScorer(metric_id)
 
 
+# #1223: sacreBLEU's TER evaluates up to 1000 shift candidates, each a beam edit distance
+# over the whole hypothesis, in pure Python under the GIL. On repetitive text that is about
+# 1 s at 50 tokens, 4 s at 100 and a minute at 1000. Like the Levenshtein family (#611), an
+# item past this many TER tokens on either side is NOT_APPLICABLE instead of tying up an
+# experiment slot and a CPU core. Sentence-level TER on longer items says little anyway.
+TER_MAX_TOKENS = 100
+TER_TOO_LONG_REASON = f"too long for TER (more than {TER_MAX_TOKENS} tokens)"
+
+
+def _ter_too_long(metric, *texts: str) -> bool:
+    return any(len(metric._preprocess_segment(t or "").split()) > TER_MAX_TOKENS for t in texts)
+
+
 def _sacrebleu_scorer(metric_id: str):
     def _run(source_text, output_text, reference_text, ctx) -> ScoreResult:
         metric, tok = _metric_for(metric_id, ctx.get("target_locale", ""))
+        if metric_id == "ter" and _ter_too_long(metric, output_text, reference_text):
+            return not_applicable(
+                metric_id,
+                TER_TOO_LONG_REASON,
+                metric=metric_id,
+                version=f"sacrebleu {sacrebleu_version()}",
+                signature=str(metric.get_signature()),
+                tokenizer=tok,
+            )
         res = metric.sentence_score(output_text or "", [reference_text or ""])
         return ok_result(
             metric_id,
@@ -529,7 +551,8 @@ def _register_tier0() -> None:
             sig_fn=_sacrebleu_signature("ter"),
             description=(
                 "sacreBLEU TER: translation edit rate, the share of edits needed "
-                "to turn the output into the reference. LOWER IS BETTER."
+                "to turn the output into the reference. LOWER IS BETTER. Items over "
+                f"{TER_MAX_TOKENS} tokens are not scored (not applicable)."
             ),
         )
     )

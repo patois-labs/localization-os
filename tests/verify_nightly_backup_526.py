@@ -10,7 +10,9 @@ dirs.
     (1 / 2 / 3), alert, and leave NO nightly-*.tar.gz for the bad archive;
   * retention counts only verified archives: after a failed run the older good copies are all
     still there, and a PASSED run prunes to exactly KEEP verified ones;
-  * the app is restarted on every path that stopped it, and a failed restart alerts.
+  * the app is restarted on every path that stopped it, and a failed restart alerts;
+  * retention deletes only its own stamped archive names inside BACKUP_DIR: a planted name
+    (with newlines, on POSIX file systems) never deletes files in APP_DIR (#1509).
 
 Final line: "NIGHTLY BACKUP 526 OK".
 """
@@ -298,6 +300,32 @@ def main():
         proc, alerts, calls, nightly = h.run(STUB_VERIFY="PASSED", STUB_START_FAIL=1)
         if proc.returncode == 0 or "restart" not in alerts.lower():
             _fail(f"a failed restart was silent: rc={proc.returncode} alerts={alerts!r}")
+
+        # --- security run 5 (#1509): retention only touches its own archive names --------
+        h.seed()
+        old = time.time() - 50000
+        planted = []
+        names = ["nightly-planted.tar.gz", "unverified-nightly-x.tar.gz"]
+        if os.name != "nt":  # NTFS cannot hold a newline in a name
+            names.append("nightly-0\n.env\ndocker-compose.yml\n.tar.gz")
+        for name in names:
+            f = h.bk / name
+            f.write_bytes(b"planted")
+            os.utime(f, (old, old))
+            planted.append(f)
+        for name in (".env", "docker-compose.yml"):
+            (h.app / name).write_bytes(b"keep me")
+        proc, alerts, calls, nightly = h.run(STUB_VERIFY="PASSED")
+        _expect("retention with planted names", proc, 0, alerts, False)
+        for name in (".env", "docker-compose.yml"):
+            if not (h.app / name).exists():
+                _fail(f"retention deleted APP_DIR/{name}")
+        if [p.name for p in planted if not p.exists()]:
+            _fail("retention deleted a file that is not one of its own archive names")
+        stamped = [n for n in nightly if n != "nightly-planted.tar.gz" and "\n" not in n]
+        if len(stamped) != 3:
+            _fail(f"retention did not keep KEEP=3 stamped archives: {nightly!r}")
+        print("  #1509 retention only deletes this script's own archive names: ok")
     finally:
         h.close()
     print("NIGHTLY BACKUP 526 OK")

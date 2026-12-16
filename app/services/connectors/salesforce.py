@@ -333,7 +333,13 @@ class SalesforceConnector(Connector, ConnectorPlugin):
         return (self.config.get("source_locale") or "en-US").strip() or "en-US"
 
     def _api_version(self) -> str:
-        return (self.config.get("api_version") or API_VERSION).strip() or API_VERSION
+        """The configured REST version ("v65.0"). Anything else is refused: it is a path
+        segment of every call the stored token makes, so a free value could aim it at
+        another sObject's describe (security run 2)."""
+        v = (self.config.get("api_version") or API_VERSION).strip() or API_VERSION
+        if not re.fullmatch(r"v?\d{1,3}\.\d{1,2}", v):
+            raise ConnectorError(f"api_version must look like {API_VERSION}.")
+        return v if v.startswith("v") else f"v{v}"
 
     def _login_url(self) -> str:
         raw = (self.config.get("login_url") or "").strip() or _LOGIN_SANDBOX

@@ -404,7 +404,19 @@ def lookup_batch(
     return dict(zip(uniq, hits, strict=True))
 
 
-def concordance(session, project_id, q, source_locale, target_locale, limit=25):
+def _hidden_keys_filter(hide: bool):
+    from sqlalchemy import true
+
+    if not hide:
+        return true()
+    from app.services.tm_module import hidden_key_tm_clause
+
+    return hidden_key_tm_clause()
+
+
+def concordance(
+    session, project_id, q, source_locale, target_locale, limit=25, *, hide_hidden_keys=False
+):
     """Substring search across the segment TM (source or target).
 
     Filtered + limited in SQL: project scope, locale pair, and a case-insensitive
@@ -432,6 +444,8 @@ def concordance(session, project_id, q, source_locale, target_locale, limit=25):
             _tm_read_scope(SegmentTM, project_id, session, include_sources=False),
             func.lower(SegmentTM.source_text).like(pat, escape="\\")
             | func.lower(SegmentTM.target_text).like(pat, escape="\\"),
+            # #1145: below manager, rows sourced from keys hidden from translators.
+            _hidden_keys_filter(hide_hidden_keys),
         )
         .limit(limit)
     ).all()

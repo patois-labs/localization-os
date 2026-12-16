@@ -833,7 +833,7 @@ async def api_glossary_module_import(gid: int, request: Request):
     from app.kernel import glossary as gloss_engine
     from app.kernel import glossary_module as gm
 
-    data = _b64(body.get("csv_b64"))
+    data = await _b64(body.get("csv_b64"))
     filename = str(body.get("filename") or "")
     strict = bool(body.get("strict"))
     # `concepts=true` is RESERVED (Terminology T2 scope decision): the concept-preserving TBX

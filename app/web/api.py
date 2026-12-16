@@ -33,7 +33,7 @@ Documented in: docs/architecture/surfaces-and-parity.md
 
 from copy import copy as _srp_copy
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlmodel import Session, select
 
@@ -285,12 +285,37 @@ async def api_jira_translate_pending(cid: int, request: Request):
         return blocked
     # #599: a connector run calls the engine and the external system; never on the loop.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.jira_translate_pending, cid, actor=ident["actor"]
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
+            cid,
+            conn_store.jira_translate_pending,
+            actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
+
+
+@router.post("/api/connectors/{cid}/jira/clear-pending")
+async def api_jira_clear_pending(cid: int, request: Request):
+    """Admin only (#1273): empty a Jira connection's PENDING issue keys and the count of
+    refused keys, without translating anything (for a list filled with forged or stale
+    keys). Same gate as the web Clear pending list button; CLI twin `connector
+    jira-clear-pending`."""
+    ident, blocked = _conn_cid_gate(request, cid, security.is_admin, write=True)
+    if blocked:
+        return blocked
+    if ident.get("kind") != "user":
+        return JSONResponse(_FORBIDDEN, status_code=403)
+    conn = conn_store.get(cid)
+    if conn is None or conn.kind != "jira":
+        return JSONResponse({"ok": False, "error": "Not a Jira connection."}, status_code=400)
+    try:
+        n = await deps.offload_blocking(conn_store.jira_clear_pending, cid, actor=ident["actor"])
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+    return JSONResponse({"ok": True, "message": f"Cleared {n} pending issue key(s).", "cleared": n})
 
 
 @router.post("/api/connectors/{cid}/jira/count")
@@ -303,7 +328,9 @@ async def api_jira_count(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -314,7 +341,8 @@ async def api_jira_count(cid: int, request: Request):
     if isinstance(keys, str):
         keys = [keys]
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.jira_count,
             cid,
             jql=payload.get("jql"),
@@ -322,7 +350,7 @@ async def api_jira_count(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -334,7 +362,9 @@ async def api_confluence_translate(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -344,9 +374,11 @@ async def api_confluence_translate(cid: int, request: Request):
         pages = [pages]
     # #599: a connector run calls the engine and the external system; never on the loop.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.confluence_translate,
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
             cid,
+            conn_store.confluence_translate,
             page_ids=pages,
             space_key=payload.get("space_key"),
             cql=payload.get("cql"),
@@ -354,7 +386,7 @@ async def api_confluence_translate(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -441,17 +473,20 @@ async def api_servicenow_resolve_link(cid: int, request: Request):
     target_locale, action:'adopt'|'ignore'}. 'adopt' accepts it (next run updates it while it
     is Draft); 'ignore' drops the row (it re-flags). Never overwrites content, only edits the
     id map."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "payload must be an object."}, status_code=400)
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.servicenow_resolve_link,
             cid,
             str(payload.get("source_id") or ""),
@@ -460,7 +495,7 @@ async def api_servicenow_resolve_link(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -560,15 +595,15 @@ async def api_salesforce_translate(cid: int, request: Request):
 async def api_salesforce_rediscover_fields(cid: int, request: Request):
     """Re-run Describe and persist the per-record-type translatable field map
     (CLI/web parity for the 'rediscover fields' action)."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.salesforce_rediscover_fields, cid, actor=ident["actor"]
+        ok, msg, summary = await deps.offload_long(
+            request, conn_store.salesforce_rediscover_fields, cid, actor=ident["actor"]
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -585,17 +620,20 @@ async def api_notion_resolve_link(cid: int, request: Request):
     page the map never created. POST {source_id, target_locale, action:'adopt'|'ignore'}.
     'adopt' accepts it (next run updates it); 'ignore' drops the row (it re-flags).
     Never overwrites content — only edits the id map (CLI/web parity)."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "payload must be an object."}, status_code=400)
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.notion_resolve_link,
             cid,
             str(payload.get("source_id") or ""),
@@ -604,7 +642,7 @@ async def api_notion_resolve_link(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -622,17 +660,20 @@ async def api_helpscout_resolve_link(cid: int, request: Request):
     target article the map never created. POST {source_id, target_locale,
     action:'adopt'|'ignore'}. 'adopt' accepts it (next run updates it); 'ignore' drops
     the row (it re-flags). Never overwrites content — only edits the id map."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "payload must be an object."}, status_code=400)
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.helpscout_resolve_link,
             cid,
             str(payload.get("source_id") or ""),
@@ -641,7 +682,7 @@ async def api_helpscout_resolve_link(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -659,17 +700,20 @@ async def api_wordpress_resolve_link(cid: int, request: Request):
     linked target post the map never created. POST {source_id, target_locale,
     action:'adopt'|'ignore'}. 'adopt' accepts it (next run updates it); 'ignore' drops the
     row (it re-flags). Never overwrites content — only edits the id map."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "payload must be an object."}, status_code=400)
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.wordpress_resolve_link,
             cid,
             str(payload.get("source_id") or ""),
@@ -678,8 +722,26 @@ async def api_wordpress_resolve_link(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
+
+
+def _airtable_source_block(ident, conn, payload):
+    """#1606: both webhook doors inherit the saved-credential scope authority."""
+    source = str(payload.get("source_field") or "").strip()
+    if not source:
+        return None
+    refusal = conn_store.scope_admin_error(
+        "airtable",
+        conn,
+        {"source_field": source},
+        caller_is_admin=(not security.auth_required())
+        or (ident.get("kind") == "user" and security.is_admin(ident.get("user"))),
+        actor=ident.get("actor", ""),
+    )
+    if refusal:
+        return JSONResponse({"ok": False, "error": refusal}, status_code=403)
+    return None
 
 
 @router.post("/api/connectors/{cid}/airtable/webhook/register")
@@ -687,17 +749,23 @@ async def api_airtable_webhook_register(cid: int, request: Request):
     """Register the official Airtable webhook (Phase 2). CLI-parity mirror of
     `connector airtable-webhook register`. Refuses cleanly (400) when app_base_url
     is not a public https URL (Airtable cannot reach localhost)."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "payload must be an object."}, status_code=400)
+    blocked = _airtable_source_block(ident, conn_store.get(cid), payload)
+    if blocked:
+        return blocked
     try:
-        ok, msg = await deps.offload_blocking(
+        ok, msg = await deps.offload_long(
+            request,
             conn_store.register_airtable_webhook,
             cid,
             base_id=payload.get("base_id"),
@@ -706,7 +774,7 @@ async def api_airtable_webhook_register(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 
@@ -714,15 +782,15 @@ async def api_airtable_webhook_register(cid: int, request: Request):
 async def api_airtable_webhook_unregister(cid: int, request: Request):
     """Delete the official Airtable webhook + clear its stored state. CLI-parity
     mirror of `connector airtable-webhook unregister`."""
-    ident, blocked = _conn_gate(request, cid)
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        ok, msg = await deps.offload_blocking(
-            conn_store.unregister_airtable_webhook, cid, actor=ident["actor"]
+        ok, msg = await deps.offload_long(
+            request, conn_store.unregister_airtable_webhook, cid, actor=ident["actor"]
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 
@@ -738,7 +806,7 @@ async def api_airtable_webhook_status(cid: int, request: Request):
             {"ok": True, **await deps.offload_blocking(conn_store.airtable_webhook_status, cid)}
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
 
 
 @router.post("/api/connectors/{cid}/airtable/webhook/translate-pending")
@@ -750,11 +818,16 @@ async def api_airtable_webhook_translate_pending(cid: int, request: Request):
         return blocked
     # #599: a connector run calls the engine and the external system; never on the loop.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.consume_airtable_payloads, cid, actor=ident["actor"], force=True
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
+            cid,
+            conn_store.consume_airtable_payloads,
+            actor=ident["actor"],
+            force=True,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -767,11 +840,11 @@ async def api_airtable_webhook_health(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        ok, msg, info = await deps.offload_blocking(
-            conn_store.check_airtable_webhook_health, cid, transport=None
+        ok, msg, info = await deps.offload_long(
+            request, conn_store.check_airtable_webhook_health, cid, transport=None
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **info}, status_code=200 if ok else 400)
 
 
@@ -780,11 +853,14 @@ async def api_airtable_create_records(cid: int, request: Request):
     """Create new Airtable record(s) (round-2 #1). Body: {rows:[{field:value},...],
     base?, table?, typecast?}. Manual/API-triggered only — NOT part of the auto sync.
     CLI-parity mirror of `connector airtable-record create`."""
-    ident, blocked = _conn_gate(request, cid)
+    # #1319: creating rows changes the shared remote table: the #1166 write ring applies.
+    ident, blocked = _conn_gate(request, cid, write=True)
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -793,7 +869,8 @@ async def api_airtable_create_records(cid: int, request: Request):
     if isinstance(rows, dict):
         rows = [rows]
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.airtable_create_records,
             cid,
             rows if isinstance(rows, list) else [],
@@ -803,7 +880,7 @@ async def api_airtable_create_records(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -818,7 +895,9 @@ async def api_airtable_delete_records(cid: int, request: Request):
     if ident.get("kind") != "user":
         return JSONResponse(_FORBIDDEN, status_code=403)
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -827,7 +906,8 @@ async def api_airtable_delete_records(cid: int, request: Request):
     if isinstance(rec, str):
         rec = [rec]
     try:
-        ok, msg, summary = await deps.offload_blocking(
+        ok, msg, summary = await deps.offload_long(
+            request,
             conn_store.airtable_delete_records,
             cid,
             rec if isinstance(rec, list) else [],
@@ -836,7 +916,7 @@ async def api_airtable_delete_records(cid: int, request: Request):
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -851,7 +931,9 @@ async def api_airtable_webhook(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -861,13 +943,20 @@ async def api_airtable_webhook(cid: int, request: Request):
         rec = [rec]
     if not rec and payload.get("record_id"):
         rec = [payload["record_id"]]
+    # #1276: the source column is the connection's (admin-set) source_field; a non-admin
+    # caller may repeat it but not swap in another column to copy into translation columns.
+    blocked = _airtable_source_block(ident, conn_store.get(cid), payload)
+    if blocked:
+        return blocked
     # keep the historical webhook attribution for the shared connector token
     actor = ident["actor"] if ident["kind"] == "user" else "airtable-automation"
     # #599: a connector run calls the engine and the external system; never on the loop.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.dynamic_translate,
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
             cid,
+            conn_store.dynamic_translate,
             base_id=payload.get("base_id"),
             table=payload.get("table"),
             record_ids=rec,
@@ -876,7 +965,7 @@ async def api_airtable_webhook(cid: int, request: Request):
             actor=actor,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -1031,7 +1120,9 @@ async def api_connector_create(request: Request):
     if blocked:
         return blocked
     try:
-        body = await request.json()
+        body = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         body = {}
     if not isinstance(body, dict):
@@ -1091,7 +1182,16 @@ async def api_connector_create(request: Request):
     ct_raw = "" if ct_raw in (None, "") else str(ct_raw)
     # store.create confines the new connection to the caller's own customer binding
     # (bound callers) and stamps the org, so a bound caller can never plant a
-    # cross-customer/global connection.
+    # cross-customer/global connection. The binding must be passed for that to hold
+    # (security, #819); an unbound caller's customer_id must
+    # name an active customer of its own org, as the web route requires.
+    bound_cust = deps._ident_customer_id(ident)
+    if bound_cust is None and cust_raw:
+        from app.kernel import customers as _customers
+
+        with Session(engine) as s:
+            if _customers.selectable(s, cust_raw, org_id=org_id) is None:
+                return JSONResponse({"ok": False, "error": "customer not found."}, status_code=404)
     try:
         conn = await deps.offload_blocking(
             conn_store.create,
@@ -1103,9 +1203,10 @@ async def api_connector_create(request: Request):
             org_id=org_id,
             customer_id=cust_raw,
             content_type_id=ct_raw,
+            bound_customer_id=bound_cust,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     except conn_store.ConnectorError as exc:  # e.g. an unreadable base URL (gate round 2)
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     audit.log(
@@ -1129,7 +1230,9 @@ async def api_connector_update(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        body = await request.json()
+        body = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         body = {}
     if not isinstance(body, dict):
@@ -1141,6 +1244,10 @@ async def api_connector_update(cid: int, request: Request):
     if cfg is not None and not isinstance(cfg, dict):
         return JSONResponse({"ok": False, "error": "config must be an object."}, status_code=400)
     conn = conn_store.get(cid)
+    # #468 write ring: a shared global connection is read-only for a customer-bound caller
+    # (security, #880, #913).
+    if access.customer_write_blocks(deps._ident_customer_id(ident), conn.customer_id):
+        return JSONResponse({"ok": False, "error": access.SHARED_ASSET_READ_ONLY}, status_code=403)
     blocked = _jira_schedule_admin_block(ident, conn.kind, cfg=cfg)
     if blocked:
         return blocked
@@ -1148,6 +1255,20 @@ async def api_connector_update(cid: int, request: Request):
     # base/table is the scope every per-call override is checked against, so a
     # non-admin may not move it while the connection holds a saved credential.
     # /api update never carries credentials, so there is no own-token escape here.
+    is_admin = (not security.auth_required()) or security.is_admin(ident.get("user"))
+    undeclared = conn_store.undeclared_config_keys(conn, cfg) if not is_admin else []
+    if undeclared:
+        # Run 5 hardening (after #1390 / #1498): a connector may read keys its form does not
+        # declare (aliases, legacy names), so a non-admin may only set the declared settings,
+        # as the web form does via _form_to_cfg_secret. A stored value posted back is fine.
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"Only an admin can set '{undeclared[0]}' on a {conn.kind} "
+                "connection: it is not one of the connection's settings.",
+            },
+            status_code=403,
+        )
     retarget_err = conn_store._airtable_retarget_error(
         conn,
         cfg if isinstance(cfg, dict) else {},
@@ -1176,6 +1297,19 @@ async def api_connector_update(cid: int, request: Request):
         upd["customer_id"] = (
             "" if body.get("customer_id") in (None, "") else str(body.get("customer_id"))
         )
+        # Same rule as create (#819): an unbound caller may only name an active customer of
+        # its own org. A bound caller's value is ignored by store.update (it keeps the scope).
+        if upd["customer_id"] and deps._ident_customer_id(ident) is None:
+            from app.kernel import customers as _customers
+
+            with Session(engine) as s:
+                if (
+                    _customers.selectable(s, upd["customer_id"], org_id=deps._ident_org_id(ident))
+                    is None
+                ):
+                    return JSONResponse(
+                        {"ok": False, "error": "customer not found."}, status_code=404
+                    )
     if "content_type_id" in body:
         upd["content_type_id"] = (
             "" if body.get("content_type_id") in (None, "") else str(body.get("content_type_id"))
@@ -1197,7 +1331,7 @@ async def api_connector_update(cid: int, request: Request):
             **upd,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     except conn_store.ConnectorError as exc:  # an unreadable base URL, a language refusal
         return JSONResponse(
             {"ok": False, "error": str(exc)}, status_code=getattr(exc, "status", 400)
@@ -1206,25 +1340,39 @@ async def api_connector_update(cid: int, request: Request):
 
 
 @router.post("/api/connectors/{cid}/test")
-def api_connector_test(cid: int, request: Request):
+async def api_connector_test(cid: int, request: Request):
     """Test a connection's stored credentials against the external system (mirrors
     `connector test`). can_tune_ai, ringed (ring before role)."""
     ident, blocked = _conn_cid_gate(request, cid, security.can_tune_ai)
     if blocked:
         return blocked
-    ok, msg = conn_store.test_connection(cid, actor=ident["actor"])
+    # #1117: only an admin sees why a target was blocked or unreachable.
+    try:
+        ok, msg = await deps.offload_long(
+            request,
+            conn_store.test_connection,
+            cid,
+            actor=ident["actor"],
+            # #1285: tenant admins must not see host-network details.
+            show_detail=(not security.auth_required())
+            or (security.is_admin(ident.get("user")) and not access.multi_org_active()),
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     return JSONResponse({"ok": bool(ok), "message": msg}, status_code=200 if ok else 400)
 
 
 @router.post("/api/connectors/{cid}/browse")
-def api_connector_browse(cid: int, request: Request):
+async def api_connector_browse(cid: int, request: Request):
     """List a connection's containers (Airtable bases / Jira projects / Confluence
     spaces) (mirrors `connector browse`). can_tune_ai, ringed (ring before role)."""
     _ident, blocked = _conn_cid_gate(request, cid, security.can_tune_ai)
     if blocked:
         return blocked
     try:
-        containers = conn_store.containers(cid)
+        containers = await deps.offload_long(request, conn_store.containers, cid)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return JSONResponse({"ok": True, "containers": containers})
@@ -1236,11 +1384,13 @@ async def api_connector_schedule(cid: int, request: Request):
     can_tune_ai, ringed (ring before role). Body: every_minutes (N) OR off:true."""
     from app.kernel import scheduler
 
-    ident, blocked = _conn_cid_gate(request, cid, security.can_tune_ai)
+    ident, blocked = _conn_cid_gate(request, cid, security.can_tune_ai, write=True)
     if blocked:
         return blocked
     try:
-        body = await request.json()
+        body = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         body = {}
     if not isinstance(body, dict):
@@ -1289,7 +1439,9 @@ async def api_connector_prune_config(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -1300,5 +1452,5 @@ async def api_connector_prune_config(cid: int, request: Request):
             conn_store.prune_orphaned_config, cid, apply=apply, actor=ident["actor"]
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": True, **rep})

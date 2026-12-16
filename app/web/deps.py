@@ -10,6 +10,7 @@ import html as _html
 import logging
 import re
 import secrets
+import threading
 from datetime import date, datetime
 from pathlib import Path
 
@@ -186,9 +187,128 @@ async def offload_parse(func, *args, **kwargs):
 offload_blocking = offload_parse
 
 
-def busy_response(message: str | None = None) -> JSONResponse:
-    """The retryable 503 for WorkerBusy on a JSON route."""
-    from app.web.streaming import retry_after
+async def offload_check(func, *args) -> tuple[bool, str]:
+    """An (ok, message) validator such as srx.validate, run by offload_blocking (#1399: a
+    1 MB SRX ruleset compiles for seconds). No free worker is (False, the busy message)."""
+    try:
+        return await offload_blocking(func, *args)
+    except WorkerBusy as exc:
+        return False, str(exc)
+
+
+async def request_json(request):
+    """`await request.json()` with the parse off the event loop for a body over 64 KiB
+    (#1242, as api_cli_common._json does since #1073): Starlette's Request.json() runs
+    json.loads on the loop, so one big body stalled every request in the process. Raises
+    ValueError for a body that is not JSON and HTTPException 503 when no worker is free."""
+    from app.web.api_cli_common import _loads
+
+    return await _loads(await request.body())
+
+
+async def tmx_form(request: Request):
+    """#1613: the large TMX allowance is for one spooled file, not resident fields."""
+    async with request.form(max_files=1, max_fields=8, max_part_size=64 * 1024) as form:
+        yield form
+
+
+class TooManyHeld(WorkerBusy):
+    """The caller (or its org) already holds its share of long-running work (offload_long)."""
+
+
+async def offload_long(request, func, *args, **kwargs):
+    """offload_blocking for work that can run for minutes (an A/B run, a synchronous job):
+    #1321 #1243. It is a long holder (app/web/streaming.long_hold): a per-principal and
+    per-org cap, and only the long half of the stream pool, so one member cannot fill the
+    pool uploads, engine calls and sign-in use. Raises TooManyHeld (429) over the cap and
+    WorkerBusy (503) when no worker comes free."""
+    from app.web.streaming import TOO_MANY_STREAMS_MESSAGE, long_hold, principal_for
+
+    async with long_hold(*await principal_for(request.scope)) as refused:
+        if refused == "too_many_streams":
+            raise TooManyHeld(TOO_MANY_STREAMS_MESSAGE)
+        if refused is not None:
+            raise WorkerBusy(UPLOAD_CAPACITY_MESSAGE)
+        return await offload_blocking(func, *args, **kwargs)
+
+
+def refusal_response(refused: str) -> JSONResponse:
+    """The answer for a streaming.long_slot refusal: 429 too_many_streams, else 503."""
+    from app.web.streaming import TOO_MANY_STREAMS_MESSAGE
+
+    if refused == "too_many_streams":
+        return busy_response(TooManyHeld(TOO_MANY_STREAMS_MESSAGE))
+    return busy_response()
+
+
+# #1490: the editor AI helpers (alternates, tag repair, glossary suggestions) are sync routes
+# that hold one of the shared sync-route threads for a whole provider call. In-flight caps
+# per principal, per org (multi-org only) and for the process keep a few clicks from
+# filling the pool every other sync page needs.
+EDITOR_AI_PER_PRINCIPAL = 2
+EDITOR_AI_PER_ORG = 4
+EDITOR_AI_TOTAL = 8
+EDITOR_AI_BUSY_MESSAGE = (
+    "Too many AI helper requests are running for this account. Wait for one to finish, then retry."
+)
+_editor_ai_lock = threading.Lock()
+_editor_ai_counts: dict = {}
+
+
+class EditorAiSlot:
+    """One admitted editor AI helper call; release() gives its places back (idempotent)."""
+
+    def __init__(self, keys):
+        self._keys = keys
+
+    def release(self) -> None:
+        with _editor_ai_lock:
+            for key in self._keys:
+                left = _editor_ai_counts.get(key, 0) - 1
+                if left > 0:
+                    _editor_ai_counts[key] = left
+                else:
+                    _editor_ai_counts.pop(key, None)
+            self._keys = []
+
+
+def editor_ai_admit(request) -> "EditorAiSlot | None":
+    """#1490: a slot for one editor AI helper call, or None when the caller, its org or the
+    process is at its cap (answer 429). Release it when the provider call is over."""
+    from app.kernel import access
+    from app.web.streaming import principal_of
+
+    holder, org = principal_of(request.scope)
+    keys = ["*", f"editor_ai:{holder}"]
+    caps = [EDITOR_AI_TOTAL, EDITOR_AI_PER_PRINCIPAL]
+    if org is not None and access.multi_org_active():
+        keys.append(f"editor_ai_org:{org}")
+        caps.append(EDITOR_AI_PER_ORG)
+    with _editor_ai_lock:
+        if any(_editor_ai_counts.get(k, 0) >= cap for k, cap in zip(keys, caps, strict=True)):
+            return None
+        for key in keys:
+            _editor_ai_counts[key] = _editor_ai_counts.get(key, 0) + 1
+    return EditorAiSlot(keys)
+
+
+def editor_ai_busy_response() -> JSONResponse:
+    """The 429 for an editor AI helper over its in-flight cap (#1490)."""
+    return JSONResponse(
+        {"ok": False, "code": "too_many_requests", "error": EDITOR_AI_BUSY_MESSAGE},
+        status_code=429,
+        headers={"Retry-After": "10"},
+    )
+
+
+def busy_response(message: "str | Exception | None" = None) -> JSONResponse:
+    """The retryable 503 for WorkerBusy on a JSON route (429 for TooManyHeld)."""
+    from app.web.streaming import retry_after, too_many_response
+
+    if isinstance(message, TooManyHeld):
+        return too_many_response()
+    if isinstance(message, Exception):
+        message = str(message)
 
     wait = retry_after()
     return JSONResponse(
@@ -714,6 +834,16 @@ templates.env.globals["can_edit_step_prompt"] = _can_edit_step_prompt
 # reports.can_see_cost). Templates ask this one predicate; the figures are withheld in the
 # server-rendered markup, never merely hidden by CSS. Auth off: session_user is the system admin.
 templates.env.globals["can_see_ai_spend"] = security.can_manage
+
+
+def can_see_install_spend(user) -> bool:
+    """The INSTALL-WIDE spend ledger and cap (every tenant's priced calls in one figure) are a
+    host read under multi-org: a tenant's manager or admin gets only the tripped state
+    (security, #1141). Single tenant: manager and up, as before."""
+    return security.can_manage(user) and not access.multi_org_active()
+
+
+templates.env.globals["can_see_install_spend"] = can_see_install_spend
 # is_admin gates the (admin-only) delete controls added by SPEC-rename-delete so a
 # linguist never sees a Delete button that would 403 on submit (the server still
 # enforces _admin_block regardless of what the UI renders).
@@ -1148,14 +1278,14 @@ def feature_block(request: Request, slug: str):
     `_flag_off_block` bodies re-point at in Wave 2; the middleware is layer 1, this
     is layer 2 at the route."""
     if not features.is_enabled(slug):
-        return _error_page(request, 404, "Not found.")
+        return _error_page(request, 404, features.REMOVED_REFUSAL)
     return None
 
 
 def feature_api_block(slug: str):
     """Shared /api kill switch: a JSON 404 when the `slug` feature is off, else None."""
     if not features.is_enabled(slug):
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        return JSONResponse({"ok": False, "error": features.REMOVED_REFUSAL}, status_code=404)
     return None
 
 
@@ -1489,6 +1619,11 @@ def _resolve_api_identity(request: Request) -> dict | None:
 
         return mcp_as.api_identity(sent)
     key = apikeys.verify_key(sent)
+    if key and apikeys.scope_set(key.scopes or "") & apikeys.CLOSED_SCOPES:
+        # #1101: a SCIM key is the identity provider's closed provisioning credential. It
+        # authenticates only on /scim/v2 (scim.resolve_identity), never on /api, where its
+        # admin owner's role would otherwise ride along with the implied "api" grant.
+        return None
     if key:
         from sqlmodel import Session
 
@@ -1516,6 +1651,9 @@ def _resolve_api_identity(request: Request) -> dict | None:
                 "scopes": key.scopes or "api",
                 # HOME org (linchpin): super-admin included, None with gate off.
                 "org_id": access.current_org_id(user),
+                # Security run 4 (#1244): the calling key's own expiry, so a key minted
+                # over /api from this one can never outlive it.
+                "key_expires_at": key.expires_at,
             }
     # constant_time_eq (not a raw secrets.compare_digest): `sent` is the latin-1-decoded
     # X-Loc-Token header, so a non-ASCII value (raw bytes the wire allows) would make

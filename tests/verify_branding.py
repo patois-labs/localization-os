@@ -111,6 +111,7 @@ _FROZEN_TOKENS = {
         "app/templates/help.html",
         "docs/CLI.md",
         "tests/verify_external_step.py",
+        "tests/verify_sec_locos5_auth.py",  # #1514 vendor-quotes claim probe
         "tests/verify_vendor_",
         "tools/vendor_studio/",
     ),

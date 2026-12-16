@@ -614,14 +614,23 @@ def _shopify_build_payload(prep, loc, seg0_target, mapping):
 
     Each entry is {key: {"value": translated, "src": source_text}} so write_target can
     detect source drift before registering (HIGH-2)."""
+    from app.filters.html_filter import escape_added_markup
+
     title_key = prep.extra["title_key"]
     src_by_key = prep.extra["src_by_key"]
     out: dict = {}
+
+    def entry(key, value):
+        # #876: a registered translation is live at once and themes render body_html (and
+        # often the title) as HTML: markup the source value does not have is literal text
+        src = src_by_key.get(key, "")
+        return {"value": escape_added_markup(src, str(value)), "src": src}
+
     if title_key is not None and seg0_target is not None:
-        out[title_key] = {"value": seg0_target, "src": src_by_key.get(title_key, "")}
+        out[title_key] = entry(title_key, seg0_target)
     for key in prep.extra["body_keys"]:
         if key in mapping:
-            out[key] = {"value": mapping[key], "src": src_by_key.get(key, "")}
+            out[key] = entry(key, mapping[key])
     # Operator-visible INCOMPLETE marker — only on a PARTIAL write (out non-empty). An
     # all-held write returns {} and stays the taxonomy-F held_back path (no double count).
     if out:

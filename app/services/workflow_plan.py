@@ -33,7 +33,9 @@ def plan(session, workflow_id, doc, locale):
         select(Segment.id).where(Segment.document_id == doc.id, Segment.target_locale == locale)
     ).first()
     if present is None:
-        raise ValueError(f"locale {locale!r} not on document {doc.id}.")
+        # #1329/#1337: never quote the requested locale (?locale= is link-controlled and
+        # the web route shows this text on the themed error page).
+        raise ValueError(f"That locale is not on document {doc.id}.")
     project = session.get(Project, doc.project_id)
     wid = workflows.resolve_variant(
         session,

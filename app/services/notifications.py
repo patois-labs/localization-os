@@ -25,6 +25,8 @@ Documented in: docs/architecture/incident-response-and-observability.md
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from datetime import datetime
 
 from sqlmodel import Session, select
@@ -445,22 +447,88 @@ def query_notify_enabled() -> bool:
     return settings.get("notify_on_query", "1") == "1"
 
 
-def _query_body(org: str, subject_line: str, message_text: str, tid, lead: str) -> str:
+#: #1465: query mails one author may cause to one recipient per hour (opens and replies).
+#: Past it the post still lands in the app; only the mail is skipped. Process-local.
+QUERY_MAILS_PER_SENDER_HOUR = 30
+_query_mail_log: dict = {}
+_query_mail_lock = threading.Lock()
+
+
+def _query_mail_allowed(actor: str, to: str) -> bool:
+    """#1465: a sliding one-hour budget per (author, recipient) pair, so a low-trust author
+    (a viewer may open threads and post) cannot drive unbounded mail to staff. Vendor
+    callers pass a stable vendor:id identity (#1589); only system mail has no author."""
+    if not actor:
+        return True
+    now = time.monotonic()
+    key = (actor.lower(), (to or "").lower())
+    with _query_mail_lock:
+        if len(_query_mail_log) > 10000:
+            _query_mail_log.clear()
+        recent = [t for t in _query_mail_log.get(key, ()) if now - t < 3600]
+        if len(recent) >= QUERY_MAILS_PER_SENDER_HOUR:
+            _query_mail_log[key] = recent
+            return False
+        recent.append(now)
+        _query_mail_log[key] = recent
+        return True
+
+
+def _query_recipient(s: Session, email: str, thread_id) -> str:
+    """#1458/#1459: a query mail recipient is an active user who can still open the thread
+    (the get_thread rule: project visibility and the #1302 hidden-key gate); else ""."""
+    from sqlmodel import func
+
+    from app.services import query_threads
+
+    to = _active_email(s, email)
+    if not to:
+        return ""
+    user = s.exec(select(User).where(func.lower(User.email) == to.lower())).first()
+    try:
+        query_threads._visible_thread(s, user, thread_id)
+    except query_threads.QueryNotFound:
+        return ""
+    return to
+
+
+def _query_body(
+    org: str,
+    subject_line: str,
+    message_text: str,
+    tid,
+    lead: str,
+    *,
+    vendor_label=None,
+    author_label="unknown author",
+) -> str:
     """The plain-text body shared by the three query mails. The user's subject + the
-    message text live HERE, never in a header. The §4.6 limits block ships verbatim."""
+    message text live HERE, never in a header. The §4.6 limits block ships verbatim.
+
+    #1460: a vendor's text (`vendor_label` set) is external content: it follows the
+    platform's link line, under a line naming the vendor, with every line quoted "> ", so it
+    can never pass for the platform's own lines."""
     base_url = settings.external_base_url()
     if base_url:
         # /queries/{id} exists in this tree; never emit a live /my-work URL (H-3).
         link_line = f"Open it here: {base_url}/queries/{tid}"
     else:
         link_line = f"Open {org} and go to the Queries list (query #{tid})."
-    parts = [lead, ""]
+    parts = [lead, "", link_line, ""]
     if subject_line:
-        parts.append(f"Subject: {subject_line}")
-    if (message_text or "").strip():
-        parts.append("")
-        parts.append(message_text.strip())
-    parts += ["", link_line, "", _QUERY_LIMITS_BLOCK, ""]
+        # #1590: the thread subject stays untrusted even on later human replies.
+        parts += [
+            "Query subject (user supplied), quoted:",
+            "> Subject: " + _flatten_header(subject_line),
+        ]
+    if vendor_label is not None:
+        label = _flatten_header(vendor_label or "") or "unnamed vendor"
+        parts += ["", f"Reply from vendor {label} (external), quoted:"]
+    elif (message_text or "").strip():
+        # #1588: human authors, including customer clients, use the same quoting.
+        parts += ["", f"Reply from {_flatten_header(author_label)} (user supplied), quoted:"]
+    parts += ["> " + line for line in (message_text or "").strip().splitlines()]
+    parts += ["", _QUERY_LIMITS_BLOCK, ""]
     return "\n".join(parts) + "\n"
 
 
@@ -482,7 +550,8 @@ def on_query_opened(thread_id: int, actor_email: str = "") -> bool:
         thread = s.get(QueryThread, thread_id)
         if thread is None:
             return False
-        to = _active_email(s, thread.assignee_email)  # M-4: active-user at SEND time
+        # M-4: active-user at SEND time; #1458/#1459: and still able to open the thread.
+        to = _query_recipient(s, thread.assignee_email, thread_id)
         if not to or to.lower() == actor:  # L-5: subtract the actor
             return False
         project = s.get(Project, thread.project_id)
@@ -494,6 +563,13 @@ def on_query_opened(thread_id: int, actor_email: str = "") -> bool:
             .order_by(QueryPost.created_at, QueryPost.id)
         ).first()
         first_body = first.body if first else ""
+        author_label = first.author if first else thread.author
+        sender = f"vendor:{first.vendor_id}" if first and first.author_kind == "vendor" else actor
+        if not _query_mail_allowed(sender, to):
+            return False  # #1465/#1589: vendor identity, never the empty actor exemption
+        first_vendor = (
+            (first.author_label or "") if first and first.author_kind == "vendor" else None
+        )
         tid = thread.id
     org = _org()
     try:
@@ -501,7 +577,13 @@ def on_query_opened(thread_id: int, actor_email: str = "") -> bool:
             to,
             _query_header(org, proj_name, tid),
             _query_body(
-                org, subject_line, first_body, tid, "A query was opened and assigned to you."
+                org,
+                subject_line,
+                first_body,
+                tid,
+                "A query was opened and assigned to you.",
+                vendor_label=first_vendor,
+                author_label=author_label,
             ),
         )
     except Exception:
@@ -523,21 +605,34 @@ def on_query_post(thread_id: int, post_id: int, actor_email: str) -> int:
             return 0
         recips = set()
         for cand in (thread.author, thread.assignee_email):
-            c = _active_email(s, cand)  # M-4: active-user re-validation at SEND
+            c = _query_recipient(s, cand, thread_id)  # M-4 + #1458/#1459 at SEND
             if c and c.lower() != actor:  # minus the actor
                 recips.add(c)
         project = s.get(Project, thread.project_id)
         proj_name = _flatten_header((getattr(project, "name", "") or "") or "a project")
         subject_line = _flatten_header(thread.subject or "")
         post_body = post.body or ""
+        author_label = post.author
+        sender = f"vendor:{post.vendor_id}" if post.author_kind == "vendor" else actor
+        vendor_label = (post.author_label or "") if post.author_kind == "vendor" else None
         tid = thread.id
     if not recips:
         return 0
     org = _org()
     header = _query_header(org, proj_name, tid)
-    body = _query_body(org, subject_line, post_body, tid, "A new reply was posted.")
+    body = _query_body(
+        org,
+        subject_line,
+        post_body,
+        tid,
+        "A new reply was posted.",
+        vendor_label=vendor_label,
+        author_label=author_label,
+    )
     sent = 0
     for to in sorted(recips):
+        if not _query_mail_allowed(sender, to):
+            continue  # #1465: this author already mailed this recipient enough this hour
         try:
             if mailer.send(to, header, body):
                 sent += 1
@@ -556,7 +651,7 @@ def on_query_closed(thread_id: int, actor_email: str) -> bool:
         thread = s.get(QueryThread, thread_id)
         if thread is None:
             return False
-        author = _active_email(s, thread.author)  # M-4: active-user at SEND time
+        author = _query_recipient(s, thread.author, thread_id)  # M-4 + #1458/#1459
         if not author or author.lower() == actor:
             return False
         project = s.get(Project, thread.project_id)

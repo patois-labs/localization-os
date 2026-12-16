@@ -113,13 +113,6 @@ async def vendor_return_callback(request: Request):
 
     Tenant scoping is structural: the claim token IS the leg, and the leg names the one
     document + locale + customer its content may reach."""
-    # ffadmin Wave 3 (MEDIUM-4): layer-2 kill switch, BEFORE any body read or signature
-    # work -- a JSON 404 byte-identical to the middleware's (deps.feature_block routes
-    # /webhooks/ errors to JSON), so a switched-off vendor webhook is non-enumerable at
-    # both layers.
-    blocked = deps.feature_block(request, "vendors")
-    if blocked:
-        return blocked
     from app.kernel import vendor_return
 
     cap = config.WEBHOOK_MAX_BODY_BYTES
@@ -144,53 +137,87 @@ async def vendor_return_callback(request: Request):
         chunks.append(piece)
     body = b"".join(chunks)
     headers = {k: v for k, v in request.headers.items()}  # noqa: C416
-    with Session(engine) as s:
-        try:
+
+    def work():
+        # #1488: authentication, decode and the per-unit admission (glossary matching,
+        # guard lanes) run in the worker pool, never on the event loop.
+        with Session(engine) as s:
+            try:
+                leg = vendor_return.authenticate_callback(s, headers, body)
+            except vendor_return.ReturnAuthError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+            # Layer-2 kill switch (ffadmin Wave 3). Security run 5 (#1514): checked AFTER the
+            # body cap and the signature, so an unsigned prober gets the same 413/403 whether
+            # vendors is on or off; only a caller that signed for a leg learns it is off.
+            blocked = deps.feature_block(request, "vendors")
+            if blocked:
+                return blocked
+            try:
+                # Vendor Wave D: an XLIFF 1.2 return body is transport-decoded into the same
+                # contract dict a JSON body yields (and stamped with THIS authenticated leg's
+                # claim token); a JSON body passes through untouched. A malformed XLIFF raises
+                # ReturnContractError -> the 400 below (one loud refusal, nothing admitted).
+                decoded = vendor_return.decode_return_body(body, leg=leg)
+                summary = vendor_return.admit_return(
+                    s, leg, decoded, actor="vendor-callback", transport="webhook", resume="async"
+                )
+            except vendor_return.ReturnStateError as exc:
+                # L2: the vendor is authenticated but UNTRUSTED, so the webhook response must not
+                # leak internal ids (run/document/dispatch/customer). Log the specific reason;
+                # answer the vendor with a generic-but-honest category.
+                import logging as _logging
+
+                _logging.getLogger("loc_tms.api").warning(
+                    "vendor return webhook dropped (leg %s): %s", getattr(leg, "id", None), exc
+                )
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "applied": False,
+                        "error": "This return could not be applied: the dispatch is no longer "
+                        "open or its run has moved on.",
+                    },
+                    status_code=409,
+                )
+            except vendor_return.ReturnContractError as exc:
+                import logging as _logging
+
+                _logging.getLogger("loc_tms.api").warning(
+                    "vendor return webhook rejected (leg %s): %s", getattr(leg, "id", None), exc
+                )
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "applied": False,
+                        "error": "The return payload was rejected by contract validation.",
+                    },
+                    status_code=400,
+                )
+        return JSONResponse(summary, status_code=200)
+
+    def identity():
+        with Session(engine) as s:
             leg = vendor_return.authenticate_callback(s, headers, body)
-        except vendor_return.ReturnAuthError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
-        try:
-            # Vendor Wave D: an XLIFF 1.2 return body is transport-decoded into the same
-            # contract dict a JSON body yields (and stamped with THIS authenticated leg's
-            # claim token); a JSON body passes through untouched. A malformed XLIFF raises
-            # ReturnContractError -> the 400 below (one loud refusal, nothing admitted).
-            decoded = vendor_return.decode_return_body(body, leg=leg)
-            summary = vendor_return.admit_return(
-                s, leg, decoded, actor="vendor-callback", transport="webhook", resume="async"
-            )
-        except vendor_return.ReturnStateError as exc:
-            # L2: the vendor is authenticated but UNTRUSTED, so the webhook response must not
-            # leak internal ids (run/document/dispatch/customer). Log the specific reason;
-            # answer the vendor with a generic-but-honest category.
-            import logging as _logging
+            return f"vendor:{leg.vendor_id}", leg.org_id
 
-            _logging.getLogger("loc_tms.api").warning(
-                "vendor return webhook dropped (leg %s): %s", getattr(leg, "id", None), exc
-            )
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "applied": False,
-                    "error": "This return could not be applied: the dispatch is no longer "
-                    "open or its run has moved on.",
-                },
-                status_code=409,
-            )
-        except vendor_return.ReturnContractError as exc:
-            import logging as _logging
+    from app.web.streaming import long_hold
 
-            _logging.getLogger("loc_tms.api").warning(
-                "vendor return webhook rejected (leg %s): %s", getattr(leg, "id", None), exc
-            )
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "applied": False,
-                    "error": "The return payload was rejected by contract validation.",
-                },
-                status_code=400,
-            )
-    return JSONResponse(summary, status_code=200)
+    # #1627: the signature check (an HMAC over the body) runs in the bounded parse
+    # pool (offload_parse, which refuses when full), so an unsigned flood never queues the small
+    # bookkeeping pool every long holder relies on.
+    try:
+        holder, org = await deps.offload_parse(identity)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+    except vendor_return.ReturnAuthError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+    try:
+        async with long_hold(holder, org) as refused:
+            if refused:
+                return deps.refusal_response(refused)
+            return await deps.offload_blocking(work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 @router.post("/webhooks/vendor-quotes")
@@ -208,11 +235,6 @@ async def vendor_quote_callback(request: Request):
     the same generic 403 (no claim-token existence oracle). Recording a quote NEVER moves money
     and NEVER advances the leg (approval is the separate, admin-gated spend decision) -- so a
     signed quote message is a low-privilege write bounded to one leg."""
-    # ffadmin Wave 3 (MEDIUM-4): layer-2 kill switch, BEFORE any body read or signature
-    # work -- a JSON 404 byte-identical to the middleware's.
-    blocked = deps.feature_block(request, "vendors")
-    if blocked:
-        return blocked
     from app.kernel import vendor_quote, vendor_return
 
     cap = config.WEBHOOK_MAX_BODY_BYTES
@@ -242,6 +264,12 @@ async def vendor_quote_callback(request: Request):
             leg = vendor_return.authenticate_callback(s, headers, body)
         except vendor_return.ReturnAuthError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        # Layer-2 kill switch (ffadmin Wave 3). Security run 5 (#1514): checked AFTER the
+        # body cap and the signature, so an unsigned prober gets the same 413/403 whether
+        # vendors is on or off; only a caller that signed for a leg learns it is off.
+        blocked = deps.feature_block(request, "vendors")
+        if blocked:
+            return blocked
         try:
             summary = vendor_quote.apply_quote_message(s, leg, body)
         except vendor_quote.QuoteStateError as exc:

@@ -211,6 +211,9 @@ class GlossaryImportIncomplete(ValueError):
         self.content_changed = content_changed
 
 
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9_.\-]{1,32}")
+
+
 class GlossaryCsvHeaderError(ValueError):
     """A glossary CSV whose header row has no `source_term` column (#615). A ValueError, so
     every surface that already shows import refusals shows it; the web routes catch it by
@@ -230,7 +233,15 @@ def _csv_rows(data: bytes):
     # still imports nothing, as before.
     names = [str(n or "").strip() for n in (rows.fieldnames or [])]
     if names and "source_term" not in names:
-        found = ", ".join(n for n in names if n)[:200] or "(blank header)"
+        # Security run 4 (#1333): the refusal reaches the web page as the product's own
+        # error, so only short column-name-shaped headers are named; any other header
+        # (a sentence, a link) is counted, never quoted.
+        shown = [n for n in names if _HEADER_NAME_RE.fullmatch(n)][:8]
+        other = sum(1 for n in names if n) - len(shown)
+        found = ", ".join(shown)
+        if other > 0:
+            found = f"{found} and {other} other column(s)" if found else f"{other} column(s)"
+        found = found or "(blank header)"
         raise GlossaryCsvHeaderError(
             "this glossary CSV has no 'source_term' column, so no terms could be read. "
             "The header row must start with source_term,target_term (optional: dnt, "

@@ -104,10 +104,14 @@ def _is_suppressed(connector, aid, loc):
 def _build_payload(prep, loc, seg0_target, mapping):
     """The write payload for one language. Only translated fields are emitted, so a held or
     empty one keeps whatever the language version already stores."""
+    from app.filters.md_safety import inert_field
+
     ex = prep.extra["ex"]
+    # #1219 (as #938): markup or a script address the source value lacks is written as text
+    src = {u.p_index: u.text for u in prep.body_units}
     out: dict = {}
     if ex.title_field is not None and seg0_target is not None:
-        out[FIELD_PREFIX + ex.title_field] = seg0_target
+        out[FIELD_PREFIX + ex.title_field] = inert_field(prep.title_text, seg0_target, False)
     for name, st in ex._fields.items():
         if st["type"] == "html":
             subs = st["subs"]
@@ -116,7 +120,8 @@ def _build_payload(prep, loc, seg0_target, mapping):
             sub = {str(orig): mapping[pidx] for pidx, orig in subs}
             out[FIELD_PREFIX + name] = st["filter"].build(st["bytes"], sub).decode("utf-8")
         elif st["pindex"] in mapping:
-            out[FIELD_PREFIX + name] = mapping[st["pindex"]]
+            new = mapping[st["pindex"]]
+            out[FIELD_PREFIX + name] = inert_field(src.get(st["pindex"], ""), new, False)
     return out
 
 

@@ -115,12 +115,43 @@ CONTENT_KEYS: frozenset = frozenset(
         "label",
         # custom project field values are customer-entered text under dynamic keys
         "custom_fields",
+        # #1182: glossary senses and term metadata (translator or imported CSV/TBX text)
+        "sense_label",
+        "context_cue",
+        "meta",
+        "usage_example",
+        "subject_field",
+        "part_of_speech",
+        # #1340: glossary-concept/v1 free text (list_assets view=concepts), translator- or
+        # import-authored like the term metadata above
+        "context_example",
+        "geographical_usage",
+        "domain",
+        "subdomain",
+        "homonym_group",
+        "external_id",
+        "cross_refs",
+        "created_by",
+        "meta_overrides",
+        # #1500: term grammatical metadata is free text on every write path, and a
+        # deprecated term's replacement surface is another term's text
+        "grammatical_gender",
+        "grammatical_number",
+        "surface",
+        # #1502: the persisted LQA findings block paraphrases untrusted segment text
+        "lqa_findings",
+        "path",  # #1623: local output paths embed customer-authored filenames
     }
 )
+
+#: #1339: keys whose value is a dict KEYED by remote text (a CMS's own field names, quoted
+#: verbatim by the connector). The dict is listed when it has any key, whatever its values.
+REMOTE_KEYED_KEYS: frozenset = frozenset({"fields_skipped"})
 
 #: Key suffixes that also carry external text (`last_error`, `publish_errors`, `vendor_note`,
 #: `display_name`, `source_text`, `content_base64` is NOT text and is left out).
 CONTENT_SUFFIXES: tuple = (
+    "_path",
     "_error",
     "_errors",
     "_message",
@@ -147,15 +178,20 @@ _KEY_NAMES: frozenset = frozenset({"name", "key", "plural_forms", "forms"})
 #: vendor quotes all reach the agent).
 OWN_TEXT_TOOLS: frozenset = frozenset({"release_manifest", "list_capabilities"})
 
+#: #1499: remote item ids and remote field names in connector run results. mcp_cms accepts
+#: any printable string as a remote item id, so a failure's article_id can carry prose.
+_REMOTE_ID_KEYS: frozenset = frozenset({"article_id", "item_id", "fields_selected"})
+
 #: Tool -> extra content keys (on top of CONTENT_KEYS). Tools not listed are still marked
 #: with CONTENT_KEYS alone unless they are in OWN_TEXT_TOOLS.
 EXTERNAL_TOOLS: dict = {
+    "project_run": _REMOTE_ID_KEYS,  # #1621: native jobs may finish inline
     # content reads (review H3 list)
     "list_keys": _KEY_NAMES,
     "key_changes": _KEY_NAMES,
     "export_keys": _KEY_NAMES,
     "search_tm": frozenset(),
-    "search_workspace": frozenset({"name"}),
+    "search_workspace": frozenset({"name", "subtitle"}),  # #1015: TM/glossary targets, names
     "get_query": frozenset(),
     "list_queries": frozenset(),
     "my_work": frozenset(),
@@ -164,14 +200,14 @@ EXTERNAL_TOOLS: dict = {
     "translate_keys": frozenset(),
     "list_images": frozenset(),
     # jobs and connectors: sync messages quote vendor error text
-    "job_status": frozenset(),
-    "work_status": frozenset(),
-    "connector_status": frozenset(),
-    "connector_pull": frozenset(),
-    "connector_translate": frozenset(),
-    "connector_push": frozenset(),
-    "connector_sync": frozenset(),
-    "connector_retry": frozenset(),
+    "job_status": _REMOTE_ID_KEYS,
+    "work_status": frozenset({"before", "after", "diff"}),  # #1183: step_diff segment text
+    "connector_status": _REMOTE_ID_KEYS,
+    "connector_pull": _REMOTE_ID_KEYS,
+    "connector_translate": _REMOTE_ID_KEYS,
+    "connector_push": _REMOTE_ID_KEYS,
+    "connector_sync": _REMOTE_ID_KEYS,
+    "connector_retry": _REMOTE_ID_KEYS,
 }
 
 #: Connector tools that write into a live external tenant.
@@ -180,6 +216,9 @@ CONNECTOR_WRITE_TOOLS: frozenset = frozenset(
 )
 
 _MAX_PATHS = 60
+
+#: #1501: listed when the path budget runs out, so the marker never under-reports silently.
+TRUNCATED_PATH = "*"
 
 
 def is_external_tool(name: str) -> bool:
@@ -209,16 +248,42 @@ def external_paths(payload: Any, extra: frozenset = frozenset()) -> list[str]:
     keys = CONTENT_KEYS | extra
     found: set[str] = set()
 
-    def walk(node: Any, path: str) -> None:
+    truncated = False
+
+    def add(p: str) -> bool:
+        # #1501: fail closed at the budget: a "*" entry means "treat the whole result as
+        # external" instead of silently dropping later paths (failures[].error, ...).
+        nonlocal truncated
+        if p in found:
+            return True
         if len(found) >= _MAX_PATHS:
+            truncated = True
+            return False
+        found.add(p)
+        return True
+
+    def walk(node: Any, path: str) -> None:
+        if truncated:
             return
         if isinstance(node, dict):
             for k, v in node.items():
+                if truncated:
+                    return
                 if k == "external_content":
+                    # Only the top-level key is our own marker. A nested one came from a
+                    # remote payload: list the object that carries it (#1339).
+                    if path:
+                        add(path)
                     continue
                 here = f"{path}.{k}" if path else str(k)
+                if k in REMOTE_KEYED_KEYS and isinstance(v, dict):
+                    # #1501: keyed by remote names: list the dict once, never one path per
+                    # remote key (a hostile schema could spend the whole budget).
+                    if v:
+                        add(here)
+                    continue
                 if _is_content_key(k, keys) and _has_text(v):
-                    found.add(here)
+                    add(here)
                 if isinstance(v, (dict, list)):
                     walk(v, here)
         elif isinstance(node, list):
@@ -226,7 +291,10 @@ def external_paths(payload: Any, extra: frozenset = frozenset()) -> list[str]:
                 walk(item, f"{path}[]")
 
     walk(payload, "")
-    return sorted(found)
+    out = sorted(found)
+    if truncated:
+        out.append(TRUNCATED_PATH)
+    return out
 
 
 def mark(name: str, result: Any) -> Any:

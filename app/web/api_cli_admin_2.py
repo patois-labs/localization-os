@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from app.kernel import (
+    access,
     audit,
 )
 from app.web import deps
@@ -321,8 +322,13 @@ async def api_admin_engine_models(request: Request, eid: int):
 # The /api twins of the Setup AI Inspect page (app/web/admin_jev.py), over the same
 # app.kernel.jev_inspector functions. R3-gated like every engine route, and org-scoped:
 # a foreign, missing or non-judge engine id is the same 404. No response carries a key.
-async def _jev_offload(func, *args, **kwargs):
+async def _jev_offload(func, *args, request=None, **kwargs):
     """Bound Inspector work and return a retryable refusal before starting a worker."""
+    if request is not None:
+        try:
+            return await deps.offload_long(request, func, *args, **kwargs)
+        except deps.WorkerBusy as exc:
+            return deps.busy_response(exc)
     async with stream_slot() as admitted:
         if not admitted:
             return JSONResponse(
@@ -387,6 +393,7 @@ async def api_admin_engine_jev_try(request: Request, eid: int):
             body.get("source_locale"),
             body.get("target_locale"),
             body.get("threshold"),
+            request=request,
             caller="api:" + (ident.get("actor") or "anon"),
             org_id=org_id,
         )
@@ -563,10 +570,16 @@ async def api_admin_ldap_set(request: Request):
     user_filter/default_role (plain) + bind_password (WRITE-ONLY -> Fernet at rest via
     set_secret as ldap_bind_password_enc; an empty/absent value never blanks a stored
     password) + `confirm` for the security-sensitive keys (every LDAP key is one since
-    #280). Install-global. Never echoes the password."""
+    #280). Install-global. Never echoes the password.
+
+    Security run 3 (#1068): every LDAP key and the bind password are REMOTE_IMMUTABLE (they
+    decide where sign-in passwords are sent), so _write_validated_settings refuses any of
+    them with 400 LOCAL-ONLY; set LDAP on the Security page or the host CLI."""
     ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # #1159: the status echo is host configuration too
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     # #513 gate: a non-object body is a 400, never a silent no-op 200.
     body, bad = await _json_object(request)
     if bad:
@@ -588,6 +601,8 @@ def api_admin_ldap_status(request: Request):
     _ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # security run 2: host configuration
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     return JSONResponse(
         {"ok": True, "ldap": _identity_status(_LDAP_KEYS, ("ldap_bind_password_enc",))}
     )
@@ -600,10 +615,16 @@ async def api_admin_oidc_set(request: Request):
     default_role/sso_trust_unverified_email (plain) + client_secret (WRITE-ONLY ->
     Fernet at rest via set_secret; an empty/absent value never blanks a stored secret)
     + `confirm` for the
-    security-sensitive keys (every OIDC key is one since #280). Install-global."""
+    security-sensitive keys (every OIDC key is one since #280). Install-global.
+
+    Security run 3 (#1158): the trust anchor (sso_enabled/issuer/client_id/client_secret/
+    trust_unverified_email/default_role) is REMOTE_IMMUTABLE and refused with 400
+    LOCAL-ONLY; only sso_provider (a display name) stays writable here."""
     ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # #1159: the status echo is host configuration too
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     # #513 gate: a non-object body is a 400, never a silent no-op 200.
     body, bad = await _json_object(request)
     if bad:
@@ -623,6 +644,8 @@ def api_admin_oidc_status(request: Request):
     _ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # security run 2: host configuration
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     return JSONResponse({"ok": True, "oidc": _identity_status(_OIDC_KEYS, ("sso_client_secret",))})
 
 
@@ -632,10 +655,16 @@ async def api_admin_smtp_set(request: Request):
     is_admin + remote_admin_enabled. Body: any of smtp_host/port/user/from/tls (plain) +
     smtp_password (WRITE-ONLY -> Fernet at rest via set_secret; an empty/absent value
     never blanks a stored password). Install-global. Never echoes the password. Writes
-    through the shared validated spine (#280), like the LDAP and OIDC routes."""
+    through the shared validated spine (#280), like the LDAP and OIDC routes.
+
+    Security run 4 (#1236): the relay (smtp_host/port/tls/user and smtp_password) is
+    REMOTE_IMMUTABLE (it decides where the relay login is sent) and refused with 400
+    LOCAL-ONLY; only smtp_from stays writable here."""
     ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # #1159: the status echo is host configuration too
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     # #513 gate: a non-object body is a 400, never a silent no-op 200.
     body, bad = await _json_object(request)
     if bad:
@@ -655,4 +684,6 @@ def api_admin_smtp_status(request: Request):
     _ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
+    if access.multi_org_active():  # security run 2: host configuration
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     return JSONResponse({"ok": True, "smtp": _identity_status(_SMTP_KEYS, ("smtp_password",))})

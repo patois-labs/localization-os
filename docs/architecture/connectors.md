@@ -213,7 +213,7 @@ syntax with possessive quantifiers to prevent backtracking on unclosed attribute
 - `verify_prompt_tap`: the off-by-default zero-write posture and the admin-only download.
 - `verify_tap_envelopes`: the always-on envelope recording and the disabled-off path.
 - `verify_tap_viewer`: the org-confined, admin-only viewer.
-- `verify_tap_runs`: the per-run grouping lens is read-only and best-effort, withholds bodies over `/api`/MCP (digest = lengths + full-text sha256 + a head only past `2*HEAD_CHARS`), confines a run to its ring (foreign run hidden from the list and a non-enumerable 404 on detail), and lets a TTL-swept run vanish for free.
+- `verify_tap_runs`: the per-run grouping lens is read-only and best-effort, withholds bodies over `/api`/MCP (digest = lengths + full-text sha256 + a head only past `2*HEAD_CHARS`), confines a run to its ring (foreign run hidden from the list and a non-enumerable 404 on detail), binds an advanced run's captures to its row's launch nonce (`AdvancedRun.action_id`) so a reused SQLite run id never inherits an earlier run's captures (#975), and lets a TTL-swept run vanish for free.
 
 ## 6. Battle scars
 

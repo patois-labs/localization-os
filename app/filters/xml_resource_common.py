@@ -128,6 +128,7 @@ def parse_tree(text: str, what: str, *, capped: bool = True):
         strip_cdata=False,
         remove_blank_text=False,
         remove_comments=False,
+        encoding="utf-8",  # #1372: parse the UTF-8 that was counted, whatever is declared
     )
     try:
         root = etree.fromstring(text.encode("utf-8"), parser=parser)

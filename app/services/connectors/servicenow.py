@@ -644,7 +644,9 @@ class ServiceNowConnector(Connector, ConnectorPlugin):
         except ConnectorError as e:
             return False, str(e)
         except httpx.TransportError as e:
-            return False, f"ServiceNow unreachable: {type(e).__name__}"
+            # #1270: keep the error text so the shared #1117 classifier sees a
+            # resolver failure (it reads the same as a blocked target for a non-admin)
+            return False, f"ServiceNow unreachable: {type(e).__name__}: {e}"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
 

@@ -375,7 +375,12 @@ def test_translate_document_budget_parity(api, keys):
     doc_id = _seed_translate_doc()
     body = {"kind": "translate_document", "payload": {"document_id": doc_id, "locale": "fr-FR"}}
     ded = {"targets": ["fr-FR"]}
-    with patch.object(jobs, "run_sync") as run, patch.object(jobs, "submit", return_value=1):
+    # #1160: the generic door runs a translate through run_sync_budgeted (the budget checks and
+    # the insert under the reservation locks), so that is the dispatch seam stubbed here.
+    with (
+        patch.object(jobs, "run_sync_budgeted") as run,
+        patch.object(jobs, "submit", return_value=1),
+    ):
         run.return_value = Job(kind="translate_document", status=JobStatus.COMPLETED)
         with (
             patch.object(
@@ -428,7 +433,7 @@ def test_translate_document_budget_parity(api, keys):
         assert not run.called
     # Allowed: reaches the (stubbed) handler with a server-built payload only.
     forged = {"document_id": doc_id, "locale": "fr-FR", "est_tokens": 1, "extra": "x"}
-    with patch.object(jobs, "run_sync") as run:
+    with patch.object(jobs, "run_sync_budgeted") as run:
         run.return_value = Job(kind="translate_document", status=JobStatus.COMPLETED)
         r = api.post(
             "/api/jobs/run",

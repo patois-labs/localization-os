@@ -381,9 +381,40 @@ def _apply_user_fields(uid: int, org_id, actor: str, *, name=None, active=None, 
         u = _user_in_org(s, uid, org_id)
         if u is None:
             raise ScimError(404, f"User {uid} not found.")
+        if (
+            external_id is not None
+            and external_id != u.external_id
+            and not u.active
+            and not _directory_precreated(u)
+            and not is_scim_managed(u)
+        ):
+            # Security run 5 (#1467): linking an externalId makes the row SCIM-managed, so
+            # the token could link a disabled local-password account and then revive it,
+            # stepping around the #1304 refusal below. A person disabled it; a person
+            # re-enables it (and the directory may link it once it is active again).
+            raise ScimError(
+                409,
+                "Refusing to link a deactivated account this directory does not manage; "
+                "an administrator must re-enable it on this install.",
+                "mutability",
+            )
         # active transition FIRST (it owns the last-admin guard).
         scim_tokens: list[str] = []
         if active is not None and bool(active) != bool(u.active):
+            if active and not _directory_precreated(u) and not is_scim_managed(u):
+                # Security run 4 (#1304): SCIM's lifecycle covers the accounts it manages
+                # (created by SCIM or carrying an externalId already). Deactivation keeps the
+                # password hash, so reviving any other disabled account that has a local
+                # password (an admin a person turned off, say) would let that old password
+                # sign in again. That is a person's decision: re-enable it on the Users page
+                # or the CLI. Only a never-used passwordless local/SCIM row is pre-created
+                # for adoption; another provider's passwordless account is not (#1597).
+                raise ScimError(
+                    409,
+                    "Refusing to reactivate an account this directory does not manage; "
+                    "an administrator must re-enable it on this install.",
+                    "mutability",
+                )
             if not active and security.is_last_active_admin(s, uid, org_id):
                 raise ScimError(
                     409,
@@ -920,3 +951,12 @@ def groups_with_members(org_id=None) -> list[dict]:
 
 def is_scim_managed(user: User) -> bool:
     return security.auth_source_of(user) == "scim" or bool(getattr(user, "external_id", None))
+
+
+def _directory_precreated(user: User) -> bool:
+    """#1597: passwordless does not imply SCIM ownership of LDAP/OIDC/SAML accounts."""
+    return (
+        security.auth_source_of(user) in ("local", "scim")
+        and not user.password_hash
+        and not user.last_login
+    )

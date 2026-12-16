@@ -4,12 +4,19 @@ Documented in: docs/architecture/engines-and-providers.md
 """
 
 import base64
+import contextlib
 import json
 import logging
 import re
+import threading
+import time
+import zlib
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC
+
+import httpx
 
 from app import config
 
@@ -360,6 +367,24 @@ class NmtEmptyOutput(RuntimeError):
     a request that will produce the same empty body again."""
 
 
+def _tenant_egress_wrapped(fn):
+    """#817: run complete() under the tenant egress policy when its provider is flagged."""
+    import functools
+
+    if getattr(fn, "_tenant_egress_wrapped", False):
+        return fn
+
+    @functools.wraps(fn)
+    def _wrapped(self, *args, **kwargs):
+        if not getattr(self, "_tenant_egress", False):
+            return fn(self, *args, **kwargs)
+        with tenant_egress(True):
+            return fn(self, *args, **kwargs)
+
+    _wrapped._tenant_egress_wrapped = True  # type: ignore[attr-defined]
+    return _wrapped
+
+
 class Provider(ABC):
     name = "base"
 
@@ -412,10 +437,21 @@ class Provider(ABC):
         if fn is not None and not getattr(fn, "__isabstractmethod__", False):
             from app.services import ai_optout, pii_boundary
 
-            protected = pii_boundary.wrap_callable(fn, {"prompt", "system", "payload", "messages"})
+            # #817: the tenant egress layer sits INNERMOST, directly around the concrete
+            # complete() (it only matters at the dial), so the opt-out guard and the PII
+            # boundary stay the two outer layers in their documented order.
+            protected = pii_boundary.wrap_callable(
+                # #960: `history` (prior chat turns) is content too.
+                _tenant_egress_wrapped(fn),
+                {"prompt", "system", "payload", "messages", "history"},
+            )
             cls.complete = ai_optout.wrap_callable(
                 protected, "an AI engine call", accept_hand_off=True
             )
+
+    #: #817: set on a provider built for an org-owned engine under multi-org; its complete()
+    #: then dials under the tenant (public) egress policy.
+    _tenant_egress = False
 
     @abstractmethod
     def complete(
@@ -645,7 +681,276 @@ LOCAL_TEST_READ_TIMEOUT_S = 30
 # old 120s so a connected-but-silent server still fails in seconds. Actual
 # translation runs (LocalProvider.complete, streamed) keep the full
 # PROVIDER_TIMEOUT_S stall budget instead — see _local_client's default.
-def local_engine_client_kwargs(base, *, timeout, transport=None) -> dict:
+#: #817: True while a call runs for an ORG-OWNED engine under multi-org (set around the
+#: provider's complete() from its `_tenant_egress` flag, and around a tenant probe). The door
+#: below then dials under the PUBLIC policy: preflight with egress.validate_target and the
+#: guarded transport pinned to the public policy, which resolves the name, checks every answer
+#: and re-checks the connected peer, so a rebinding name cannot reach loopback or the private
+#: network. The host's egress_private_allowlist is honoured by that policy.
+_TENANT_EGRESS: ContextVar = ContextVar("engine_tenant_egress", default=False)
+
+
+@contextlib.contextmanager
+def tenant_egress(on: bool = True):
+    """Run the block under the tenant (public) engine egress policy when `on`."""
+    token = _TENANT_EGRESS.set(bool(on) or _TENANT_EGRESS.get())
+    try:
+        yield
+    finally:
+        _TENANT_EGRESS.reset(token)
+
+
+#: #1233: the most DECODED bytes one engine or probe reply may carry. A tenant-chosen endpoint
+#: (an org-owned engine) or a hostile host could otherwise send a gzip body that inflates about
+#: 1000x in the shared process. Far above any real completion or model list, streams included.
+ENGINE_REPLY_MAX_BYTES = 32 * 1024 * 1024
+#: #1233: the wall-clock ceiling for one Setup AI engine probe (Test, model list).
+ENGINE_PROBE_TOTAL_S = 20.0
+_ENGINE_REPLY_PIECE = 64 * 1024
+#: #1387/#1393: a JSON reply small in bytes still parses into a huge object graph (29 KB of
+#: gzip -> 10M empty objects -> about 0.75 GiB). The structural tokens ({, [ and ,) of a reply
+#: are counted as it is decoded (per event for a text/event-stream reply), and a reply over
+#: this many is refused before anyone parses it. The same bound connectors use (#1214).
+REPLY_MAX_JSON_TOKENS = 1_000_000
+#: #1387/#1393: the smaller caps for a model list, a probe and the model warm-up: a real model
+#: list (OpenRouter's, with pricing metadata) is well under 1 MiB and 50k tokens.
+ENGINE_LIST_MAX_BYTES = 4 * 1024 * 1024
+ENGINE_LIST_MAX_TOKENS = 250_000
+_SSE_EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+
+
+#: #1393: the most engine probes (Test, model list) one org, and the install, may run at once.
+#: Each holds a request thread for up to ENGINE_PROBE_TOTAL_S; one more is told to retry.
+PROBE_MAX_PER_ORG = 2
+PROBE_MAX_TOTAL = 6
+PROBE_BUSY = "Other engine checks are running; try again in a moment."
+_PROBE_LOCK = threading.Lock()
+_PROBE_BY_ORG: dict = {}
+_PROBE_HELD = threading.local()
+
+
+class ProbeBusy(RuntimeError):
+    """No free engine-probe slot for this org or the install (#1393)."""
+
+
+def _probe_org():
+    """The org of the signed-in web or /api caller ("host" for host doors and no org)."""
+    try:
+        from app.services import settings
+
+        resolve = settings.REQUEST_PRINCIPAL.get()
+        user = resolve() if resolve else None
+        org = getattr(user, "org_id", None)
+    except Exception:
+        org = None
+    return org if org is not None else "host"
+
+
+@contextlib.contextmanager
+def probe_slot():
+    """#1393: hold one engine-probe slot (per org and install-wide) for the block, or raise
+    ProbeBusy at once. Re-entrant on one thread (a Test that lists models first)."""
+    if getattr(_PROBE_HELD, "depth", 0):
+        _PROBE_HELD.depth += 1
+        try:
+            yield
+        finally:
+            _PROBE_HELD.depth -= 1
+        return
+    org = _probe_org()
+    with _PROBE_LOCK:
+        total = sum(_PROBE_BY_ORG.values())
+        if total >= PROBE_MAX_TOTAL or _PROBE_BY_ORG.get(org, 0) >= PROBE_MAX_PER_ORG:
+            raise ProbeBusy(PROBE_BUSY)
+        _PROBE_BY_ORG[org] = _PROBE_BY_ORG.get(org, 0) + 1
+    _PROBE_HELD.depth = 1
+    try:
+        yield
+    finally:
+        _PROBE_HELD.depth = 0
+        with _PROBE_LOCK:
+            n = _PROBE_BY_ORG.get(org, 1) - 1
+            if n > 0:
+                _PROBE_BY_ORG[org] = n
+            else:
+                _PROBE_BY_ORG.pop(org, None)
+
+
+def _json_tokens(data: bytes) -> int:
+    return data.count(b"{") + data.count(b"[") + data.count(b",")
+
+
+def _engine_deadline(total_s):
+    """A `remaining()` callback for one engine client: seconds left of `total_s`, raising
+    ProviderStalled once they are spent (#1233: the per-read timeout alone let a trickled
+    reply hold a worker indefinitely)."""
+    limit = float(config.PROVIDER_MAX_TOTAL_S if total_s is None else total_s)
+    deadline = time.monotonic() + limit
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ProviderStalled(f"exceeded {limit:g}s total (hard ceiling)")
+        return left
+
+    return remaining
+
+
+class _BoundedReplyStream(httpx.SyncByteStream):
+    """The raw reply stream, decoded here in bounded pieces (gzip/deflate) and counted, so a
+    compressed bomb is refused before it is inflated, and the deadline is checked per chunk.
+    #1387/#1393/#1542: JSON structural tokens are counted too (per event only when the
+    caller explicitly consumes SSE), so a huge object graph is refused
+    before it reaches r.json() or an SDK parser."""
+
+    def __init__(
+        self, raw, decoder, remaining, max_bytes, max_tokens=None, per_event=False, error=None
+    ):
+        self._raw = raw
+        self._decoder = decoder
+        self._remaining = remaining
+        self._max = max_bytes
+        self._max_tokens = REPLY_MAX_JSON_TOKENS if max_tokens is None else max_tokens
+        self._per_event = per_event
+        self._error = error or RuntimeError
+
+    def __iter__(self):
+        size = 0
+        tokens = 0
+        carry = b""
+
+        def _count(piece):
+            nonlocal size, tokens, carry
+            size += len(piece)
+            if size > self._max:
+                raise self._error(f"reply is larger than {self._max} bytes; refused")
+            if not self._per_event:
+                _add(piece)
+                return piece
+            # text/event-stream: each event (up to a blank line) is parsed on its own, so the
+            # count starts again at every event boundary (one may straddle two pieces).
+            data = carry + piece
+            cur = len(carry)
+            for found in _SSE_EVENT_END.finditer(data):
+                if found.end() <= cur:
+                    continue
+                _add(data[cur : max(found.start(), cur)])
+                tokens = 0
+                cur = found.end()
+            _add(data[cur:])
+            carry = data[-3:]
+            return piece
+
+        def _add(data):
+            nonlocal tokens
+            tokens += _json_tokens(data)
+            if tokens > self._max_tokens:
+                raise self._error(f"reply has more than {self._max_tokens} JSON values; refused")
+
+        for chunk in self._raw:
+            self._remaining()
+            if self._decoder is None:
+                if chunk:
+                    yield _count(chunk)
+                continue
+            data = chunk
+            while data:
+                out = self._decoder.decompress(data, _ENGINE_REPLY_PIECE)
+                if out:
+                    yield _count(out)
+                data = self._decoder.unconsumed_tail
+        if self._decoder is not None:
+            tail = self._decoder.flush()
+            if tail:
+                yield _count(tail)
+
+    def close(self):
+        close = getattr(self._raw, "close", None)
+        if close:
+            close()
+
+
+class BoundedReplyTransport(httpx.BaseTransport):
+    """#1233: wraps an engine client's transport so every reply (plain, streamed or error) is
+    read under a decoded-size cap and a wall-clock deadline."""
+
+    def __init__(
+        self, inner, remaining, max_bytes=None, max_tokens=None, error=None, per_event=False
+    ):
+        self.inner = inner
+        self.remaining = remaining
+        self.max_bytes = ENGINE_REPLY_MAX_BYTES if max_bytes is None else max_bytes
+        self.max_tokens = max_tokens
+        self.error = error
+        self.per_event = per_event
+
+    def __getattr__(self, name):
+        # The wrapped route's own attributes (a GuardedTransport's policy, subsystem) stay
+        # readable through the wrapper.
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+    def handle_request(self, request):
+        self.remaining()
+        request.headers["Accept-Encoding"] = "gzip, deflate"
+        resp = self.inner.handle_request(request)
+        enc = (resp.headers.get("content-encoding") or "identity").strip().lower()
+        if enc in ("gzip", "x-gzip"):
+            decoder = zlib.decompressobj(31)
+        elif enc == "deflate":
+            decoder = zlib.decompressobj(15)
+        elif enc == "identity":
+            decoder = None
+        else:
+            resp.close()
+            raise httpx.DecodingError(f"engine reply uses an unsupported content encoding ({enc})")
+        headers = [
+            (k, v)
+            for k, v in resp.headers.multi_items()
+            if k.lower() not in ("content-encoding", "content-length")
+        ]
+        return httpx.Response(
+            resp.status_code,
+            headers=headers,
+            stream=_BoundedReplyStream(
+                resp.stream,
+                decoder,
+                self.remaining,
+                self.max_bytes,
+                self.max_tokens,
+                # SDK error responses are parsed as whole JSON documents even
+                # when the outgoing completion requested streaming (#1542).
+                self.per_event
+                and resp.is_success
+                and "event-stream" in (resp.headers.get("content-type") or "").lower(),
+                self.error,
+            ),
+            extensions=resp.extensions,
+        )
+
+    def close(self):
+        self.inner.close()
+
+
+def _bound_route(kwargs: dict, remaining, **caps) -> dict:
+    """Wrap the transport (and any env-proxy mount) of httpx.Client kwargs in
+    BoundedReplyTransport. A tailnet SOCKS route ({"proxy": ...}, install-owned engines only:
+    a tenant engine never takes it) is left as it was."""
+    out = dict(kwargs)
+    if out.get("transport") is not None:
+        out["transport"] = BoundedReplyTransport(out["transport"], remaining, **caps)
+    if out.get("mounts"):
+        out["mounts"] = {
+            k: (None if v is None else BoundedReplyTransport(v, remaining, **caps))
+            for k, v in out["mounts"].items()
+        }
+    return out
+
+
+def local_engine_client_kwargs(
+    base, *, timeout, transport=None, total_s=None, max_bytes=None, max_tokens=None, per_event=False
+) -> dict:
     """Validate every local engine route before constructing direct or SOCKS clients.
 
     #354: a direct client (no injected transport, no tailnet SOCKS sidecar) is built on the
@@ -655,30 +960,81 @@ def local_engine_client_kwargs(base, *, timeout, transport=None) -> dict:
     validated), with the connected peer re-checked. Loopback, LAN and tailnet stay allowed.
     A tailnet host on a machine with the sidecar goes through the SOCKS proxy, which owns
     resolution and the dial, so there is no local pin to apply (the preflight still ran).
-    An injected transport is a test double and is used verbatim."""
+    An injected transport is a test double and is used verbatim.
+
+    #1233: every reply is read under ENGINE_REPLY_MAX_BYTES decoded bytes and a wall-clock
+    deadline of `total_s` (default PROVIDER_MAX_TOTAL_S), test doubles included.
+    #1387/#1393: `max_bytes` / `max_tokens` lower the decoded-byte and JSON-token caps (a model
+    list, a probe or the warm-up passes ENGINE_LIST_MAX_BYTES / ENGINE_LIST_MAX_TOKENS).
+    #1542: `per_event` is caller-owned, true only for SDK streaming completions. A peer's
+    Content-Type cannot reset the counter of a whole-document JSON consumer."""
     from app.services import egress
 
-    egress.validate_local_engine_target(base)
+    if _TENANT_EGRESS.get():
+        try:
+            egress.validate_target(base, subsystem="engine_tenant", require_answer=True)
+        except egress.EgressBlocked as exc:
+            raise egress.EgressBlocked("Tenant engine target refused.") from exc
+    else:
+        egress.validate_local_engine_target(base)
     kwargs = {"base_url": base, "timeout": timeout}
     if transport is not None:
-        kwargs["transport"] = transport
+        kwargs["transport"] = BoundedReplyTransport(
+            transport,
+            _engine_deadline(total_s),
+            max_bytes=max_bytes,
+            max_tokens=max_tokens,
+            per_event=per_event,
+        )
         return kwargs
-    kwargs.update(local_engine_route_kwargs(base))
+    kwargs.update(
+        local_engine_route_kwargs(
+            base, total_s=total_s, max_bytes=max_bytes, max_tokens=max_tokens, per_event=per_event
+        )
+    )
     return kwargs
 
 
-def local_engine_route_kwargs(base) -> dict:
+def local_engine_route_kwargs(
+    base, *, total_s=None, max_bytes=None, max_tokens=None, per_event=False
+) -> dict:
     """The httpx.Client route kwargs for a direct local-engine call, with NO preflight of
     its own (callers that already ran the door use this; ``local_engine_client_kwargs`` is
     the validating entry point): the tailnet SOCKS proxy for a tailnet host when a sidecar
-    exists, otherwise the #327 pinned guarded transport under the local-engine policy."""
+    exists, otherwise the #327 pinned guarded transport under the local-engine policy.
+    #1233: the guarded routes carry the `total_s` deadline down to every socket read (so a
+    trickled header or body cannot outlive it) and the decoded-size cap."""
     from app.services import egress, tailnet
 
+    remaining = _engine_deadline(total_s)
+    if _TENANT_EGRESS.get():
+        # #817: a tenant engine never takes the tailnet route; it dials under the public policy.
+        return _bound_route(
+            egress.guarded_transport_kwargs(
+                "engine_tenant",
+                policy=egress.POLICY_PUBLIC,
+                error_type=egress.EgressBlocked,
+                remaining=remaining,
+            ),
+            remaining,
+            max_bytes=max_bytes,
+            max_tokens=max_tokens,
+            per_event=per_event,
+        )
     proxied = tailnet.tailnet_client_kwargs(base)
     if proxied:
         return dict(proxied)
-    return egress.guarded_transport_kwargs(
-        "local_engine", policy=egress.POLICY_LOCAL_ENGINE, error_type=egress.EgressBlocked
+    return _bound_route(
+        egress.guarded_transport_kwargs(
+            "local_engine",
+            policy=egress.POLICY_LOCAL_ENGINE,
+            error_type=egress.EgressBlocked,
+            remaining=remaining,
+        ),
+        remaining,
+        max_bytes=max_bytes,
+        max_tokens=max_tokens,
+        per_event=per_event,
     )
 
 

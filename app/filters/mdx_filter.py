@@ -38,6 +38,7 @@ Documented in: docs/architecture/translation-pipeline.md
 import os
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, field
 
 from app.filters import a11y
@@ -78,6 +79,7 @@ from app.filters.md_emphasis import (
     fold_line_breaks,
     restore_cell_escapes,
 )
+from app.filters.md_safety import inert_added
 from app.filters.token_lit import next_free, reserved_numbers
 from app.services.segment import _PLACEHOLDER_RE, ph_close, ph_open, ph_point, strip_placeholders
 
@@ -584,6 +586,99 @@ def _code_spans(s: str, row: bool = False) -> list[tuple[int, int]]:
     return spans
 
 
+def inert_unmatched_ticks(s: str) -> str:
+    """#1524: the adapter must protect line-local unmatched ticks before the wheel writes."""
+    from app.filters.md_safety import _outside
+
+    outside = _outside(_code_spans(s))
+    return _BS_RUN_SPECIAL_TICK.sub(
+        lambda m: (
+            m.group(1) + "\\`"
+            if m.group(2) == "`" and outside(m.end() - 1) and not len(m.group(1)) % 2
+            else m.group(0)
+        ),
+        s,
+    )
+
+
+def _live_mdx(text: str) -> Counter:
+    """#1524: read expressions, JSX and code spans in order within whole leaf blocks.
+    JSX/expressions consume their own backticks before Markdown can pair them.
+    Literal string attributes on the translation allowlist may change.
+    """
+    from app.filters.md_safety import _leaf_parts
+
+    found = Counter()
+    allow = translatable_attrs()
+    for start, end in _leaf_parts(text):
+        part = text[start:end]
+        scanner = _Scanner(part)
+        runs = {}
+        for tick in _TICK_RUN.finditer(part):
+            runs.setdefault(tick.end() - tick.start(), []).append((tick.start(), tick.end()))
+        pos = 0
+        for m in _INLINE_SPECIAL.finditer(part):
+            at = m.start()
+            if at < pos:
+                continue
+            char = m.group()
+            if char == "\\":
+                pos = at + 2
+            elif char == "`":
+                tick = _TICK_RUN.match(part, at)
+                candidates = runs.get(tick.end() - at, [])
+                j = bisect_right(candidates, (at, len(part) + 1))
+                pos = candidates[j][1] if j < len(candidates) else tick.end()
+            elif char == "{":
+                pos = scanner.expr(at) or at + 1
+                found[("expression", part[at:pos])] += 1
+            elif _TAG_OPEN.match(part, at):
+                tag = scanner.tag(at)
+                if tag is None:
+                    found[("unclosed", part[at:])] += 1
+                    pos = len(part)
+                    continue
+                chunks, cursor = [], at
+                for name, a, b, _quote in tag.attrs:
+                    if name in allow:
+                        chunks.append(part[cursor:a])
+                        cursor = b
+                chunks.append(part[cursor : tag.end])
+                found[("jsx", "".join(chunks))] += 1
+                pos = tag.end
+    return found
+
+
+def _front_matter_end(text: str) -> int:
+    """Lines in the leading front matter block, or 0 when there is none."""
+    from app.filters.markdown_filter import find_front_matter
+
+    fm = find_front_matter([ln.rstrip("\r\n") for ln in text.splitlines(keepends=True)])
+    return fm.end if fm is not None else 0
+
+
+def _blank_lines(text: str, n: int) -> str:
+    return "\n" * n + "".join(text.splitlines(keepends=True)[n:])
+
+
+def check_mdx_build(before: str, after: str) -> None:
+    """Both writers refuse newly live MDX, including cross-line code-span shifts."""
+    # #731 front matter values are YAML/TOML written by the quoting writer, not MDX, so a
+    # translated title such as "{y} accolade" is not a live expression. Skipped only when
+    # the source and the result have the same block; anything else is scanned whole.
+    n = _front_matter_end(before)
+    if n and _front_matter_end(after) == n:
+        before, after = _blank_lines(before, n), _blank_lines(after, n)
+    if _live_mdx(after).keys() - _live_mdx(before).keys():
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This MDX file cannot be exported safely: a translation exposes an expression "
+            "or JSX tag that the source does not have. Check backticks, braces and tags "
+            "across adjacent lines and export again."
+        )
+
+
 def _inert_esm(src: str, new: str) -> str:
     """#790 gate: a translated line that starts with ``import `` / ``export `` would be compiled
     as an ESM block (JavaScript). Its first letter is written as a character reference, which
@@ -623,9 +718,8 @@ def _rematerialize(text: str, spans: dict, raw, row: bool = False, changed: bool
       and the expression was read back as text;
     - a text run that ends in an odd run of backslashes before a code gets one more
       backslash, so the code's first character (`<Badge>`) is not escaped into text."""
-    ticks = changed and any(
-        _token_info(spans, m.group(0)) is not None for m in _PLACEHOLDER_RE.finditer(text)
-    )
+    # #1524: even a line without code tokens can open a span on the next line.
+    ticks = changed
     out: list[str] = []
     pos = 0
 
@@ -685,14 +779,13 @@ class MdxFilter(Filter):
         check_unit_texts(u.text for u in units)
         missing: list[dict] = []
         n_images = 0
+        anchor = a11y.AnchorIndex(spans)  # #860
         for lu in w.units:
             for m in _IMAGE.finditer(text, lu.start, lu.end):
                 n_images += 1
-                if not m.group(1).strip():
+                if not m.group(1).strip() and len(missing) < a11y.MAX_MISSING_ALT:  # #865
                     where = m.group(2).strip().split(" ")[0].rsplit("/", 1)[-1]
-                    missing.append(
-                        a11y.missing_alt("empty", a11y.anchor_for(m.start(), spans), where)
-                    )
+                    missing.append(a11y.missing_alt("empty", anchor(m.start()), where))
         for tag in w.tags:
             name = (_TAG_NAME.match(text, tag.start).group(1) or "").lower()
             if name not in ("img", "image") or text.startswith("</", tag.start):
@@ -705,9 +798,11 @@ class MdxFilter(Filter):
                 kind = "empty"
             else:
                 continue
+            if len(missing) >= a11y.MAX_MISSING_ALT:  # #865: the count stays exact
+                continue
             src = [text[s:e] for nm, s, e, _q in tag.attrs if nm == "src"]
             where = src[0].strip().rsplit("/", 1)[-1] if src else name
-            missing.append(a11y.missing_alt(kind, a11y.anchor_for(tag.start, spans), where))
+            missing.append(a11y.missing_alt(kind, anchor(tag.start), where))
         skeleton = {
             "format": "mdx",
             "md_walk": MD_WALK_VERSION,  # #731
@@ -796,6 +891,7 @@ class MdxFilter(Filter):
                         new = escape_block_start(lu.text, new)
                     if not lead.strip():
                         new = _inert_esm(lu.text, new)
+                    new = inert_added(lu.text, new, html_too=False)  # #931: script links
                 row = bool(_ROW_PIPE.search(lu.text))  # a table row (cells split first)
                 reps.append(
                     (lu.start, lu.end, _rematerialize(new, lu.spans, raw, row, new != lu.text))
@@ -812,4 +908,7 @@ class MdxFilter(Filter):
             out.append(val)
             pos = e
         out.append(text[pos:])
-        return encode_text_lossless("".join(out))
+        result = "".join(out)
+        if result != text:
+            check_mdx_build(text, result)
+        return encode_text_lossless(result)

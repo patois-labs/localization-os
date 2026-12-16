@@ -121,6 +121,23 @@ STYLE_FIELDS = {
 # ============================================================================
 # The Docs model.
 # ============================================================================
+
+
+def _legacy_locales(cid, value):
+    """#1413: plant a target_locales value saved before the write check (a create or
+    config edit refuses it now), to test the run-time rejection that still guards it."""
+    from sqlmodel import Session as _S
+
+    from app.db import engine as _engine
+    from app.models import Connection as _C
+
+    with _S(_engine) as s:
+        row = s.get(_C, cid)
+        row.config = {**(row.config or {}), "target_locales": value}
+        s.add(row)
+        s.commit()
+
+
 def T(text, **style):
     return ("t", text, style)
 
@@ -1603,7 +1620,9 @@ def main() -> None:
     # a hostile locale never becomes a folder name
     fk18 = FakeGoogle()
     fk18.add_doc("d", DOC(P("Locales")))
-    ok, msg, _s18 = _run(_conn("locales", {"target_locales": "fr-FR, ../x, de-DE"}).id, fk18)
+    c18 = _conn("locales", {"target_locales": "fr-FR, de-DE"})
+    _legacy_locales(c18.id, "fr-FR, ../x, de-DE")
+    ok, msg, _s18 = _run(c18.id, fk18)
     assert "Rejected" in msg and "../x" in msg and ok, msg
     assert fk18.docs_under(TGT) == ["Translations/de-DE/d", "Translations/fr-FR/d"], (
         fk18.docs_under(TGT)

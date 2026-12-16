@@ -447,6 +447,16 @@ PORT_CONTRACTS = [
             "app/services/tap_runs.py": "the run-grouped Prompt Tap read model (viewer "
             "sibling of tap_view.py/tap_enrich.py; read-only capture-file enumeration, "
             "no capture/build_record write)",
+            # Security run 2 (tenancy, 3a31c5f28; reviewed at the run-2 integration): org
+            # delete removes the deleted org's retained action-capture files so a reused id
+            # never inherits them -- is_action_id/_action_path + unlink only, never
+            # capture/build_record, so a purge sibling of ledger_controls.py.
+            "app/services/access.py": "org-delete purge of the org's retained Prompt Tap "
+            "action files (is_action_id/_action_path + unlink; not a telemetry producer)",
+            # Security run 3 (tenancy, 27539fc86; reviewed at the run-3 integration): project
+            # delete removes the project's retained action-capture files the same way.
+            "app/services/content_projects.py": "project-delete purge of the project's retained "
+            "Prompt Tap action files (is_action_id/_action_path + unlink; not a producer)",
         },
         pending=False,
         enabled_in="Train 1 (TelemetrySink)",
@@ -524,6 +534,12 @@ PORT_CONTRACTS = [
             "app/services/workflows_part3.py": "delete_workflow's FK-hygiene un-scope of "
             "MemoryEvent.workflow_run_id before it reaps its runs "
             "(retention.unscope_memory_event_runs; shared with the document/project deletes)",
+            # Security run 2 (tenancy, 256c527f9; reviewed at the run-2 integration): when the
+            # last key leaves a namespace its stored export templates are removed with the
+            # same blob-delete helper project delete uses -- reuse of one helper, nothing to do
+            # with the retention daemon lifecycle. Lazy, function-scoped.
+            "app/services/key_files_bridge.py": "purge_namespace_templates' blob removal "
+            "(retention._delete_blob_key; shared with the project delete)",
         },
         pending=False,
         enabled_in="Train 2 (Scheduler/TimeDriver)",

@@ -229,13 +229,39 @@ _PATH_RE = re.compile(
 # conservative -- it requires a leading slash NOT preceded by a word char and at least TWO
 # segments (`/data/keys/...`), so it never scrubs `and/or`, a lone `/`, or a bare `/tmp`, and
 # URLs are already reduced to `[url]` before this runs.
+#: #1480: the one text a vendor dispatch, retry, poll or quote notice shows or stores for an
+#: endpoint the SSRF guard refuses or whose name does not resolve. The two used to read (and end)
+#: differently, which told an org admin whether an internal DNS name exists.
+VENDOR_TARGET_REFUSED = (
+    "Blocked target: the vendor endpoint is private, internal or does not resolve. "
+    "An admin can see the reason in the server log."
+)
+
+
+def target_refusal_text(exc) -> str | None:
+    """VENDOR_TARGET_REFUSED when `exc` (or its cause chain) is an SSRF refusal or a name-lookup
+    failure, else None. The detail goes to the server log only."""
+    from app.services import egress
+    from app.services.connectors.store_common_leaf import _TARGET_OUTCOME_RE
+
+    resolve = isinstance(exc, BaseException) and egress.resolve_failed(exc)
+    if resolve or _TARGET_OUTCOME_RE.search(str(exc or "")):
+        log.warning("vendor endpoint blocked or unresolvable: %s", str(exc or "")[:500])
+        return VENDOR_TARGET_REFUSED
+    return None
+
+
 def sanitize_error(exc) -> str:
     """The SANITIZED transport-failure reason stored on a leg + rendered on the panels: no
     URLs (a poll/endpoint URL can carry a credential in its query), no `bearer <token>`,
     no secret/token/signature-looking values (whitespace- OR `=`/`:`-separated), and no
     drive-letter/UNC filesystem paths. Capped at 500 chars. The native errors already
     reduce the endpoint to host-only, but an underlying exception can still echo a full URL
-    or a path, so this is the belt-and-braces scrub before anything is persisted or shown."""
+    or a path, so this is the belt-and-braces scrub before anything is persisted or shown.
+    #1480: an SSRF refusal or a lookup failure is stored as VENDOR_TARGET_REFUSED."""
+    refused = target_refusal_text(exc)
+    if refused:
+        return refused
     s = _URL_RE.sub("[url]", str(exc or ""))
     s = _PATH_RE.sub("[path]", s)
     s = _BEARER_RE.sub("bearer [redacted]", s)  # space-separated bearer token

@@ -25,11 +25,10 @@ from app.services.glossary_concepts_common import (
     _lang_base_match,
     _overrides_two_way,
     _pair_binding_columns_present,
-    _pick_target_term,
     _project_meta,
     _render_ordering_key,
     _retire_target_term,
-    _source_term_of,
+    _target_picker,
 )
 from app.services.glossary_concepts_part2 import (
     _assemble_block,
@@ -44,6 +43,10 @@ from app.services.glossary_concepts_part3 import (
 )
 
 log = logging.getLogger("loc_tms.glossary_concepts")
+#: #1536: the most sense-only siblings one homonym group may give a base entry.
+MAX_SENSES_PER_ENTRY = 2000
+#: #1536: about how many stored senses one projection batch may hold in memory.
+_SENSES_RESIDENT = 20_000
 
 
 def backfill_glossary(session: Session) -> int:
@@ -362,6 +365,34 @@ def project(
     projected = 0
     # legacy-key uniqueness accumulator (source_term, source_locale, target_locale) -> entry id.
     legacy_keys: dict[tuple[str, str, str], int] = {}
+    # #1535: share the #1380 picker across entries AND batches. Source lookup keeps
+    # the exact-locale-first, then first-surface semantics of _source_term_of.
+    sibling_indexes = {}
+    sibling_pickers = {}
+    pick_work = 0
+
+    def sibling_target(cid, sl, st, tl):
+        nonlocal pick_work
+        if cid not in sibling_indexes:
+            terms = session.exec(select(GlossaryTerm).where(GlossaryTerm.concept_id == cid)).all()
+            exact, surface = {}, {}
+            for term in terms:
+                exact.setdefault((term.locale or "", term.term), term)
+                surface.setdefault(term.term, term)
+            sibling_indexes[cid] = (terms, exact, surface)
+        terms, exact, surface = sibling_indexes[cid]
+        source = exact.get((sl or "", st), surface.get(st))
+        key = (cid, sl, tl)
+        if key not in sibling_pickers:
+            from app import config
+
+            # Distinct explicit locale pairs must not turn memoisation into another
+            # terms x entries scan. Two picks at most (the excluded-first case).
+            pick_work += 2 * len(terms)
+            if pick_work > config.MAX_DOCUMENT_ROWS:
+                raise ConceptError("Glossary sense selection exceeds MAX_DOCUMENT_ROWS.")
+            sibling_pickers[key] = _target_picker(terms, tl, source_locale=sl)
+        return sibling_pickers[key](source.id if source is not None else None)
 
     def _project_batch(entries: list[GlossaryEntry]) -> None:
         nonlocal verified, projected
@@ -370,25 +401,15 @@ def project(
         cids = {e.concept_id for e in entries if e.concept_id is not None}
         term_ids = {e.term_id for e in entries if e.term_id is not None}
         term_ids |= {e.target_term_id for e in entries if e.target_term_id is not None}
-        # load every term of every concept in the batch (senses need the sibling's terms).
+        # Entry columns need only their bound terms; sibling terms are indexed lazily above.
         concepts: dict[int, GlossaryConcept] = {}
         if cids:
             for c in session.exec(
                 select(GlossaryConcept).where(GlossaryConcept.id.in_(list(cids)))
             ).all():
                 concepts[c.id] = c
-        terms_by_concept: dict[int, list[GlossaryTerm]] = {}
         terms_by_id: dict[int, GlossaryTerm] = {}
-        # VERIFY compares ENTRY columns only, so it needs just the source + target TERMS
-        # (terms_by_id), never every term of every concept (terms_by_concept, which the sense
-        # derivation needs) -- loading the latter in verify made a dense module import unbounded.
-        if cids and not verify:
-            for t in session.exec(
-                select(GlossaryTerm).where(GlossaryTerm.concept_id.in_(list(cids)))
-            ).all():
-                terms_by_concept.setdefault(t.concept_id, []).append(t)
-                terms_by_id[t.id] = t
-        # the specific source + target terms every entry needs (all of them, in verify mode).
+        # Fetch only the specific source + target terms every entry needs.
         missing = [tid for tid in term_ids if tid not in terms_by_id]
         if missing:
             for t in session.exec(select(GlossaryTerm).where(GlossaryTerm.id.in_(missing))).all():
@@ -531,6 +552,7 @@ def project(
             if verify or not derive_senses:
                 continue
             stored = senses_by_entry.get(e.id, [])
+            fresh: list[GlossarySense] = []
             seen_sibs: set[int] = set()
             for sn in stored:
                 sib = concepts.get(sn.concept_id) if sn.concept_id else None
@@ -539,18 +561,8 @@ def project(
                 if sib is None:
                     continue  # a concept_id-less legacy sense heals via sync_entry_concept
                 seen_sibs.add(sib.id)
-                sib_terms = terms_by_concept.get(sib.id)
-                if sib_terms is None:
-                    sib_terms = session.exec(
-                        select(GlossaryTerm).where(GlossaryTerm.concept_id == sib.id)
-                    ).all()
-                    terms_by_concept[sib.id] = sib_terms
-                sib_src = _source_term_of(sib_terms, new_source_locale, new_source_term)
-                sib_tgt = _pick_target_term(
-                    sib_terms,
-                    e.target_locale,
-                    exclude_id=sib_src.id if sib_src is not None else None,
-                    source_locale=new_source_locale,
+                sib_tgt = sibling_target(
+                    sib.id, new_source_locale, new_source_term, e.target_locale
                 )
                 sn.sense_label = sib.domain
                 sn.context_cue = sib.definition
@@ -570,22 +582,12 @@ def project(
                         continue
                     if sib.id in concepts_with_entries:
                         continue  # enforced by its OWN base entry, not derived as a sense here
-                    sib_terms = terms_by_concept.get(sib.id)
-                    if sib_terms is None:
-                        sib_terms = session.exec(
-                            select(GlossaryTerm).where(GlossaryTerm.concept_id == sib.id)
-                        ).all()
-                        terms_by_concept[sib.id] = sib_terms
-                    sib_src = _source_term_of(sib_terms, new_source_locale, new_source_term)
-                    sib_tgt = _pick_target_term(
-                        sib_terms,
-                        e.target_locale,
-                        exclude_id=sib_src.id if sib_src is not None else None,
-                        source_locale=new_source_locale,
+                    sib_tgt = sibling_target(
+                        sib.id, new_source_locale, new_source_term, e.target_locale
                     )
                     if sib_tgt is None:
                         continue  # a homeless sibling target (A.1): no entry, no sense
-                    session.add(
+                    fresh.append(
                         GlossarySense(
                             glossary_entry_id=e.id,
                             sense_label=sib.domain,
@@ -596,6 +598,12 @@ def project(
                         )
                     )
                     seen_sibs.add(sib.id)
+            if fresh:
+                # #1536: write and release one entry's new senses before the next entry.
+                session.add_all(fresh)
+                session.flush()
+                for sn in fresh:
+                    session.expunge(sn)
 
     # sibling concepts by homonym group, for the DIFF-1 fresh-sense pass (write mode only).
     concepts_by_group: dict[str, list[GlossaryConcept]] = {}
@@ -618,6 +626,45 @@ def project(
             )
         ).all():
             concepts_with_entries.add(cid)
+
+    if derive_senses and not verify and concepts_by_group:
+        # #1535/#1536: derived senses are (base entries in scope) x (group siblings); bound
+        # that product, and each group's width, before the first sense is written. Only the
+        # groups this projection touches count, so one oversized legacy group cannot block
+        # edits elsewhere in the glossary.
+        from sqlalchemy import func
+
+        from app import config
+
+        stmt = (
+            select(GlossaryConcept.homonym_group, func.count(GlossaryEntry.id))
+            .join(GlossaryEntry, GlossaryEntry.concept_id == GlossaryConcept.id)
+            .where(
+                GlossaryConcept.glossary_id == glossary_id,
+                GlossaryConcept.homonym_group != "",
+                GlossaryEntry.glossary_id == glossary_id,
+            )
+            .group_by(GlossaryConcept.homonym_group)
+        )
+        if scope_ids is not None:
+            stmt = stmt.where(GlossaryEntry.id.in_(scope_ids))
+        work = 0
+        for group, n_entries in session.exec(stmt).all():
+            width = len(concepts_by_group.get(group, []))
+            if width - 1 > MAX_SENSES_PER_ENTRY:
+                raise ConceptError(
+                    f"A homonym group has more than {MAX_SENSES_PER_ENTRY} sibling concepts. "
+                    "Nothing was saved."
+                )
+            work += n_entries * width
+        if work > config.MAX_DOCUMENT_ROWS:
+            raise ConceptError(
+                f"Deriving senses would create more than {config.MAX_DOCUMENT_ROWS} rows "
+                "(MAX_DOCUMENT_ROWS). Nothing was saved."
+            )
+        # A batch holds every stored sense of its entries: size it by the widest group.
+        widest = max(len(v) for v in concepts_by_group.values())
+        _BATCH = max(1, min(_BATCH, _SENSES_RESIDENT // widest))
 
     # Expunge discipline (bounded memory): detach only rows THIS projection loads after each
     # batch, never the caller's (a web/import route relies on expire-on-commit for its own rows).

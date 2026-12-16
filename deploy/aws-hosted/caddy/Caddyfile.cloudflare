@@ -46,6 +46,12 @@
 		# from CF-Connecting-IP ONLY (never the visitor-extendable X-Forwarded-For).
 		# A peer outside trusted_proxies gets its own socket address instead.
 		client_ip_headers CF-Connecting-IP
+		# #1250: bound how long one connection may take to send its headers and body, so
+		# slow senders cannot hold the app's concurrency slots (the app also answers 408).
+		timeouts {
+			read_header 10s
+			read_body 5m
+		}
 	}
 }
 

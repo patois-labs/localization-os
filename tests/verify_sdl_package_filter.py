@@ -308,7 +308,14 @@ def test_cli():
     pkg_path = os.path.join(tmp, "cli-demo.sdlppx")
     with open(pkg_path, "wb") as fh:
         fh.write(PKG)
-    pid, _de = globals()["_E2E"]
+    # #1235: a second import of the same package into one project now makes the return
+    # build refuse, so the CLI round trip gets a project of its own.
+    from sqlmodel import Session as _S
+
+    from app.db import engine as _engine
+
+    with _S(_engine) as s:
+        pid = _project(s, ["de-DE", "fr-FR"]).id
 
     def cli(*argv):
         r = subprocess.run(
@@ -509,6 +516,38 @@ def test_create_project_web_and_api():
     print("  [create] web form + API sdl_new_project create a project from a package OK")
 
 
+def test_1235_upload_never_joins_a_package():
+    """#1235: a marker-bearing upload is refused, and two documents claiming one member
+    of a package make the return build refuse instead of delivering the last one."""
+    from sqlmodel import Session
+
+    from app.db import engine, init_db
+    from app.services import delivery
+    from app.services.ingest import ingest_document
+
+    init_db()
+    with Session(engine) as s:
+        p = _project(s, ["de-DE"])
+        ingest_document(s, p, "demo.sdlppx", PKG, "segmented")
+        info = pkg.inspect(PKG, "demo.sdlppx")
+        forged = pkg.member_blob(PKG, info, info.targets[0])
+        try:
+            ingest_document(s, p, "x.sdlrpx", forged, "segmented")
+        except InputLimitError as exc:
+            assert "original .sdlppx" in str(exc), str(exc)
+        else:
+            raise AssertionError("a stored member blob uploaded as a document must be refused")
+        # a second raw package with the same GUID: the return build refuses, never replaces
+        ingest_document(s, p, "again.sdlppx", PKG, "segmented")
+        try:
+            delivery.export_sdl_return_package(s, p.id, allow_held=True)
+        except ValueError as exc:
+            assert "both claim" in str(exc), str(exc)
+        else:
+            raise AssertionError("two documents claiming one package member must refuse")
+    print("  [1235] a forged member upload is refused; a duplicate member never replaces one")
+
+
 def main():
     test_registration()
     test_inspect()
@@ -518,6 +557,7 @@ def main():
     test_web_and_api()
     test_create_project_web_and_api()
     test_cli()
+    test_1235_upload_never_joins_a_package()
     print("SDL PACKAGE FILTER OK")
 
 

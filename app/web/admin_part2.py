@@ -69,23 +69,20 @@ def audit_page(request: Request, page: int = 1, actor: str = "", action: str = "
     # hash-chain verification is O(n) CPU but streams in bounded batches (constant
     # memory) — admin-only + still run only on explicit request. A customer-bound
     # user is never admin, so chain-verify is doubly out of reach for them.
+    # #1322: the chain covers every org's rows, so under multi-org neither the on-demand
+    # verify nor the scheduled readout is shown on this (org-scoped) page; host CLI only.
+    from app.kernel import access
+
+    chain_host = my_customer is None and security.is_admin(me) and not access.multi_org_active()
     chain = (
-        audit.verify_chain()
-        if (
-            request.query_params.get("verify") == "1"
-            and my_customer is None
-            and security.is_admin(me)
-        )
-        else None
+        audit.verify_chain() if (request.query_params.get("verify") == "1" and chain_host) else None
     )
     chain_hint = audit.legacy_restore_hint(chain[2]) if chain and not chain[0] else None
     # G-10: a one-line readout of the last SCHEDULED chain verification (distinct from the
     # on-demand `chain` above). Admin-only + never for a customer-bound viewer, exactly like
     # the on-demand verify. The view carries disabled/stale flags so the page can warn when
     # scheduled checking is OFF or has silently stopped, and never shows a false OK (F7).
-    chain_monitor = (
-        audit.chain_monitor_view() if (my_customer is None and security.is_admin(me)) else None
-    )
+    chain_monitor = audit.chain_monitor_view() if chain_host else None
     return templates.TemplateResponse(
         request,
         "audit.html",
@@ -98,6 +95,7 @@ def audit_page(request: Request, page: int = 1, actor: str = "", action: str = "
             "chain_hint": chain_hint,
             "chain_monitor": chain_monitor,
             "customer_bound": my_customer is not None,
+            "chain_host": chain_host,
             "page": page,
             "pages": pages,
             "total": total,

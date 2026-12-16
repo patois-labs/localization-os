@@ -87,7 +87,7 @@ def _runs_for(request):
         if org_id is not None:
             stmt = stmt.where(DataExportRun.org_id == org_id)
         rows = s.exec(stmt.order_by(DataExportRun.id.desc()).limit(100)).all()
-        return [_run_view(r) for r in rows]
+        return [_run_view(r) for r in rows if _web_owns(request, r)]  # #1609
 
 
 def _run_view(row) -> dict:
@@ -114,33 +114,9 @@ def _web_owns(request, row) -> bool:
     jobs_ui idiom). Any mismatch -> False (the route answers 404)."""
     if not security.auth_required():
         return True
-    me = security.session_user(request)
-    actor = getattr(me, "email", None) if me else None
-    if not actor or row.actor != actor:
-        return False
-    if row.scope_kind == "workspace" and not security.is_admin(me):
-        return False
     from app.kernel import data_export as dx
 
-    try:
-        with Session(engine) as s:
-            scope = dx._resolve_scope(
-                s,
-                user=me,
-                ident=None,
-                org_id=None,
-                scope_kind=row.scope_kind,
-                scope_ref=row.scope_ref,
-                require_admin=False,
-            )
-    except Exception:
-        return False
-    return (scope.scope_kind, scope.scope_ref, dx._org_val(scope), scope.clamp) == (
-        row.scope_kind,
-        row.scope_ref,
-        row.org_id,
-        row.customer_id,
-    )
+    return dx.user_owns_run(security.session_user(request), row)
 
 
 @router.get("/exports")

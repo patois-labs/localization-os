@@ -171,6 +171,7 @@ _EDIT_FIELDS = (
     "memory_mode",
     "doc_agent_mode",
     "doc_agent_chunk",
+    "doc_agent_options",
     "tm_lock_ice",
     "tm_hundreds_enter_lqa",
     "tm_pool_selection",
@@ -238,6 +239,21 @@ def _resolve_provider_edit(current, incoming):
     return None
 
 
+def _ring_template_id(session: Session, template_id, customer_id, org_id):
+    """#1132: a step's bound template id as a clone stamped (customer_id, org_id) may keep
+    it, else None (the clone runs the default prompt; another customer's template never
+    travels into a copy owned by someone else)."""
+    if not template_id:
+        return template_id
+    from app.models import PromptTemplate
+    from app.services.workflows_part2 import template_in_ring
+
+    tmpl = session.get(PromptTemplate, template_id)
+    if tmpl is None or not template_in_ring(tmpl, customer_id, org_id):
+        return None
+    return template_id
+
+
 def clone_workflow(session: Session, workflow_id: int, bound_customer_id=None) -> Workflow | None:
     """Deep-copy a workflow and all its steps into a new "(copy)" workflow.
     Returns the new Workflow, or None when the source id does not exist.
@@ -288,7 +304,9 @@ def clone_workflow(session: Session, workflow_id: int, bound_customer_id=None) -
                 # SPEC-prompt-template-runtime: carry the bound PromptTemplate onto the clone
                 # or the copy silently loses its saved-template binding (copy_to_pairs already
                 # copies it; clone_workflow used to drop it -- now the FK survives a deep copy).
-                prompt_template_id=st.prompt_template_id,
+                prompt_template_id=_ring_template_id(
+                    session, st.prompt_template_id, new_customer_id, new.org_id
+                ),
                 prompt_text=st.prompt_text,
                 chunk_policy=st.chunk_policy,
                 retry_max=st.retry_max,
@@ -330,6 +348,7 @@ def clone_workflow(session: Session, workflow_id: int, bound_customer_id=None) -
                 # Add-on step fields (inert in this edition): survive a deep copy unchanged.
                 doc_agent_mode=getattr(st, "doc_agent_mode", ""),
                 doc_agent_chunk=getattr(st, "doc_agent_chunk", None),
+                doc_agent_options=getattr(st, "doc_agent_options", None),
                 # Batch 15 T1 (SPEC-tm-match-step-config §7.3): the tm_match config
                 # overrides are step config like tm_protect and must survive a deep copy
                 # (a cloned tm_match step keeps its lock overrides/pool selection).

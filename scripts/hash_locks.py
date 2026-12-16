@@ -1,4 +1,8 @@
-"""Add all published PyPI artifact hashes to exact locks without executing package code."""
+"""Add all published PyPI artifact hashes to exact locks without executing package code.
+
+A pin that already has hashes keeps them: PyPI accepts new files on a release that is
+already locked, so re-fetching every pin would quietly admit an artifact nobody reviewed
+(security run 2). Pass --rehash NAME to fetch one package's hashes again on purpose."""
 
 import argparse
 import json
@@ -8,6 +12,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 try:
     from scripts.lock_inventory import install_lock_paths
@@ -55,14 +60,18 @@ def pin_parts(raw):
     return body, req.name, specs[0].version, hashes, (" #" + note if sep else "")
 
 
-def hashed(content, fetcher=fetch_json):
+def hashed(content, fetcher=fetch_json, rehash=()):
     lines = []
+    again = {canonicalize_name(n) for n in rehash}
     for raw in content.splitlines():
         parts = pin_parts(raw)
         if parts is None:
             lines.append(raw)
             continue
-        body, name, version, _, note = parts
+        body, name, version, kept, note = parts
+        if kept and canonicalize_name(name) not in again:
+            lines.append(body + "".join(kept) + note)  # the reviewed artifacts only
+            continue
         url = f"https://pypi.org/pypi/{quote(name, safe='')}/{quote(version, safe='')}/json"
         validate_url(url)
         files = fetcher(url)["urls"]
@@ -97,6 +106,13 @@ def main(argv=None, fetcher=fetch_json):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument(
+        "--rehash",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="fetch this package's hashes again even though its pin has some (repeatable)",
+    )
     args = parser.parse_args(argv)
     pending = []
     failed = False
@@ -108,7 +124,7 @@ def main(argv=None, fetcher=fetch_json):
                 print(f"FAIL: {path.name}: {len(missing)} pins lack hashes")
                 failed = True
         else:
-            pending.append((path, hashed(content, fetcher).encode("ascii")))
+            pending.append((path, hashed(content, fetcher, args.rehash).encode("ascii")))
     # Validate/fetch every lock before writing any of them.
     for path, content in pending:
         path.write_bytes(content)

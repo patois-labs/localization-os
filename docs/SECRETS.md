@@ -276,10 +276,10 @@ on connect; explicit `ldap://` requires StartTLS before any bind credentials are
 supplied. Bare hosts default to LDAPS. Failed TLS degrades to local authentication
 and logs a rate-limited transport cause. `ldap_ca_cert` is a PEM CA bundle path;
 blank uses system roots. This path is public configuration, not an encrypted secret.
-Set it on the Security page, with `admin ldap config --ca-cert`, `config set`,
-`POST /api/admin/ldap`, or MCP `manage_install` action `set_config`. Like every LDAP and
-OIDC key it is security-sensitive: `config set` asks to confirm, and the `/api` and MCP
-doors refuse it without `confirm`.
+Set it on the Security page, with `admin ldap config --ca-cert` or `config set`. Like
+every LDAP key and the OIDC trust anchor it is host-only (security run 3): the `/api` and
+MCP doors refuse it with LOCAL-ONLY, because these keys decide where sign-in passwords
+and the bind password are sent. `config set` asks to confirm.
 
 Referrals are never chased. ldap3 would otherwise follow a directory-supplied referral
 on a fresh connection carrying the same bind credentials, and for an `ldap://` referral

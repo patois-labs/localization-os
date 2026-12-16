@@ -255,8 +255,9 @@ def _lex(text: str) -> list[_Tok]:
 
 # ---------------------------------------------------------------------------- strings
 
+# #862: possessive flags; a run of zeros is not split again between flags and width.
 _PLACEHOLDER_SRC_RE = re.compile(
-    r"%%|%[1-9]\d?(?:![^!\n]{1,12}!)?|%[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?"
+    r"%%|%[1-9]\d?(?:![^!\n]{1,12}!)?|%[-+#0]*+(?:\d+|\*)?(?:\.(?:\d+|\*))?"
     r"(?:hh|h|ll|l|L|z|j|t|I64|I32|I|w)?[diouxXeEfFgGaAcCsSpn]"
 )
 _FREE_PH = re.compile(r"%[1-9]")

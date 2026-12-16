@@ -248,6 +248,15 @@ def sso_origin_ok(origin: str | None, sec_fetch_site: str | None, own_origin: st
     return sfs in ("", "same-origin", "none")
 
 
+def login_origin_ok(origin: str | None, sec_fetch_site: str | None, own_origin: str) -> bool:
+    """Login-CSRF gate for POST /login/apikey: the form is this Studio's own, so a browser
+    Origin must be this Studio; with no Origin, Sec-Fetch-Site must not say cross-site or
+    same-site. A request with neither header is a non-browser client."""
+    if origin is not None:
+        return bool(own_origin) and origin.strip().lower() == own_origin.lower()
+    return (sec_fetch_site or "").strip().lower() in ("", "same-origin", "none")
+
+
 # --- session cookie ----------------------------------------------------------
 COOKIE_NAME = "vstudio_session"
 SESSION_SALT = "vstudio-session-v2"

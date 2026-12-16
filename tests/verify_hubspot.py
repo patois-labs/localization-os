@@ -307,6 +307,23 @@ class FakeHubSpot:
 
 
 # --- fixtures ---------------------------------------------------------------
+
+
+def _legacy_locales(cid, value):
+    """#1413: plant a target_locales value saved before the write check (a create or
+    config edit refuses it now), to test the run-time rejection that still guards it."""
+    from sqlmodel import Session as _S
+
+    from app.db import engine as _engine
+    from app.models import Connection as _C
+
+    with _S(_engine) as s:
+        row = s.get(_C, cid)
+        row.config = {**(row.config or {}), "target_locales": value}
+        s.add(row)
+        s.commit()
+
+
 def _layout():
     """A realistic HubSpot module tree. Selected leaves (allowlist order, DFS with sorted
     keys): main/widgets/w1/body/html, main/widgets/w2/body/button_text,
@@ -1634,7 +1651,8 @@ def main() -> None:
         s16b,
     )
     # an invalid language tag is rejected loudly, never sent to the wire
-    c16c = _conn("badlang", {"target_locales": "fr, ../etc"})
+    c16c = _conn("badlang", {"target_locales": "fr"})
+    _legacy_locales(c16c.id, "fr, ../etc")
     ok, msg, s16c = cstore.hubspot_translate(c16c.id, actor="auto", transport=fh16.transport())
     assert s16c["rejected"] == ["../etc"] and s16c["locales"] == ["fr"], s16c
     print(

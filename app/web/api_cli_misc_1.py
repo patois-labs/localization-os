@@ -49,6 +49,7 @@ from app.web.api_cli_common import (
     _lqa_finding_api_error,
     _lqa_finding_dict,
     _lqa_finding_review_block,
+    _off_loop,
     _project_in_org,
     _ring_light,
     _role_block,
@@ -116,6 +117,10 @@ def api_account_get(request: Request):
         # agent (MCP whoami, tools/list filtering) can tell what it may do. Own key only:
         # no id, prefix or name, and never another key (GET /api/apikeys stays exempt).
         "scopes": sorted(apikeys.scope_set(apikeys.normalize_scopes(ident.get("scopes", "")))),
+        # #919: whether the caller sees every project of its org (no customer binding, no
+        # project-scoping membership ring), so a relying app that has no ring of its own
+        # (Vendor Studio) can refuse a confined account instead of widening it.
+        "sees_all_projects": bool(access.can_see_all(u) and access.current_customer_id(u) is None),
     }
     payload.update(_org_scope_fields(u))
     return JSONResponse(payload)
@@ -455,24 +460,28 @@ async def api_document_apply_tm(doc_id: int, request: Request):
     if blocked:
         return blocked
     body = await _json(request)
-    with Session(engine) as s:
-        doc = _visible_document(s, doc_id)
-        if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        locale = str(body.get("locale") or "").strip()
-        if not locale:
-            return JSONResponse({"ok": False, "error": "locale is required."}, status_code=400)
-        project = s.get(Project, doc.project_id)
-        try:
-            applied = content.apply_tm_to_document(s, doc, project, locale)
-        except content.InvalidLocaleError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        except segment_review.AwaitingReviewError as exc:
-            return JSONResponse(
-                {"ok": False, "code": exc.code, "error": str(exc), "run_id": exc.run_id},
-                status_code=exc.status,
-            )
-    return JSONResponse({"ok": True, "doc_id": doc_id, "locale": locale, "applied": applied})
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            doc = _visible_document(s, doc_id)
+            if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            locale = str(body.get("locale") or "").strip()
+            if not locale:
+                return JSONResponse({"ok": False, "error": "locale is required."}, status_code=400)
+            project = s.get(Project, doc.project_id)
+            try:
+                applied = content.apply_tm_to_document(s, doc, project, locale)
+            except content.InvalidLocaleError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            except segment_review.AwaitingReviewError as exc:
+                return JSONResponse(
+                    {"ok": False, "code": exc.code, "error": str(exc), "run_id": exc.run_id},
+                    status_code=exc.status,
+                )
+        return JSONResponse({"ok": True, "doc_id": doc_id, "locale": locale, "applied": applied})
+
+    return await _off_loop(work, request)
 
 
 # ============================================================================
@@ -645,40 +654,48 @@ async def api_segment_approve(sid: int, request: Request):
         )
     prop = raw_prop is not False
 
-    with Session(engine) as s:
-        seg = s.get(Segment, sid)
-        if seg is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        doc = _visible_document(s, seg.document_id)
-        if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        project = s.get(Project, doc.project_id)
-        try:
-            # M6: audit is logged inside the seam (actor+ip passed) so every surface
-            # leaves the same segment.approve trail.
-            out = segment_review.approve_and_write_tm(
-                s,
-                seg,
-                project,
-                doc,
-                actor=ident["actor"],
-                ip=deps._ip(request),
-                acknowledge_placeholder_loss=ack,
-                propagate=prop,
-            )
-        except segment_review.SegmentApproveError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
-    body = {"ok": True, "segment_id": sid, "status": out["status"], "tm_written": out["tm_written"]}
-    if out["tm_skipped"]:
-        body["tm_skipped"] = out["tm_skipped"]
-    if out.get("tm_skipped_code"):
-        body["tm_skipped_code"] = out["tm_skipped_code"]
-    # Issue #617 item 6: the repeats this approval was applied to, and any it refused.
-    body["propagated"] = out["propagated"]
-    body["propagation_refused"] = out["propagation_refused"]
-    if out.get("propagation_skipped"):
-        body["propagation_skipped"] = out["propagation_skipped"]
-    return JSONResponse(body)
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            seg = s.get(Segment, sid)
+            if seg is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            doc = _visible_document(s, seg.document_id)
+            if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            project = s.get(Project, doc.project_id)
+            try:
+                # M6: audit is logged inside the seam (actor+ip passed) so every surface
+                # leaves the same segment.approve trail.
+                out = segment_review.approve_and_write_tm(
+                    s,
+                    seg,
+                    project,
+                    doc,
+                    actor=ident["actor"],
+                    ip=deps._ip(request),
+                    acknowledge_placeholder_loss=ack,
+                    propagate=prop,
+                )
+            except segment_review.SegmentApproveError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
+        body = {
+            "ok": True,
+            "segment_id": sid,
+            "status": out["status"],
+            "tm_written": out["tm_written"],
+        }
+        if out["tm_skipped"]:
+            body["tm_skipped"] = out["tm_skipped"]
+        if out.get("tm_skipped_code"):
+            body["tm_skipped_code"] = out["tm_skipped_code"]
+        # Issue #617 item 6: the repeats this approval was applied to, and any it refused.
+        body["propagated"] = out["propagated"]
+        body["propagation_refused"] = out["propagation_refused"]
+        if out.get("propagation_skipped"):
+            body["propagation_skipped"] = out["propagation_skipped"]
+        return JSONResponse(body)
+
+    return await _off_loop(work, request)
 
 
 @router.get("/api/content-types")
@@ -909,7 +926,7 @@ async def api_segprofiles_create(request: Request):
 
     srx_blob = None
     if body.get("srx_b64"):
-        raw = _b64(body.get("srx_b64"))
+        raw = await _b64(body.get("srx_b64"))
         if raw is None:
             return JSONResponse(
                 {"ok": False, "error": "srx_b64 is not valid base64."}, status_code=400
@@ -923,7 +940,8 @@ async def api_segprofiles_create(request: Request):
                 return JSONResponse(_NOT_FOUND, status_code=404)
         cust_id = cid
     try:
-        prof = segprof.create_profile(
+        prof = await deps.offload_blocking(
+            segprof.create_profile,
             str(body.get("name") or ""),
             srx_blob=srx_blob,
             customer_id=cust_id,
@@ -932,6 +950,8 @@ async def api_segprofiles_create(request: Request):
             actor=ident["actor"],
             org_id=org_id,
         )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except segprof.SegProfileError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     audit.log(
@@ -968,13 +988,16 @@ async def api_segprofiles_clone(pid: int, request: Request):
                 return JSONResponse(_NOT_FOUND, status_code=404)
         cust = cid
     try:
-        prof = segprof.clone_profile(
+        prof = await deps.offload_blocking(
+            segprof.clone_profile,
             pid,
             str(body.get("new_name") or ""),
             customer_id=cust,
             actor=ident["actor"],
             org_id=org_id,
         )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except segprof.SegProfileError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     audit.log(
@@ -1183,25 +1206,29 @@ async def api_segment_propagation(sid: int, request: Request):
             {"ok": False, "error": 'send {"linked": true|false} or {"undo": true}.'},
             status_code=400,
         )
-    with Session(engine) as s:
-        seg = s.get(Segment, sid)
-        if seg is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        doc = _visible_document(s, seg.document_id)
-        if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        try:
-            if undo is True:
-                res = segment_review.undo_propagation(
-                    s, seg, doc, actor=ident["actor"], ip=deps._ip(request)
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            seg = s.get(Segment, sid)
+            if seg is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            doc = _visible_document(s, seg.document_id)
+            if doc is None or _project_in_org(s, doc.project_id, org_id, ident) is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            try:
+                if undo is True:
+                    res = segment_review.undo_propagation(
+                        s, seg, doc, actor=ident["actor"], ip=deps._ip(request)
+                    )
+                    return JSONResponse({"ok": True, "segment_id": sid, **res})
+                changed = segment_review.set_propagation(
+                    s, seg, doc, linked=linked, actor=ident["actor"], ip=deps._ip(request)
                 )
-                return JSONResponse({"ok": True, "segment_id": sid, **res})
-            changed = segment_review.set_propagation(
-                s, seg, doc, linked=linked, actor=ident["actor"], ip=deps._ip(request)
-            )
-        except segment_review.AwaitingReviewError as exc:
-            return JSONResponse(
-                {"ok": False, "code": exc.code, "error": str(exc), "run_id": exc.run_id},
-                status_code=exc.status,
-            )
-    return JSONResponse({"ok": True, "segment_id": sid, "linked": linked, "changed": changed})
+            except segment_review.AwaitingReviewError as exc:
+                return JSONResponse(
+                    {"ok": False, "code": exc.code, "error": str(exc), "run_id": exc.run_id},
+                    status_code=exc.status,
+                )
+        return JSONResponse({"ok": True, "segment_id": sid, "linked": linked, "changed": changed})
+
+    return await _off_loop(work, request)

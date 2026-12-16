@@ -35,6 +35,7 @@ https://httpd.apache.org/docs/current/mod/mod_include.html (SSI).
 """
 
 import re
+from collections import Counter
 
 from app import config
 from app.filters import a11y
@@ -527,7 +528,19 @@ class _ServerPageFilter(HtmlFilter):
         out = "".join(tokens)
         # #676: re-parse the masked page as a browser would (code islands are opaque text)
         check_build(before, out)
-        return encode_text_lossless(self._unmask(out, codes))
+        built = self._unmask(out, codes)
+        # Security run 2: each translated piece is escaped on its own, so two pieces joined
+        # around a code that renders empty can form an island ('$' + '{expr}'). Re-mask the
+        # built page: no code block the source page does not have (as the Bilingua guard).
+        if Counter(self._mask(built)[1]) - Counter(codes):
+            from app.filters.html_guard import UnsafeMarkupRefused
+
+            raise UnsafeMarkupRefused(
+                f"This {self.label} cannot be exported safely: the translated file holds "
+                "server code the source page does not have (a translation must never add or "
+                "change code). Check the segments that contain code characters and export again."
+            )
+        return encode_text_lossless(built)
 
     def _apply_attrs(self, tokens: list, paragraph_texts: dict, base: int) -> None:
         import html as _html

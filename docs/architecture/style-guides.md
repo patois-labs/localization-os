@@ -36,6 +36,48 @@ context package it shares a chassis with (context-and-adaptation).
 - **The rendered block is fenced, sanitized and budget-capped.**
   `app/services/style_guides.py::render_style_guide` produces the one capped, injection-fenced
   `<style_guide>` block. Enforced by `verify_style_guides`.
+- **A normal guide reaches every prompt whole, and a cut is never silent (#843).** The budget is
+  `app/services/style_guides.py::body_cap` (`setting:style_guide_body_cap`, default 16,000
+  characters, 2,000 to 100,000; it was a fixed 2,000, which cut a 35-rule guide to its first 7
+  rules). A guide over the budget is still cut head-first, but
+  `app/services/style_guides.py::body_fit` reports it: the guide summary (page, `/api`, CLI, MCP)
+  carries `prompt_truncated` and a warning, and a plain-MT job result carries
+  `style_guide_truncated`. Enforced by `verify_style_guides`.
+- **The budget follows the engine: 16,000 for cloud models, 7,000 for local ones (ADR 0112).**
+  `app/services/style_guides.py::body_cap` takes the provider that will read the guide. A local
+  engine (`app/services/style_guides.py::is_local_engine`: the built-in `local` provider, or an
+  engine profile of kind `local` or `openai_compatible`) gets `setting:style_guide_body_cap_local`
+  (default 7,000, same 2,000 to 100,000 range); every other engine gets
+  `setting:style_guide_body_cap` (16,000). Plain MT uses the run's engine. A workflow renders the
+  block once for all its AI steps, so it uses the smallest budget of their engines
+  (`app/services/style_guides.py::cap_for_providers` over
+  `app/services/orchestrator.py::_guide_reader_providers`): one local step puts the whole run on
+  the local budget. The guide summary also carries `prompt_cap_local` and `prompt_truncated_local`, with a
+  warning when only a local engine would get a cut guide. Why 7,000: in a guide-size test (one
+  document, one guide sent whole at 16 sizes from 758 to 15,964 characters) Claude Sonnet 5.5
+  followed the rules in the guide at 99 % at every size, while Gemma 4 26B-A4B held 99 % up to
+  6,876 characters and fell to 96-97 % at 7,795 and about 94 % from 9,000, with its first rules
+  slipping and tables breaking. Enforced by `verify_style_guides`.
+- **An org-less guide still applies after a restart.** A guide made through MCP, the API or the
+  CLI on a single-tenant install has no org, and the startup backfill
+  (`app/db.py::_ensure_default_org`) moves projects to the Default org but not guides. So every
+  guide read (`resolve_style_guide`, `has_resolvable_guide`, `visible`, `list_guides`) and the
+  context profile read (`app/services/context_pkg.py::_profile_context`) match the default org
+  to a NULL-org row off-gate (`app/services/access.py::org_id_clause` / `org_match_mode`). Never to
+  another org, and never under the multi-org gate, where an org-less row stays quarantined.
+  Enforced by `verify_orgless_assets_resolve`.
+- **On plain MT the guide is a cached prompt head.** The context package, guide and brief open
+  every segment's user message with the same text; `app/services/translate_hub2.py::_cache_prefix`
+  passes its length to `run_completion` as `cache_prefix`, and a provider with
+  `SUPPORTS_CACHE_PREFIX` (Claude) sends that head as its own `cache_control` block, so later
+  segments read it at about a tenth of the input price. The prompt text is unchanged, and every
+  other engine gets the same request as before (llama.cpp and OpenAI reuse the shared prefix on
+  their own). Workflow `llm_agent` steps do the same
+  (`app/services/orchestrator_part8.py::_step_cache_prefix`: the brief, then the injected
+  context and guide and the template up to its first per-segment placeholder,
+  `app/services/prompts.py::step_prompt_head`), and so does every piece of a long segment split
+  for the engine limit. No head while PII redaction is active (it changes the text, so the
+  offset would be wrong). Enforced by `verify_style_guide_cache` and `verify_style_guides`.
 - **A foreign org's or customer's guide 404s.**
   `app/services/style_guides.py::visible` is the one scope filter every surface fetches through.
   Enforced by `verify_style_guides` and `verify_multiorg`.
@@ -65,8 +107,10 @@ context package it shares a chassis with (context-and-adaptation).
 
 - **Models:** `app/models.py::StyleGuide` (a scoped, approvable long-form guide with its
   draft/approved status).
-- **Settings:** style guides carry no dedicated install setting; scope and approval live on the
-  guide row, and the rendered block reuses the prompt budgeting documented in engines-and-providers.
+- **Settings:** scope and approval live on the guide row, and the rendered block reuses the
+  prompt budgeting documented in engines-and-providers. `setting:style_guide_body_cap` (default
+  16,000 characters, install-wide) is the guide's prompt budget for cloud engines, and
+  `setting:style_guide_body_cap_local` (default 7,000) for local ones.
 
 ## 5. Enforced by
 

@@ -162,7 +162,7 @@ def embedded_child_main() -> None:
         "identity.get() must be deps.api_identity even on an embedded boot"
     )
 
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://127.0.0.1") as c:  # #1071: a loopback Host
         # Arm the phase-0b double condition: embedded (this boot) AND the switch, with a
         # provisioned trust principal (default scopes api/docs/keys, default role viewer).
         settings.set_many({"embedded_trust_host_auth": "1"})

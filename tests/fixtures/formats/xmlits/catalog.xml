@@ -3,7 +3,8 @@
   <its:rules version="2.0">
     <its:translateRule selector="//product/@label" translate="yes"/>
     <its:translateRule selector="//sku" translate="no"/>
-    <its:withinTextRule selector="//b | //br" withinText="yes"/>
+    <its:withinTextRule selector="//b" withinText="yes"/>
+    <its:withinTextRule selector="//br" withinText="yes"/>
     <its:locNoteRule selector="//desc">
       <its:locNote>Max 80 characters.</its:locNote>
     </its:locNoteRule>

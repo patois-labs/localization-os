@@ -36,6 +36,7 @@ Documented in: docs/architecture/cost-and-budgets.md
 import contextlib
 import contextvars
 import ipaddress
+import logging
 import math
 import socket
 import threading
@@ -48,6 +49,8 @@ from sqlmodel import Session
 from app.db import engine
 from app.models import SpendLedger
 from app.services import pricing, settings
+
+log = logging.getLogger(__name__)
 
 # Sane ceiling for the spend cap (task_cca6bb89's budget-value hardening pass
 # applied here too, since setup_ai_spend_save shares the same "admin types a huge
@@ -63,8 +66,8 @@ MAX_SPEND_CAP_USD = settings.SPEND_CAP_MAX_USD  # one number (T11: settings.spen
 # Serialize the read-modify-write of the current-period ledger row. Writes come
 # from request threads and job workers; without this two concurrent real calls
 # could read the same accumulated_usd and one increment would be lost. Fine for the
-# single-process SQLite/dev deploy; a multi-process Postgres deploy should switch to
-# an atomic `UPDATE ... SET accumulated_usd = accumulated_usd + :d` UPSERT.
+# single-process deploy only; every booking is now ONE atomic UPSERT (`_book`, #973), so
+# web + worker processes cannot lose one another's increments either.
 _lock = threading.Lock()
 
 # Remember, per period, whether we've already emitted the "cap tripped" audit event,
@@ -165,15 +168,33 @@ class CostSink:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0.0
+        self._tokens_in = 0
+        self._tokens_out = 0
+        self.on_update = None
 
-    def add(self, cost: float) -> None:
+    def add(self, cost: float, usage: dict | None = None) -> None:
         with self._lock:
             self._total += cost
+            if isinstance(usage, dict):
+                # #1454/#1491: the tokens the booked calls were priced on, so a reservation
+                # settles the department token meter with real use, not its estimate.
+                self._tokens_in += int(usage.get("input_tokens", 0) or 0)
+                self._tokens_in += int(usage.get("cache_read_tokens", 0) or 0)
+                self._tokens_in += int(usage.get("cache_write_tokens", 0) or 0)
+                self._tokens_out += int(usage.get("output_tokens", 0) or 0)
+        if self.on_update is not None:
+            self.on_update()
 
     @property
     def total(self) -> float:
         with self._lock:
             return self._total
+
+    @property
+    def tokens(self) -> tuple[int, int]:
+        """(input, output) tokens of the token-priced calls booked in the scope."""
+        with self._lock:
+            return self._tokens_in, self._tokens_out
 
 
 # The active sinks. A tuple of shared CostSink objects, so a context COPY (the one
@@ -223,10 +244,79 @@ def booked_stream(stream, sink: CostSink):
                 _COST_SINKS.reset(token)
 
 
-def _note_booked(cost: float) -> None:
-    """Credit one booked ledger cost to every active sink (no-op outside a scope)."""
+def _note_booked(cost: float, usage: dict | None = None) -> None:
+    """Credit one booked ledger cost (and the usage it was priced on) to every active sink
+    (no-op outside a scope)."""
     for sink in _COST_SINKS.get():
-        sink.add(cost)
+        sink.add(cost, usage)
+
+
+def _book(key: str, cost: float) -> None:
+    """Add `cost` to the period row in ONE atomic statement (security,
+    #973): INSERT ... ON CONFLICT(period) DO UPDATE SET
+    accumulated_usd = accumulated_usd + excluded.accumulated_usd. The old read-modify-write
+    was guarded by a thread lock only, so two processes (web + workers) could read the same
+    total and one booking was lost, letting the install cap under-count. `_lock` stays as an
+    in-process optimization."""
+    if engine.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as _insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert as _insert
+    table = SpendLedger.__table__
+    stmt = _insert(table).values(period=key, accumulated_usd=cost, updated_at=datetime.utcnow())
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[table.c.period],
+        set_={
+            "accumulated_usd": table.c.accumulated_usd + stmt.excluded.accumulated_usd,
+            "updated_at": stmt.excluded.updated_at,
+        },
+    )
+    with _lock, Session(engine) as s:
+        s.execute(stmt)
+        s.commit()
+
+
+# #1133: the ledger is install-wide, and the token counts it prices come from the engine's own
+# answer (an org admin's openai_compatible endpoint can report any number, inf included). One
+# call's figure is bounded before it is booked so a hostile or broken engine cannot trip the
+# install cap for every org: token counts above MAX_CALL_TOKENS (no real call comes near it)
+# and a cost that is not finite or above MAX_CALL_USD are clamped, and the clamp is logged.
+MAX_CALL_TOKENS = 4_000_000
+MAX_CALL_USD = 500.0
+_USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _bounded_usage(usage: dict | None) -> dict | None:
+    if not isinstance(usage, dict):
+        return usage
+    out = dict(usage)
+    for k in (*_USAGE_TOKEN_KEYS, "chars"):
+        if k not in out:
+            continue
+        try:
+            v = float(out[k] or 0)
+        except (TypeError, ValueError, OverflowError):
+            v = 0.0
+        if not math.isfinite(v) or v > MAX_CALL_TOKENS:
+            log.warning("spend: clamped an engine-reported %s of %s", k, str(out[k])[:40])
+            v = float(MAX_CALL_TOKENS)
+        out[k] = int(max(0.0, v))
+    return out
+
+
+#: record_usage's "resolve the booking org here" default (a caller may pass None).
+_ORG_UNSET = object()
+
+
+def _bounded_cost(cost) -> float:
+    try:
+        cost = float(cost or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(cost) or cost > MAX_CALL_USD:
+        log.warning("spend: clamped a booked call cost of %r to %s USD", cost, MAX_CALL_USD)
+        return MAX_CALL_USD
+    return cost
 
 
 def record_usage(
@@ -234,25 +324,74 @@ def record_usage(
     model: str | None,
     usage: dict | None,
     now: datetime | None = None,
+    *,
+    org_id=_ORG_UNSET,
 ) -> float:
     """Add one provider call's USD cost to the current period's ledger and return
-    the cost added. Zero-cost calls (mock/local, or no usage) are a cheap no-op
+    the cost added. `org_id` is the booking org the caller resolved at CALL START with
+    `booking_org` (#1441: a profile deleted mid-call keeps its attribution); omitted, it
+    is resolved here from `provider`. Zero-cost calls (mock/local, or no usage) are a cheap no-op
     (they never open a write). Called from the provider seam AFTER a successful
     real call, on the caller's thread (per the repo ORM rule)."""
-    cost = pricing.cost_usd(provider, model, usage)
+    bounded = _bounded_usage(usage)
+    cost = _bounded_cost(pricing.cost_usd(provider, model, bounded))
     if cost <= 0:
         return 0.0
     key = period_key(now)
-    with _lock, Session(engine) as s:
-        row = s.get(SpendLedger, key)
-        if row is None:
-            row = SpendLedger(period=key, accumulated_usd=0.0)
-        row.accumulated_usd = float(row.accumulated_usd) + cost
-        row.updated_at = datetime.utcnow()
-        s.add(row)
-        s.commit()
-    _note_booked(cost)
+    if org_id is _ORG_UNSET:
+        org_id = booking_org(provider)
+    # #1306: under multi-org a call on an organization's OWN engine (its own endpoint and key)
+    # is booked on that org's period row, not the install row the spend cap reads, so an org
+    # admin's engine reporting phantom usage cannot block paid calls for every other org.
+    _book(f"{key}:org{org_id}" if org_id is not None else key, cost)
+    _note_booked(cost, bounded)
     return cost
+
+
+def booking_org(provider) -> int | None:
+    """The org whose period row books a call on `provider`, else None (the install row).
+
+    #1397: the ref is parsed EXACTLY the way get_provider resolves it (lower-cased,
+    int() tail), so "ENGINE:<id>" or "engine: 05" books where "engine:<id>" would."""
+    try:
+        from app.services import engines
+
+        pid = engines._parse_engine_ref(str(provider or "").strip())
+        if pid is None:
+            return None
+        return profile_booking_org(engines.get_profile(pid))
+    except Exception:
+        return None
+
+
+def profile_booking_org(prof) -> int | None:
+    """The owning org of an org-scoped engine profile under multi-org, else None (install
+    engines, built-in providers, multi-org off, or a missing profile).
+
+    #1398: a `local` profile whose destination is the install's own slot (a blank base URL,
+    or the slot's origin) runs on the operator's slot endpoint and, keyless, the operator's
+    slot key; its spend is the install's and books on the install row the cap reads."""
+    if prof is None:
+        return None
+    org_id = getattr(prof, "org_id", None)
+    if org_id is None:
+        return None
+    try:
+        from app.services import access
+
+        if not access.multi_org_active():
+            return None
+        if getattr(prof, "kind", None) == "local":
+            from app import config
+            from app.services.credential_origin import endpoint_origin
+
+            raw = str(getattr(prof, "base_url", "") or "").strip()
+            slot = endpoint_origin(config.LOCAL_BASE_URL)
+            if not raw or not endpoint_origin(raw) or endpoint_origin(raw) == slot:
+                return None
+    except Exception:
+        return None
+    return int(org_id)
 
 
 def record_external_usd(cost_usd: float, *, now: datetime | None = None) -> float:
@@ -265,18 +404,11 @@ def record_external_usd(cost_usd: float, *, now: datetime | None = None) -> floa
     the ONLY place a non-token paid egress can be ledgered without bypassing this
     module's lock on the period row). Zero or negative is a cheap no-op (never opens a
     write). Called AFTER a successful paid exchange, on the caller's thread."""
-    cost = float(cost_usd or 0.0)
+    cost = _bounded_cost(cost_usd)
     if cost <= 0:
         return 0.0
     key = period_key(now)
-    with _lock, Session(engine) as s:
-        row = s.get(SpendLedger, key)
-        if row is None:
-            row = SpendLedger(period=key, accumulated_usd=0.0)
-        row.accumulated_usd = float(row.accumulated_usd) + cost
-        row.updated_at = datetime.utcnow()
-        s.add(row)
-        s.commit()
+    _book(key, cost)
     _note_booked(cost)
     return cost
 
@@ -317,15 +449,18 @@ def _run_cap_hit() -> tuple[bool, float, float]:
 
 
 def cap_message(spent: float, cap: float) -> str:
+    """The user-facing stop text. It carries no dollar figures (#1131): it lands in run notes,
+    step errors and agent replies that roles below manager can read, and the install-wide
+    spend and cap are manager-only. The figures go to the log (and the Setup AI meter)."""
     for sink, run_cap_usd in _RUN_CAPS.get():
         if run_cap_usd > 0 and run_cap_usd == cap and sink.total >= run_cap_usd:
+            log.info("run spend cap reached: %.2f of %.2f", spent, cap)
             return (
-                f"Run spend cap reached: ${spent:.2f} of ${cap:.2f} for this automation run. "
+                "Run spend cap reached for this automation run. "
                 "Items not yet written stay for the next run."
             )
-    return (
-        f"Spend cap reached: ${spent:.2f} of ${cap:.2f} this month — raise or clear it in Settings."
-    )
+    log.info("spend cap reached: %.2f of %.2f this month", spent, cap)
+    return "Spend cap reached this month. A manager can raise or clear it in Settings."
 
 
 def _month_block(now: datetime | None = None) -> tuple[bool, float, float]:
@@ -615,6 +750,7 @@ def record_provider(
     prompt: str = "",
     output: str = "",
     system: str | None = None,
+    org_id=_ORG_UNSET,
 ) -> float:
     """Record the spend of a completed direct `provider.complete()` call, reading
     the provider's `last_usage` (set by every real provider after a call, same field
@@ -625,7 +761,7 @@ def record_provider(
     usage = getattr(prov, "last_usage", None)
     if not usage:
         usage = estimate_usage(prompt, output, system)
-    return record_usage(provider_name, billable_model(prov, model), usage, now)
+    return record_usage(provider_name, billable_model(prov, model), usage, now, org_id=org_id)
 
 
 def billable_model(prov, model: str | None) -> str | None:

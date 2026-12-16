@@ -15,8 +15,9 @@ Every refusal is a `PlanRefused` with code `spend_refused`, raised BEFORE the ha
 so nothing is sent and nothing is spent. Stdlib only, like registry.py.
 
 The store is per process: a restarted stdio server forgets its plans (the agent plans
-again), and the streamable-http listener is one process. It is bounded (oldest plans
-are dropped first) so an unauthenticated flood of planning calls cannot grow it.
+again), and the streamable-http listener is one process. It is bounded (at the bound the
+oldest plan of the largest share is dropped, #1505) so a flood of planning calls cannot grow
+it or push out another account's plan.
 """
 
 from __future__ import annotations
@@ -59,34 +60,98 @@ def args_digest(args: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+#: A planning call keeps per-key digests (to name what changed) for at most this many keys.
+_MAX_KEY_DIGESTS = 64
+#: One caller (token fingerprint) may hold at most this many live plans; its oldest goes
+#: first, so one caller's flood cannot evict another caller's plan (#918).
+DEFAULT_MAX_PLANS_PER_CALLER = 50
+
+
+def _key_digests(args: dict) -> dict | None:
+    """{key: digest of its value} for naming changed arguments, never the values themselves:
+    a plan used to keep the raw arguments (megabytes of text per unauthenticated planning
+    call, #918). None when there are too many keys to be worth keeping."""
+    norm = normalized_args(args)
+    if len(norm) > _MAX_KEY_DIGESTS:
+        return None
+    return {
+        k: hashlib.sha256(
+            json.dumps(v, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:32]
+        for k, v in norm.items()
+    }
+
+
 def caller_fingerprint(token: str | None) -> str:
     return hashlib.sha256(("loc-plan:" + str(token or "")).encode("utf-8")).hexdigest()[:32]
 
 
 class PlanStore:
-    def __init__(self, ttl_s: float = DEFAULT_TTL_S, max_plans: int = DEFAULT_MAX_PLANS):
+    def __init__(
+        self,
+        ttl_s: float = DEFAULT_TTL_S,
+        max_plans: int = DEFAULT_MAX_PLANS,
+        max_per_caller: int = DEFAULT_MAX_PLANS_PER_CALLER,
+    ):
         self.ttl_s = float(ttl_s)
         self.max_plans = int(max_plans)
+        self.max_per_caller = int(max_per_caller)
         self._plans: collections.OrderedDict = collections.OrderedDict()
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
         return len(self._plans)
 
-    def issue(self, tool: str, args: dict, caller: str, summary: str = "") -> str:
+    def issue(
+        self,
+        tool: str,
+        args: dict,
+        caller: str,
+        summary: str = "",
+        pins: dict | None = None,
+        share: str | None = None,
+    ) -> str:
+        """`pins` (security, #981): server state the plan SHOWED the
+        user (for example the recorded vendor quote). They ride the plan and come back from
+        redeem, so the confirmed call can make the server refuse if that state changed.
+
+        `share` (#1342): the quota key, the verified ACCOUNT behind the token when known, so
+        one account's many API keys share one per-caller quota. Defaults to `caller`."""
         plan_id = "plan_" + secrets.token_urlsafe(18)
+        digest, keys = args_digest(args), _key_digests(args)
+        now = time.monotonic()
         with self._lock:
+            # Sweep expired plans (oldest first, so stop at the first live one), then make
+            # room within this caller's own share before the global bound.
+            while self._plans:
+                first = next(iter(self._plans.values()))
+                if first["expires"] >= now:
+                    break
+                self._plans.popitem(last=False)
+            share = share or caller
+            mine = [pid for pid, rec in self._plans.items() if rec["share"] == share]
+            for pid in mine[: max(0, len(mine) - self.max_per_caller + 1)]:
+                del self._plans[pid]
             self._plans[plan_id] = {
                 "tool": tool,
-                "digest": args_digest(args),
-                "args": normalized_args(args),
+                "digest": digest,
+                "keys": keys,
                 "caller": caller,
-                "expires": time.monotonic() + self.ttl_s,
+                "share": share,
+                "expires": now + self.ttl_s,
                 "used": False,
                 "summary": str(summary or "")[:500],
+                "pins": dict(pins or {}),
             }
-            while len(self._plans) > self.max_plans:
-                self._plans.popitem(last=False)
+            if len(self._plans) > self.max_plans:
+                # #1505: at the global bound, drop the oldest plan of the share holding the
+                # MOST live plans, never simply the oldest plan in the store: many accounts
+                # each filling their own quota must not evict another account's pending plan.
+                counts = collections.Counter(rec["share"] for rec in self._plans.values())
+                while len(self._plans) > self.max_plans:
+                    top = max(counts.values())
+                    pid = next(p for p, r in self._plans.items() if counts[r["share"]] == top)
+                    counts[self._plans.pop(pid)["share"]] -= 1
         return plan_id
 
     def _check(self, tool: str, args: dict, caller: str, plan_id, idem=None) -> dict:
@@ -123,9 +188,11 @@ class PlanStore:
                 f"{int(self.ttl_s // 60)} minutes). Plan again without confirm."
             )
         if args_digest(args) != rec["digest"]:
-            now = normalized_args(args)
-            planned = rec["args"]
-            changed = sorted(k for k in set(now) | set(planned) if now.get(k) != planned.get(k))
+            now, planned = _key_digests(args), rec["keys"]
+            if now is None or planned is None:
+                changed = ["(too many arguments to list)"]
+            else:
+                changed = sorted(k for k in set(now) | set(planned) if now.get(k) != planned.get(k))
             raise PlanRefused(
                 f"spend_refused: the arguments differ from the plan the user saw "
                 f"(changed: {', '.join(changed)}). Nothing was sent. Plan the new arguments "
@@ -139,14 +206,16 @@ class PlanStore:
         with self._lock:
             return self._check(tool, args, caller, plan_id, idem)["summary"]
 
-    def redeem(self, tool: str, args: dict, caller: str, plan_id, idem=None) -> None:
+    def redeem(self, tool: str, args: dict, caller: str, plan_id, idem=None) -> dict:
         """Validate and consume. After this the plan_id confirms again only as a replay with
-        the same idempotency_key (`idem`), which the API answers without spending again."""
+        the same idempotency_key (`idem`), which the API answers without spending again.
+        Returns the plan's pins (the server state it showed)."""
         with self._lock:
             rec = self._check(tool, args, caller, plan_id, idem)
             if not rec["used"]:
                 rec["used"] = True
                 rec["idem"] = idem or None
+            return dict(rec.get("pins") or {})
 
 
 # --------------------------------------------------------------------------- MRTR

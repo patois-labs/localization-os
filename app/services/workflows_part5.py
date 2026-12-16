@@ -39,7 +39,10 @@ from app.services.workflows_common import (
 from app.services.workflows_common_leaf import (
     _coerce_doc_agent_chunk,
     _coerce_doc_agent_mode,
+    _coerce_doc_agent_options,
     _require_doc_agent_engine,
+    _require_doc_agent_notes_fit,
+    _require_doc_agent_options_settable,
     _require_doc_agent_settable,
     _require_whole_number,
     reject_removed_tm_params,
@@ -210,6 +213,7 @@ def add_step(
     memory_mode=None,
     doc_agent_mode="",
     doc_agent_chunk=None,
+    doc_agent_options=None,
     tm_fill_threshold=None,  # removed (ADR 0102): only None / 100 accepted
     tm_fuzzy_lock_mode=None,  # removed (ADR 0102): any value is refused
     tm_lock_ice=None,
@@ -298,6 +302,7 @@ def add_step(
     # add-on switch and the engine check run AFTER the dead-field refusal below.
     doc_agent_mode = _coerce_doc_agent_mode(doc_agent_mode)
     doc_agent_chunk = _coerce_doc_agent_chunk(doc_agent_chunk)
+    doc_agent_options = _coerce_doc_agent_options(doc_agent_options)
     refuse_dead_fields(
         step_type,
         {
@@ -331,6 +336,7 @@ def add_step(
             "memory_mode": _coerce_memory_mode(memory_mode),
             "doc_agent_mode": doc_agent_mode,
             "doc_agent_chunk": doc_agent_chunk,
+            "doc_agent_options": doc_agent_options,
             # External/vendor dispatch (Wave A): refused on any non-external step.
             "vendor_id": _coerce_vendor_id(vendor_id),
             "external_wait_hours": _coerce_wait_hours(external_wait_hours),
@@ -353,7 +359,9 @@ def add_step(
     )
     _assert_autofix_fixer(qe_autofix, qe_autofix_provider, provider)
     _require_doc_agent_settable(doc_agent_mode)
+    _require_doc_agent_options_settable(doc_agent_options)
     _require_doc_agent_engine(doc_agent_mode, provider)
+    _require_doc_agent_notes_fit(doc_agent_mode, doc_agent_options)
     # External step: the vendor is REQUIRED and validated here (selectable + linked to the
     # workflow's customer when it is customer-scoped) so a broken external step can never
     # be saved; the run-time branch is the ultimate fail-closed gate (vendor_for_customer).
@@ -367,7 +375,9 @@ def add_step(
     # time (dangling id / an llm_agent template missing {text} is refused, fail-closed,
     # before any DB write). None when unset. Dead-for-type (lqa/human_review) is already
     # refused above, so this only runs for an llm_agent step.
-    pt_id = validate_bound_template(session, step_type, prompt_template_id)
+    pt_id = validate_bound_template(
+        session, step_type, prompt_template_id, workflow=session.get(Workflow, workflow_id)
+    )
     existing = orchestrator.get_steps(session, workflow_id)
     # THE APPEND POSITION IS max(order_index)+1, NOT len(existing) (adversarial review,
     # MEDIUM-4). order_index is NOT compacted on delete -- delete_step removes a row and
@@ -550,6 +560,7 @@ def add_step(
         memory_mode=_coerce_memory_mode(memory_mode),
         doc_agent_mode=doc_agent_mode,
         doc_agent_chunk=doc_agent_chunk,
+        doc_agent_options=doc_agent_options,
         # Batch 15 T1 (SPEC-tm-match-step-config §5.1/§8.A): the six tm_match config
         # overrides. On a tm_match step the five scalars are seeded from the current
         # globals when NULL (a concrete snapshot); pool selection defaults NULL (all
@@ -1001,6 +1012,7 @@ def copy_to_pairs(
                     memory_mode=getattr(st, "memory_mode", None),
                     doc_agent_mode=getattr(st, "doc_agent_mode", ""),
                     doc_agent_chunk=getattr(st, "doc_agent_chunk", None),
+                    doc_agent_options=getattr(st, "doc_agent_options", None),
                     # Batch 15 T1 (SPEC-tm-match-step-config §7.3): the six tm_match config
                     # overrides clone onto every pair variant too (full fidelity). Pool refs
                     # copy verbatim; run-time validation fails stale/cross-project refs

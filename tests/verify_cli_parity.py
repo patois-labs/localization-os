@@ -467,6 +467,8 @@ _CORE_EXPECTED = {
     "issues (recorded by verified pushes while "
     "auto-translate-on-change is off; POST "
     "/api/connectors/{id}/jira/translate-pending parity)",
+    "connector jira-clear-pending": "empty the Jira connection's pending issue keys without "
+    "translating them (POST /api/connectors/{id}/jira/clear-pending parity, admin)",
     "connector confluence-translate": "translate Confluence pages into localized child pages",
     "connector airtable-translate": "convention-driven Airtable translation",
     "connector airtable-webhook register": "register the official Airtable webhook "

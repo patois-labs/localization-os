@@ -38,22 +38,15 @@ import contextlib
 import hashlib
 import logging
 import re
-import threading
 import time
-from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import itsdangerous
 
-from app import config
 from app.services import security, settings, shared_state
 
 _logger = logging.getLogger("loc_tms")
 PROXY_WARNING = ""
-
-# assertion-id -> unix expiry; a consumed assertion cannot be replayed until it expires.
-_REPLAY: dict[str, float] = {}
-_REPLAY_LOCK = threading.Lock()
 
 # The clock-skew tolerance (seconds) applied to the assertion Conditions NotBefore /
 # NotOnOrAfter validation. Pinned to the spec's +/-5 min EXPLICITLY (below, in _auth) so
@@ -120,18 +113,35 @@ def configure_at_boot() -> None:
 # --------------------------------------------------------------------------- #
 # settings assembly
 # --------------------------------------------------------------------------- #
+_ACS_PATH = "/auth/saml/acs"
+_NO_FIXED_IDENTITY = (
+    "SAML needs a fixed external address: set app_base_url (or both saml_sp_entity_id and "
+    "saml_sp_acs_url) on the Security page before using SAML."
+)
+
+
+def _configured_base() -> str:
+    """The operator-configured external base. #827: the SAML service-provider identity is
+    never derived from the request Host, so without app_base_url (or the explicit
+    saml_sp_* values) SAML refuses to run."""
+    base = settings.configured_external_base_url()
+    if not base:
+        raise SamlError(_NO_FIXED_IDENTITY)
+    return base
+
+
 def _sp_entity_id(request) -> str:
     val = (settings.get("saml_sp_entity_id") or "").strip()
     if val:
         return val
-    return settings.external_url(request, "/auth/saml/metadata")
+    return _configured_base() + "/auth/saml/metadata"
 
 
 def _acs_url(request) -> str:
     val = (settings.get("saml_sp_acs_url") or "").strip()
     if val:
         return val
-    return settings.external_url(request, "/auth/saml/acs")
+    return _configured_base() + _ACS_PATH
 
 
 def _sp_private_key() -> str:
@@ -207,30 +217,28 @@ def _prepare(request, post_data: dict | None = None, *, routed_path: str) -> dic
     """Prepare OneLogin's external origin for SAML Destination validation.
 
     A configured app_base_url supplies scheme, host and port, making Destination
-    validation correct behind a TLS-terminating proxy. Without it, retain the
-    historical Host/ASGI calculations exactly, including the IPv6 http_host form.
-    When configured, the base's PATH is the external prefix, replacing root_path.
-    The web caller supplies the canonical mount-relative routed_path.
+    validation correct behind a TLS-terminating proxy. When configured, the base's PATH
+    is the external prefix, replacing root_path. The web caller supplies the canonical
+    mount-relative routed_path. Without app_base_url the explicit saml_sp_acs_url supplies
+    scheme, host and port (#827: never the request Host header), and on the ACS route its
+    path is the script name, so Destination and Recipient must name that exact URL.
     OneLogin cannot handle IPv6 literal hosts; use a DNS hostname for SAML.
     """
-    configured = settings.external_base_url()
+    configured = settings.configured_external_base_url()
     if configured:
         url = urlsplit(configured)
-        scheme = url.scheme
-        host = url.hostname
-        if ":" in host:
-            host = f"[{host}]"
-        if url.port and url.port != (443 if scheme == "https" else 80):
-            host = f"{host}:{url.port}"
         script_name = url.path.rstrip("/") + routed_path
     else:
-        # Host syntax is validated at ingress; the scheme comes only from ASGI.
-        url = urlsplit("//" + request.headers.get("host", "localhost"))
-        scheme = request.scope.get("scheme", "http")
-        host = url.hostname or "localhost"
-        if url.port:
-            host = f"{host}:{url.port}"
-        script_name = security.request_path(request)
+        url = urlsplit(_acs_url(request))
+        if not url.scheme or not url.hostname:
+            raise SamlError(_NO_FIXED_IDENTITY)
+        script_name = url.path if routed_path == _ACS_PATH else security.request_path(request)
+    scheme = url.scheme
+    host = url.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    if url.port and url.port != (443 if scheme == "https" else 80):
+        host = f"{host}:{url.port}"
     return {
         "https": "on" if scheme == "https" else "off",
         "http_host": host,
@@ -400,40 +408,45 @@ def begin_login(request, *, routed_path: str) -> tuple[str, str, str]:
 # --------------------------------------------------------------------------- #
 # ACS (assertion consumer)
 # --------------------------------------------------------------------------- #
-def _prune_replay(now: float) -> None:
-    dead = [k for k, exp in _REPLAY.items() if exp <= now]
-    for k in dead:
-        _REPLAY.pop(k, None)
-
-
-def _remember_assertion(assertion_id: str, not_on_or_after: str | None) -> bool:
+def _remember_assertion(assertion_id: str, valid_until: float | None) -> bool:
     """Record a consumed assertion id; return False if it was already consumed (replay).
-    Expiry is the assertion's NotOnOrAfter (parsed) or now+10min as a floor."""
+
+    #826: the id is kept until the assertion itself can no longer validate (`valid_until`,
+    from _assertion_valid_until: its latest NotOnOrAfter plus the clock skew), with
+    now+10min as a floor. The claim always goes through the shared `sharedstate` table, so
+    neither a restart of a single-process install nor a second web process forgets it."""
     now = time.time()
     exp = now + 600.0
-    if not_on_or_after:
-        try:
-            dt = datetime.fromisoformat(not_on_or_after.replace("Z", "+00:00"))
-            exp = max(exp, dt.timestamp())
-        except Exception as exc:
-            # Replay-guard expiry falls back to the now+10min floor; surface the bad value.
-            _logger.warning(
-                "SAML NotOnOrAfter unparsable (%s); replay guard uses the 10-minute floor",
-                type(exc).__name__,
-            )
-    if assertion_id and config.multi_web():
-        # N web processes: the consumed-id set must be shared (S3c, ADR 0097).
-        return shared_state.claim(
-            "saml:" + hashlib.sha256(assertion_id.encode("utf-8")).hexdigest(),
-            ttl_s=max(1, exp - now),
-        )
-    with _REPLAY_LOCK:
-        _prune_replay(now)
-        if assertion_id and assertion_id in _REPLAY:
-            return False
-        if assertion_id:
-            _REPLAY[assertion_id] = exp
-    return True
+    if valid_until:
+        exp = max(exp, float(valid_until))
+    if not assertion_id:
+        return True
+    return shared_state.claim(
+        "saml:" + hashlib.sha256(assertion_id.encode("utf-8")).hexdigest(),
+        ttl_s=max(1, exp - now),
+    )
+
+
+def _assertion_valid_until(auth, post_data: dict) -> float | None:
+    """The latest unix time at which this (already validated) assertion would still pass
+    python3-saml's checks: the later of the Conditions NotOnOrAfter and every bearer
+    SubjectConfirmationData NotOnOrAfter, plus the clock skew. None when the assertion
+    carries no NotOnOrAfter at all (it would never expire). Call only after
+    auth.process_response succeeded."""
+    from onelogin.saml2.constants import OneLogin_Saml2_Constants as C
+    from onelogin.saml2.response import OneLogin_Saml2_Response
+    from onelogin.saml2.utils import OneLogin_Saml2_Utils
+
+    resp = OneLogin_Saml2_Response(auth.get_settings(), post_data.get("SAMLResponse"))
+    stamps = [n.get("NotOnOrAfter") for n in resp._query_assertion("/saml:Conditions")]
+    for scn in resp._query_assertion("/saml:Subject/saml:SubjectConfirmation"):
+        scd = scn.find("saml:SubjectConfirmationData", namespaces=C.NSMAP)
+        if scd is not None:
+            stamps.append(scd.get("NotOnOrAfter"))
+    ends = [OneLogin_Saml2_Utils.parse_SAML_to_time(v) for v in stamps if v]
+    if not ends:
+        return None
+    return float(max(ends)) + _CLOCK_SKEW_SECONDS
 
 
 #: python3-saml's validation reasons, by their fixed leading text, mapped to a fixed label.
@@ -604,21 +617,22 @@ def process_acs(request, post_data: dict, *, routed_path: str):
     if not auth.is_authenticated():
         return None, "The SAML response did not authenticate a user."
 
-    # Replay guard on the assertion id (with expiry from NotOnOrAfter).
+    # Replay guard on the assertion id, kept for as long as the assertion could validate
+    # (#826). An assertion with no NotOnOrAfter anywhere would validate forever, so no
+    # replay window could cover it: refuse it (the Web SSO profile requires the bearer
+    # SubjectConfirmationData NotOnOrAfter).
     assertion_id = None
     with contextlib.suppress(Exception):
         assertion_id = auth.get_last_assertion_id()
-    not_after = None
     try:
-        ts = auth.get_session_expiration()
-        if ts:
-            not_after = datetime.fromtimestamp(ts, tz=UTC).isoformat()
+        valid_until = _assertion_valid_until(auth, post_data)
     except Exception as exc:
-        _logger.warning(
-            "SAML session expiration unreadable (%s); replay guard uses the 10-minute floor",
-            type(exc).__name__,
-        )
-    if assertion_id and not _remember_assertion(assertion_id, not_after):
+        _logger.info("SAML NotOnOrAfter unreadable (%s)", type(exc).__name__)
+        return None, "The SAML response failed validation."
+    if valid_until is None:
+        _logger.info("SAML assertion refused: it carries no NotOnOrAfter")
+        return None, "The SAML response failed validation."
+    if assertion_id and not _remember_assertion(assertion_id, valid_until):
         return None, "This SAML assertion has already been used (replay refused)."
 
     nameid = auth.get_nameid()

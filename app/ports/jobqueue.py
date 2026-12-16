@@ -189,6 +189,59 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+# #1351: a job whose worker was lost (process killed or crashed, lease expired) this many
+# times IN A ROW is failed instead of re-queued, so an input that kills the process cannot
+# turn into a crash loop at every boot. The streak lives in the row's `last_error` (the same
+# row is reclaimed each time); a requeue carries it to the fresh row (#1515).
+MAX_WORKER_LOSSES = 3
+_WORKER_LOST_RE = re.compile(r"^worker lost while running \((\d+) of \d+\)")
+
+
+def _apply_worker_loss_cap(s, reclaimed, now) -> tuple[list[int], list[int]]:
+    """Split rows recover() just returned to pending into (re-queued job ids, failed job
+    ids): count each loss on its row, and fail the row and its Job at MAX_WORKER_LOSSES.
+    Runs inside recover()'s transaction, so no claimer sees the intermediate state."""
+    from sqlalchemy import bindparam, text
+
+    jids: list[int] = []
+    given_up: list[int] = []
+    for qid, jid, last in reclaimed:
+        m = _WORKER_LOST_RE.match(last or "")
+        n = (int(m.group(1)) if m else 0) + 1
+        if n >= MAX_WORKER_LOSSES:
+            given_up.append(jid)
+            s.execute(
+                text("UPDATE jobqueue SET state='failed', last_error=:e WHERE id=:qid"),
+                {"e": f"worker lost while running ({n} of {MAX_WORKER_LOSSES})", "qid": qid},
+            )
+        else:
+            jids.append(jid)
+            s.execute(
+                text("UPDATE jobqueue SET last_error=:e WHERE id=:qid"),
+                {"e": f"worker lost while running ({n} of {MAX_WORKER_LOSSES})", "qid": qid},
+            )
+    if given_up:
+        s.execute(
+            text(
+                "UPDATE job SET status='failed', error=:e, finished_at=:now "
+                "WHERE id IN :jids AND status='running'"
+            ).bindparams(bindparam("jids", expanding=True)),
+            {
+                "jids": given_up,
+                "now": now,
+                "e": f"Stopped: the worker running this job was lost {MAX_WORKER_LOSSES} times "
+                "in a row (process killed or crashed), so it is not retried again.",
+            },
+        )
+        log.error(
+            "failed %s job(s) whose worker was lost %s times in a row: %s",
+            len(given_up),
+            MAX_WORKER_LOSSES,
+            given_up,
+        )
+    return jids, given_up
+
+
 def _boot_worker_rule(worker: str | None) -> str:
     """Classify fresh leases; a reused PID reads as live until lease expiry.
 
@@ -927,6 +980,14 @@ class DbJobQueue:
                 )
             ).all()
             attempts = max((r.attempts or 0 for r in claimed), default=0)
+            # #1515: a requeue (the #613 engine-cap deferral, a transient retry) keeps the
+            # #1351 worker-loss streak, so deferring a job between crashes cannot reset it.
+            streak = next(
+                (m.group(0) for r in claimed if (m := _WORKER_LOST_RE.match(r.last_error or ""))),
+                "",
+            )
+            if streak:
+                error = f"{streak}; {error}" if error else streak
             for row in claimed:
                 s.delete(row)
             job = s.get(Job, job_id)
@@ -1001,18 +1062,16 @@ class DbJobQueue:
                 )
             # RETURNING ties the Job reset to rows actually won by this guarded UPDATE,
             # including when another transaction changes a candidate before we update it.
-            jids = [
-                row[0]
-                for row in s.execute(
-                    text(
-                        "UPDATE jobqueue SET state='pending', worker=NULL, "  # noqa: S608 -- fixed SQL; values are bound params
-                        "lease_expires_at=NULL, updated_at=:now WHERE state='running'"
-                        + lease_pred
-                        + " RETURNING job_id"
-                    ),
-                    params,
-                ).fetchall()
-            ]
+            reclaimed = s.execute(
+                text(
+                    "UPDATE jobqueue SET state='pending', worker=NULL, "  # noqa: S608 -- fixed SQL; values are bound params
+                    "lease_expires_at=NULL, updated_at=:now WHERE state='running'"
+                    + lease_pred
+                    + " RETURNING id, job_id, last_error"
+                ),
+                params,
+            ).fetchall()
+            jids, _given_up = _apply_worker_loss_cap(s, reclaimed, now)
             if jids:
                 from sqlalchemy import bindparam
 
@@ -1042,6 +1101,15 @@ class DbJobQueue:
                     foreign_count,
                     foreign_rows,
                 )
+        if _given_up:
+            # #1391: an automation whose run killed the worker repeatedly is settled as failed
+            # and paused, so its next slot does not resubmit the same poison input.
+            try:
+                from app.services import project_automation
+
+                project_automation.on_worker_loss_failed(_given_up)
+            except Exception:
+                log.exception("worker-loss follow-up failed for jobs %s", _given_up)
         if jids:
             from app.services import jobs
 

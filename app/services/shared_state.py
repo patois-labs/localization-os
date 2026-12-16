@@ -2,8 +2,9 @@
 
 Three stores that live in one process's memory are wrong once several web processes serve
 one install: the API rate limiter, the SAML assertion replay guard and the one-time secret
-stash. When `config.multi_web()` is true they use the `sharedstate` table through this
-module; a single-process install never calls it and never writes the table.
+stash. When `config.multi_web()` is true the limiter and the stash use the `sharedstate`
+table through this module; a single-process install does not call it for those two. The
+SAML replay guard always uses it (#826), so a restart does not forget a consumed assertion.
 
 Every function opens its own short Session/connection on `app.db.engine` and uses portable
 SQL (SQLite 3.35+ and Postgres: INSERT ... ON CONFLICT DO UPDATE and DELETE ... RETURNING),

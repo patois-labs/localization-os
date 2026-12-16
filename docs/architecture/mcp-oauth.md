@@ -20,10 +20,15 @@ server serves RFC 9728 protected resource metadata, answers 401 with `resource_m
 request needs.
 
 Scopes are the per-user API key grants of the same names: `api` (always), `docs`, `keys`. Admin
-and SCIM are never grantable. Per-user `lsu_` keys are untouched and stay the documented
+and SCIM are never grantable, and the administrator ROLE does not travel either (#839):
+`app/services/mcp_as.py::api_identity` hands an admin's grant a detached, transient identity at manager
+rank, so the admin-only /api routes that sit behind the docs scope (user disable, unlock and
+list, routing rules and every other admin-role gate) refuse it as they refuse a manager. Per-user `lsu_` keys are untouched and stay the documented
 alternative for Claude Code and Codex. This subsystem also owns the **client** fixes for the
 `mcp_cms` connector's MCP authorization (#758: exact issuer comparison, `application_type` on
-dynamic registration, our own Client ID Metadata Document); the client itself is documented in
+dynamic registration, our own Client ID Metadata Document, used only with authorization servers
+that promise the RFC 9207 `iss` response parameter because one client id is valid at every CIMD
+server (#875)); the client itself is documented in
 [connectors](connectors.md).
 
 ## 2. Invariants
@@ -67,7 +72,7 @@ dynamic registration, our own Client ID Metadata Document); the client itself is
   public host), `setting:mcp_oauth_rs_secret_hash` (blank). All five are host-only over `/api`
   (`REMOTE_IMMUTABLE_KEYS`) and confirm-to-set (`SENSITIVE_KEYS`); web page `/security/mcp-oauth`,
   CLI `config set` plus `mcp-oauth`. The issuer is `setting:app_base_url`, which must be https at
-  the host root.
+  the host root; while `mcp_oauth_enabled` is on, `/api` refuses to change it (#1355).
 - **Tokens:** `lsm_` MCP access token (1 hour), `lsr_` refresh token (30 days, rotated), `lso_`
   `/api` token (an HMAC of the `lsm_` token under the session secret, so every MCP server process
   gets the same one, valid exactly as long), `lsrs_` resource-server secret.
@@ -92,12 +97,16 @@ dynamic registration, our own Client ID Metadata Document); the client itself is
 
 - **Static `lsu_` keys still pass the MCP gate unchanged** while OAuth is on: a documented
   divergence from "MCP servers MUST NOT accept any other tokens", kept because Claude Code and Codex
-  rely on it; those keys are issued by this same install.
+  rely on it; those keys are issued by this same install. The gate checks such a key first
+  (`integrations/mcp-server/oauth_rs.py::OAuthResourceGate._static_key_ok`, GET /api/account, cached
+  5 minutes, failures 60 s), so a made-up `lsu_` string gets the same 401 as no token.
 - **Public clients only.** `private_key_jwt` and client secrets are refused; PKCE is the only
   client proof. A Client ID Metadata Document cannot stop a localhost redirect impersonation; the
   consent page warns on loopback redirects and shows the redirect host.
 - **Dynamic registration is stateless** (the client id is a signed record), so a single registered
   client cannot be revoked; switching DCR off disables all of them, and grants are revocable.
+  Client admission is re-checked on every consent, code exchange, refresh, token exchange and
+  `/api` use, so DCR off (or a narrowed `mcp_oauth_cimd_hosts`) ends existing grants too (#1296).
 - **The exchange cache** in the MCP server keeps a result for at most 5 minutes; a revoked grant's
   `lso_` token is refused by `/api` at once, so the cache only delays the 401 at the MCP layer.
 - **Single issuer at the host root.** An `app_base_url` with a path prefix is reported as not ready

@@ -132,14 +132,24 @@ def _rels_name(part: str) -> str:
 
 def _resolve(part: str, target: str) -> str | None:
     """Package path of a relationship target relative to `part` (OPC 9.3), or None when it
-    escapes the package root."""
+    escapes the package root.
+
+    #1210: resolved exactly as xlsx_guard (and openpyxl) do, so this package reads only
+    parts the guard counted: an absolute target is taken as it is, without its leading
+    '/' and without normalising dot segments, so `/xl/worksheets/../worksheets/big.xml`
+    or `//xl/...` names no part here either."""
     if target.startswith("/"):
-        path = posixpath.normpath(target.lstrip("/"))
+        path = target[1:]
     else:
         path = posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
     if path.startswith("..") or path.startswith("/") or path == ".":
         return None
     return path
+
+
+def _kind(rel: dict) -> str:
+    """The type suffix of a relationship record ("worksheet", "drawing", ...)."""
+    return (rel.get("Type") or "").rsplit("/", 1)[-1]
 
 
 def _needs_preserve(text: str) -> bool:
@@ -202,48 +212,71 @@ class Package:
         self._shared: list = []
         self.removed: set = set()
         self._formula_removed = False
+        from app.filters import xlsx_guard
+
         self.workbook = self._main_part()
-        wrels = self.rels(self.workbook)
-        self.shared_strings = next(
-            (path for kind, path in wrels.values() if kind == "sharedStrings"), None
-        )
-        self.sheets: list[str] = []
-        sheets = self.xml(self.workbook).find(_M + "sheets")
-        for sh in [] if sheets is None else sheets.iter(_M + "sheet"):
-            rid = sh.get(_R + "id")
-            if not rid:
-                continue
-            kind, path = wrels.get(rid, ("", ""))
-            if path not in self.names or kind == "chartsheet":
-                continue
-            self.sheets.append(path)
+        self.shared_strings = self._shared_part()
+        # #1370: the sheets xlsx_guard scanned, chosen by its own helper (direct children of
+        # <sheets> only, the last workbook record of an rId winning), chartsheets left out.
+        by_id = xlsx_guard.relationship_map(self.zf, self.workbook, LABEL)
+        self.sheets: list[str] = [
+            rel["Target"]
+            for _sheet, rel in xlsx_guard.workbook_sheets(self.zf, self.workbook, by_id, LABEL)[1]
+            if xlsx_guard.internal(rel) and _kind(rel) != "chartsheet"
+        ]
 
     # ------------------------------------------------------------- reading
 
     def xml(self, name: str):
+        from app.filters import xlsx_guard
+
         if name not in self.roots:
             if name not in self.names:
                 return None
+            xlsx_guard.check_part(self.zf, name, LABEL)
             self.roots[name] = _parse_xml(self.zf.read(name), name)
         return self.roots[name]
 
     def rels(self, part: str) -> dict:
-        """rId -> (type suffix, resolved path) for the internal relationships of `part`."""
-        root = self.xml(_rels_name(part))
-        out: dict = {}
-        if root is None:
-            return out
-        for rel in root.iter(_PKG_REL):
-            if (rel.get("TargetMode") or "").lower() == "external":
-                continue
-            path = _resolve(part, rel.get("Target") or "")
-            if path is not None:
-                out[rel.get("Id")] = ((rel.get("Type") or "").rsplit("/", 1)[-1], path)
-        return out
+        """rId -> (type suffix, resolved path) for the internal relationships of `part`.
+
+        #1370: read by xlsx_guard's own helper, so a record nested inside another (which
+        the guard and openpyxl never see) names nothing here either."""
+        from app.filters import xlsx_guard
+
+        return {
+            rid: (_kind(rel), rel["Target"])
+            for rid, rel in xlsx_guard.relationship_map(self.zf, part, LABEL).items()
+            if xlsx_guard.internal(rel)
+        }
+
+    def _shared_part(self) -> str | None:
+        """#1371: the shared-string table xlsx_guard bounded (and openpyxl reads): the one
+        [Content_Types].xml names. A workbook relationship naming a different part is
+        refused, as _main_part refuses a second workbook: the guard never counted it."""
+        from app.filters import xlsx_guard
+
+        shared = xlsx_guard.manifest_parts(self.zf, LABEL)[1]
+        for kind, path in self.rels(self.workbook).values():
+            if kind == "sharedStrings" and path in self.names and path != shared:
+                raise InputLimitError(
+                    f"This {LABEL} names two different shared string tables. "
+                    "Save it again in Excel."
+                )
+        return shared if shared in self.names else None
 
     def _main_part(self) -> str:
+        from app.filters import xlsx_guard
+
+        expected = xlsx_guard.manifest_parts(self.zf, LABEL)[0]
         for _rid, (kind, path) in sorted(self.rels("").items()):
             if kind == "officeDocument" and path in self.names:
+                if path != expected:
+                    # #1210: xlsx_guard (and openpyxl) walk the workbook [Content_Types]
+                    # names; a different one here would be read without any budget
+                    raise InputLimitError(
+                        f"This {LABEL} names two different workbook parts. Save it again in Excel."
+                    )
                 root = self.xml(path)
                 if root is not None and root.tag == _M + "workbook":
                     return path
@@ -372,7 +405,7 @@ class Package:
         rels = self.xml(rels_name)
         if rels is None:
             return
-        for rel in list(rels.iter(_PKG_REL)):
+        for rel in [r for r in rels if isinstance(r.tag, str)]:  # direct children (#1370)
             if (rel.get("Type") or "").rsplit("/", 1)[-1] != "calcChain":
                 continue
             path = _resolve(self.workbook, rel.get("Target") or "")
@@ -541,7 +574,7 @@ class Package:
             self.roots[core] = root
             self.added[core] = True
             rels = self.xml("_rels/.rels")
-            ids = {r.get("Id") for r in rels.iter(_PKG_REL)}
+            ids = {r.get("Id") for r in rels if isinstance(r.tag, str)}
             rid = next(f"rIdCore{k}" for k in range(1, 10_000) if f"rIdCore{k}" not in ids)
             rel = etree.SubElement(rels, _PKG_REL)
             rel.set("Id", rid)

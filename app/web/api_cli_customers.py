@@ -159,6 +159,10 @@ async def api_customers_rename(cid: int, request: Request):
     with Session(engine) as s:
         if _customer_in_org(s, cid, org_id, ident) is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        # #1279: a customer-bound caller may not rename (the duplicate check is an oracle).
+        refused = customer_service.bound_rename_block((ident or {}).get("user"))
+        if refused:
+            return JSONResponse({"ok": False, "error": refused}, status_code=403)
         try:
             cust = customer_service.rename_customer(
                 s,
@@ -170,9 +174,12 @@ async def api_customers_rename(cid: int, request: Request):
             )
         except content.DuplicateNameError as exc:
             # #617: a rename may not take another customer's name; same 409 as create.
-            return JSONResponse(
-                {"ok": False, "error": str(exc), "existing_id": exc.existing_id}, status_code=409
-            )
+            # #1113: a customer-bound caller learns no other customer's id.
+            msg, existing = customer_service.rename_refusal_for((ident or {}).get("user"), exc)
+            body = {"ok": False, "error": msg}
+            if existing is not None:
+                body["existing_id"] = existing
+            return JSONResponse(body, status_code=409)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return JSONResponse({"ok": True, "id": cid, "name": cust.name})
@@ -223,7 +230,12 @@ async def api_customer_pairs_import(cid: int, request: Request):
         return blocked
     body = await _json(request)
     try:
-        data = base64.b64decode(str(body.get("csv_b64") or ""))
+        raw = body.get("csv_b64") or ""
+        if not isinstance(raw, str):
+            raise ValueError("csv_b64 must be a string")
+        data = await deps.offload_parse(base64.b64decode, raw)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except Exception:
         return JSONResponse({"ok": False, "error": "bad csv_b64."}, status_code=400)
     from app.kernel import customers as customer_service

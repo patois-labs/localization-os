@@ -16,6 +16,7 @@ Documented in: docs/architecture/vendor-outsourcing.md
 """
 
 import html
+import re
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, Request
@@ -35,7 +36,7 @@ from app.kernel import (
 )
 from app.models import Customer
 from app.services import vendor_studio_sso
-from app.web import page_guard
+from app.web import deps, page_guard
 from app.web._forms import VendorProtocolForm
 from app.web.deps import (
     _actor_email,
@@ -486,6 +487,26 @@ def vendor_unlink_customer(
 
 
 # --- the guarded RETURN: manual re-upload + poll (Wave B) --------------------
+# #1180: a value the vendor wrote, quoted in a refusal (a Python repr), and the refusals that
+# carry vendor text unquoted
+_QUOTED_VALUE = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""")
+_VENDOR_TAIL = re.compile(
+    r"^(return (?:XLIFF could not be parsed|payload is not valid JSON)):.*", re.S
+)
+_VENDOR_IDS = re.compile(r"(returned id\(s\)) .+ (no longer resolve)", re.S)
+
+
+def vendor_free_message(msg: str) -> str:
+    """A vendor-return refusal without the values the vendor wrote: what failed stays
+    readable, the vendor's text is never shown as the product's message."""
+    msg = _VENDOR_TAIL.sub(r"\1.", msg)
+    msg = _VENDOR_IDS.sub(r"\1 \2", msg)
+    msg = _QUOTED_VALUE.sub("(a value from the file)", msg)
+    if "'" in msg or '"' in msg:  # an unpaired quote: a value the patterns did not take out
+        return "the return file was refused. An administrator can find why in the server log."
+    return msg[:300]
+
+
 @router.post("/vendors/{vid}/dispatches/{did}/return")
 async def vendor_dispatch_return(
     vid: int, did: int, request: Request, session: Session = Depends(get_session)
@@ -562,7 +583,10 @@ async def vendor_dispatch_return(
     # safe for JSON too: the arg selects the leg, and a wrong-file JSON body whose own token
     # mismatches is still refused by check_contract (the leg is already pinned by `did`).
     try:
-        summary = vendor_return.admit_manual(
+        # #1488: the return admission runs in the worker pool, never on the event loop.
+        summary = await deps.offload_long(
+            request,
+            vendor_return.admit_manual,
             session,
             raw,
             claim_token=leg.claim_token,
@@ -571,8 +595,16 @@ async def vendor_dispatch_return(
             resume="async",
             dispatch_id=did,
         )
-    except vendor_return.VendorReturnError as exc:
+    except deps.WorkerBusy as exc:
         return RedirectResponse(_with_query(dest, "err=" + quote(str(exc))), status_code=303)
+    except vendor_return.VendorReturnError as exc:
+        import logging
+
+        # #1180: the refusal quotes the vendor's own values; the whole text goes to the server
+        # log, the page shows the product's sentence with those values taken out
+        logging.getLogger("loc_tms.web").warning("vendor dispatch %s return refused: %s", did, exc)
+        msg = vendor_free_message(str(exc))
+        return RedirectResponse(_with_query(dest, "err=" + quote(msg)), status_code=303)
     # Wave 3 Train E (gate M2): surface the vendor-comment buckets on the WEB return, not just
     # the /api + CLI payloads. A rejected/skipped/omitted comment must never be lost silently.
     _rej = len(summary.get("comments_rejected") or []) if isinstance(summary, dict) else 0
@@ -663,8 +695,13 @@ def vendor_dispatch_poll(
         return _error_page(request, 404, "Dispatch not found.")
     try:
         res = vendor_return.poll_leg(session, leg, actor=_actor_email(request), resume="async")
-    except Exception as exc:
-        return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
+    except Exception:
+        # The exception text quotes the vendor's own response: it goes to the server log,
+        # never into the page's banner as the product's message (security run 2).
+        import logging
+
+        logging.getLogger("loc_tms.web").exception("vendor dispatch %s poll failed", did)
+        return redirect_with_error(f"/vendors/{vid}", "vendor_poll_failed")
     return RedirectResponse(
         f"/vendors/{vid}?saved=1&polled={'return' if res else 'nothing'}", status_code=303
     )
@@ -732,7 +769,10 @@ async def vendor_dispatch_approve_quote(
     form = await request.form()
     amount = form.get("quoted_cost_usd")
     try:
-        vendor_quote.approve_quote(
+        # #1404: the vendor notice (egress) runs in the worker pool, never on the loop.
+        await deps.offload_long(
+            request,
+            vendor_quote.approve_quote,
             session,
             leg,
             quoted_cost_usd=amount if amount not in (None, "") else None,
@@ -740,7 +780,12 @@ async def vendor_dispatch_approve_quote(
             note=str(form.get("note") or ""),
             org_id=_my_org_id(request),
             actor=_actor_email(request),
+            # #981: the quote the page showed; a re-quote since then is refused.
+            expected_quoted_cost_usd=form.get("expected_quoted_cost_usd") or None,
+            expected_quote_currency=form.get("expected_quote_currency") or None,
         )
+    except deps.WorkerBusy as exc:
+        return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     except vendor_quote.VendorQuoteError as exc:
         return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     return RedirectResponse(f"/vendors/{vid}?saved=1", status_code=303)
@@ -758,13 +803,18 @@ async def vendor_dispatch_decline_quote(
 
     form = await request.form()
     try:
-        vendor_quote.decline_quote(
+        # #1404: the vendor notice (egress) runs in the worker pool, never on the loop.
+        await deps.offload_long(
+            request,
+            vendor_quote.decline_quote,
             session,
             leg,
             reason=str(form.get("reason") or ""),
             org_id=_my_org_id(request),
             actor=_actor_email(request),
         )
+    except deps.WorkerBusy as exc:
+        return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     except vendor_quote.VendorQuoteError as exc:
         return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     return RedirectResponse(f"/vendors/{vid}?saved=1", status_code=303)
@@ -782,13 +832,18 @@ async def vendor_dispatch_reject_rework(
 
     form = await request.form()
     try:
-        vendor_rework.reject_and_rework(
+        # #1404: the rework dispatch (egress) runs in the worker pool, never on the loop.
+        await deps.offload_long(
+            request,
+            vendor_rework.reject_and_rework,
             session,
             leg,
             note=str(form.get("note") or ""),
             org_id=_my_org_id(request),
             actor=_actor_email(request),
         )
+    except deps.WorkerBusy as exc:
+        return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     except vendor_rework.VendorReworkError as exc:
         return RedirectResponse(f"/vendors/{vid}?err=" + quote(str(exc)), status_code=303)
     return RedirectResponse(f"/vendors/{vid}?saved=1", status_code=303)

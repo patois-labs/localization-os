@@ -456,6 +456,14 @@ def register(subparsers) -> None:
     p.set_defaults(func=_jira_translate_pending)
 
     p = sub.add_parser(
+        "jira-clear-pending",
+        help="Empty the Jira connection's PENDING issue keys without translating them "
+        "(for a list filled with forged or stale keys).",
+    )
+    p.add_argument("connection_id", type=bounded_id, help="Jira connection id.")
+    p.set_defaults(func=_jira_clear_pending)
+
+    p = sub.add_parser(
         "jira-count",
         help="Preview how many Jira issues a JQL "
         "(scoped to the connection) would touch, translating none.",
@@ -1644,17 +1652,28 @@ def _push(args, emit) -> int:
     return 0 if ok else 1
 
 
+def _recorded(cid, fn, **kwargs):
+    """#1245: run a synchronous connector translate with its spend booked on a Job row, so the
+    project meter counts it (the web doors' jobs.connector_run_recorded)."""
+    from app.kernel import jobs
+
+    return jobs.connector_run_recorded(cid, fn, **kwargs)
+
+
 def _sync(args, emit) -> int:
     if remote_mode(args):
         return _remote_impl.connector_sync(args, emit)
     require_org_scope(args, emit)
-    from app.kernel.connectors import store
+    from app.kernel import jobs
 
     _get_conn(args.connection_id, op_org_id(args))
     actor = getattr(args, "actor", None) or "cli"
     # translate_now dispatches to the right flow per kind; runs synchronously
-    # in-process (no job worker — the one-shot CLI has none).
-    ok, msg, summary = store.translate_now(args.connection_id, actor=actor, transport=_TRANSPORT)
+    # in-process (no job worker — the one-shot CLI has none). #823: the recorded wrapper
+    # books the run's spend on a Job row so the project meter counts it.
+    ok, msg, summary = jobs.translate_now_recorded(
+        args.connection_id, actor=actor, transport=_TRANSPORT
+    )
     emit.result(
         f"{'OK' if ok else 'FAILED'}: {msg}",
         {"ok": ok, "connection_id": args.connection_id, "message": msg, "summary": summary},
@@ -1709,8 +1728,9 @@ def _jira_translate(args, emit) -> int:
     if conn.kind != "jira":
         raise CliError(f"connection #{conn.id} is not a Jira connection.", EXIT_USAGE)
     actor = getattr(args, "actor", None) or "cli"
-    ok, msg, summary = store.jira_translate(
+    ok, msg, summary = _recorded(
         conn.id,
+        store.jira_translate,
         issue_keys=_parse_list(args.issue_keys) or None,
         jql=args.jql or None,
         target_locales=_parse_list(args.locales) or None,
@@ -1733,12 +1753,31 @@ def _jira_translate_pending(args, emit) -> int:
     if conn.kind != "jira":
         raise CliError(f"connection #{conn.id} is not a Jira connection.", EXIT_USAGE)
     actor = getattr(args, "actor", None) or "cli"
-    ok, msg, summary = store.jira_translate_pending(conn.id, actor=actor, transport=_TRANSPORT)
+    ok, msg, summary = _recorded(
+        conn.id, store.jira_translate_pending, actor=actor, transport=_TRANSPORT
+    )
     emit.result(
         f"{'OK' if ok else 'FAILED'}: {msg}",
         {"ok": ok, "connection_id": conn.id, "message": msg, "summary": summary},
     )
     return 0 if ok else 1
+
+
+def _jira_clear_pending(args, emit) -> int:
+    require_local(args)
+    require_org_scope(args, emit)
+    from app.kernel.connectors import store
+
+    conn = _get_conn(args.connection_id, op_org_id(args))
+    if conn.kind != "jira":
+        raise CliError(f"connection #{conn.id} is not a Jira connection.", EXIT_USAGE)
+    actor = getattr(args, "actor", None) or "cli"
+    n = store.jira_clear_pending(conn.id, actor=actor)
+    emit.result(
+        f"OK: cleared {n} pending issue key(s).",
+        {"ok": True, "connection_id": conn.id, "cleared": n},
+    )
+    return 0
 
 
 def _jira_count(args, emit) -> int:
@@ -1773,8 +1812,9 @@ def _confluence_translate(args, emit) -> int:
     if conn.kind != "confluence":
         raise CliError(f"connection #{conn.id} is not a Confluence connection.", EXIT_USAGE)
     actor = getattr(args, "actor", None) or "cli"
-    ok, msg, summary = store.confluence_translate(
+    ok, msg, summary = _recorded(
         conn.id,
+        store.confluence_translate,
         page_ids=_parse_list(args.page_ids) or None,
         space_key=args.space_key or None,
         cql=args.cql or None,
@@ -1798,8 +1838,9 @@ def _airtable_translate(args, emit) -> int:
     if conn.kind != "airtable":
         raise CliError(f"connection #{conn.id} is not an Airtable connection.", EXIT_USAGE)
     actor = getattr(args, "actor", None) or "cli"
-    ok, msg, summary = store.dynamic_translate(
+    ok, msg, summary = _recorded(
         conn.id,
+        store.dynamic_translate,
         base_id=args.base or None,
         table=args.table or None,
         source_field=args.source_field or None,
@@ -1890,8 +1931,8 @@ def _airtable_webhook_translate_pending(args, emit) -> int:
     conn = _require_airtable(args)
     actor = getattr(args, "actor", None) or "cli"
     # force=True drains the pending queue AND pulls any newer payloads first.
-    ok, msg, summary = store.consume_airtable_payloads(
-        conn.id, actor=actor, transport=_TRANSPORT, force=True
+    ok, msg, summary = _recorded(
+        conn.id, store.consume_airtable_payloads, actor=actor, transport=_TRANSPORT, force=True
     )
     emit.result(
         f"{'OK' if ok else 'FAILED'}: {msg}",
@@ -1986,8 +2027,9 @@ def _kind_translate(kind: str, article: str, args, emit) -> int:
     if conn.kind != kind:
         raise CliError(f"connection #{conn.id} is not {article} connection.", EXIT_USAGE)
     actor = getattr(args, "actor", None) or "cli"
-    ok, msg, summary = getattr(store, f"{kind}_translate")(
+    ok, msg, summary = _recorded(
         conn.id,
+        getattr(store, f"{kind}_translate"),
         article_ids=_parse_list(args.article_ids) or None,
         target_locales=_parse_list(args.locales) or None,
         actor=actor,

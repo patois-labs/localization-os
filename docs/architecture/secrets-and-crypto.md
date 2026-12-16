@@ -123,8 +123,11 @@ workflow.
   `LOC_TMS_DB_ENCRYPTION`) as its first act, so the optional `sqlcipher3` binding is never
   imported on the default plaintext path - enforced by `verify_sqlcipher`.
 - **Toggling upload encryption never orphans an existing file.** `app/services/storage.py::decode_at_rest`
-  auto-detects the `LSENC1` marker byte-for-byte, so a file written under one setting still
-  reads back after the toggle flips - enforced by `verify_data_protection`.
+  auto-detects the `LSENC2`/`LSENC1` markers byte-for-byte, so a file written under one setting
+  still reads back after the toggle flips - enforced by `verify_data_protection`.
+- **Upload ciphertext is bound to its blob key.** Both blob store adapters write `LSENC2`, whose
+  encrypted payload starts with the blob key, so ciphertext copied over another blob's object
+  fails to decrypt (#1142) - enforced by `verify_sec_locos3_ops`.
 - **A cloud provider key is never echoed in full.** `app/services/cloud_keys.py::set_key`
   stores the key Fernet-encrypted and audits only a 4-char fingerprint; every UI/CLI/JSON
   surface receives `source` + `last4` only, and the ciphertext key is kept out of
@@ -164,7 +167,7 @@ workflow.
 |---|---|---|
 | SQLCipher whole-DB encryption | `app/services/dbcrypt.py::enabled` · `app/services/dbcrypt.py::key_connection` · `app/services/dbcrypt.py::engine_kwargs` | Turns a `sqlite:///` engine into a keyed SQLCipher one via a keying creator; a strict no-op when off. |
 | Legacy Fernet DB vault recovery | `app/services/vault.py::unlock` · `app/services/vault.py::unlock_if_needed` | Restores existing vaults if the DB is absent. New vault writes are refused; use SQLCipher. |
-| Encrypted uploads at rest | `app/services/storage.py::encode_at_rest` · `app/services/storage.py::decode_at_rest` · `app/services/storage.py::write_upload` · `app/services/storage.py::read_upload` | The path-free `LSENC1` Fernet envelope shared byte-for-byte by the disk and S3 upload adapters. |
+| Encrypted uploads at rest | `app/services/storage.py::encode_at_rest` · `app/services/storage.py::decode_at_rest` · `app/services/storage.py::write_upload` · `app/services/storage.py::read_upload` | The `LSENC2` Fernet envelope (bound to the blob key; path-free `LSENC1` still read) shared byte-for-byte by the disk and S3 upload adapters. |
 | In-app provider keys | `app/services/cloud_keys.py::set_key` · `app/services/cloud_keys.py::effective_key` · `app/services/cloud_keys.py::CLOUD_PROVIDERS` | Stores/removes the Claude/Gemini/OpenAI keys encrypted; a stored key overrides its `.env` value live. |
 | Credential destination pin | `app/services/credential_origin.py::endpoint_origin` · `app/services/credential_origin.py::audit_repoint` | One rule for every URL-bound stored credential (engine profiles, the local engine slot, connectors, vendors): moving the base URL to another origin (scheme, host or port) clears the credential unless the same write re-supplies it, and audits both origins (#165, #218, #265). |
 | SSRF / host-resolution egress guard | `app/services/egress.py::validate_target` · `app/services/egress.py::EgressBlocked` · `app/services/egress.py::set_test_resolver` | Canonicalizes a target host (incl. glibc numeric IPv4 encodings), checks non-public addresses / internal names against the host-only private exception policy below, and validates every DNS answer; the choke point every outbound request (connectors, vendor wire, `web.search`) passes before a secret-bearing call egresses. |

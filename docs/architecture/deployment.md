@@ -53,7 +53,8 @@ the entrypoint run uvicorn with `--workers N` on one listening socket. What make
   peer's live work.
 - **Shared web-to-web state.** With N above 1 the `/api` rate-limit windows, SAML replay ids
   and the one-time stash live in the `sharedstate` table (`app/services/shared_state.py`);
-  with one web process they stay in memory as before. Settings already reload across
+  with one web process the limiter and the stash stay in memory as before, while SAML replay
+  ids always use the table so a restart does not forget them (#826). Settings already reload across
   processes through the settings version probe, and live run progress rides the cross-process events
   bus, which every process listens to.
 - **Connection rebalancing.** Every 16th response closes its keep-alive connection

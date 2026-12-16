@@ -36,6 +36,11 @@ router = APIRouter()
 
 
 # --- scope + gates -----------------------------------------------------------
+def _hides_hidden_keys(user) -> bool:
+    """#1145: keys hidden from translators are manager-and-up; so are their TM rows."""
+    return security.auth_required() and not security.can_manage(user)
+
+
 def _visible_pids(request, session):
     """The project-id scope set for the current web user (None = unrestricted).
 
@@ -165,6 +170,7 @@ def tm_index(request: Request, session: Session = Depends(get_session)):
                 "show_picker": show_picker,
                 "no_customers": len(customers) == 0,
                 "can_delete": (not security.auth_required()) or security.can_tune_ai(me),
+                "confirm": None,
                 "label_for": languages_catalog.label_for,
             },
         )
@@ -180,9 +186,18 @@ def tm_index(request: Request, session: Session = Depends(get_session)):
     per_page = 50
 
     result = tm_module.list_entries(
-        session, page=page, per_page=per_page, order=order, visible_pids=pids, **filters
+        session,
+        page=page,
+        per_page=per_page,
+        order=order,
+        visible_pids=pids,
+        # #1145: below manager, rows sourced from keys hidden from translators.
+        hide_hidden_keys=_hides_hidden_keys(me),
+        **filters,
     )
-    summary = tm_module.stats(session, visible_pids=pids, top_n=5)
+    summary = tm_module.stats(
+        session, visible_pids=pids, top_n=5, hide_hidden_keys=_hides_hidden_keys(me)
+    )
     pairs = tm_module.distinct_pairs(session, visible_pids=pids)
     # De-duplicated per-axis locale lists — the source/target filter dropdowns build
     # from THESE (one option per locale), never from `pairs` (which repeats a locale
@@ -194,6 +209,10 @@ def tm_index(request: Request, session: Session = Depends(get_session)):
     # caller's org + the SELECTED customer, so the type list matches the browsed customer.
     cts = content_types.list_types(session, org_id=ct_names_org, customer_id=selected.id)
     ct_names = {t.id: t.name for t in cts}
+    can_delete = (not security.auth_required()) or security.can_tune_ai(me)
+    confirm = None
+    if can_delete:
+        confirm = _bulk_confirm(request, session, base_pids, customers, selected)
 
     return templates.TemplateResponse(
         request,
@@ -213,10 +232,72 @@ def tm_index(request: Request, session: Session = Depends(get_session)):
             "selected_customer": selected,
             "customers": customers,
             "show_picker": show_picker,
-            "can_delete": (not security.auth_required()) or security.can_tune_ai(me),
+            "can_delete": can_delete,
+            "confirm": confirm,
             "label_for": languages_catalog.label_for,
         },
     )
+
+
+_BULK_FILTER_KEYS = (
+    "source_locale",
+    "target_locale",
+    "project_id",
+    "content_type_id",
+    "q",
+    "created_before",
+    "created_after",
+    "min_use",
+    "max_use",
+    "unused",
+)
+
+
+def _bulk_confirm(request, session, base_pids, customers, selected) -> dict | None:
+    """The bulk-delete confirm banner, counted HERE with the filters and scope the confirm
+    form will post (security run 2): the count and the confirm-all step used to be read
+    from the URL, so a crafted link showed "delete 1 entry" over a form that deleted the
+    customer's whole visible TM. None when no banner was asked for."""
+    qp = request.query_params
+    if qp.get("confirm_n") is None:
+        return None
+    try:
+        filters = tm_module.strict_bulk_filters({k: qp.get(k, "") for k in _BULK_FILTER_KEYS})
+        pids = tm_module.resolve_bulk_delete_scope(
+            session,
+            base_pids,
+            customers=customers,
+            customer=str(selected.id),
+            project_id=filters["project_id"],
+        )
+    except tm_module.BulkDeleteRefused:
+        return {"n": 0, "all": False, "post": {}}
+    n = tm_module.bulk_delete(
+        session,
+        dry_run=True,
+        visible_pids=pids,
+        hide_hidden_keys=_hides_hidden_keys(security.session_user(request)),  # #1311
+        **filters,
+    )
+    return {"n": n, "all": _no_filters(filters), "post": _bulk_post_fields(filters)}
+
+
+def _bulk_post_fields(filters: dict) -> dict:
+    """#1179: the confirm form's hidden fields, serialized from the SAME strict filters the
+    banner counted with, so the form deletes exactly the rows the banner names (the list
+    page's lenient parse read `unused=True` as off and the form dropped the filter)."""
+    out = {}
+    for k in _BULK_FILTER_KEYS:
+        v = filters.get(k)
+        if k == "unused":
+            out[k] = "1" if v else ""
+        elif v is None:
+            out[k] = ""
+        elif isinstance(v, datetime):
+            out[k] = v.strftime("%Y-%m-%d")
+        else:
+            out[k] = str(v)
+    return out
 
 
 # --- entry detail ------------------------------------------------------------
@@ -224,7 +305,9 @@ def tm_index(request: Request, session: Session = Depends(get_session)):
 def tm_detail(entry_id: int, request: Request, session: Session = Depends(get_session)):
     me = security.session_user(request)
     pids = _visible_pids(request, session)
-    e = tm_module.get_entry(session, entry_id, visible_pids=pids)
+    e = tm_module.get_entry(
+        session, entry_id, visible_pids=pids, hide_hidden_keys=_hides_hidden_keys(me)
+    )
     if e is None:
         return _error_page(request, 404, "Translation-memory entry not found.")
     can_manage = (not security.auth_required()) or security.can_tune_ai(me)
@@ -279,6 +362,7 @@ def tm_edit(
             actor=_actor_email(request),
             ip=_ip(request),
             acknowledge_placeholder_loss=acknowledge_placeholder_loss in ("1", "true", "yes"),
+            hide_hidden_keys=_hides_hidden_keys(me),  # #1311
         )
     except (tm_module.TMEditRefused, ValueError) as exc:
         return RedirectResponse(f"/tm/{entry_id}?err=" + quote(str(exc)), status_code=303)
@@ -295,11 +379,13 @@ def tm_delete(
     customer: str = Form(""),
     session: Session = Depends(get_session),
 ):
-    _me, blocked = _manage_gate(request)
+    me, blocked = _manage_gate(request)
     if blocked:
         return blocked
     pids = _visible_pids(request, session)
-    ok = tm_module.delete_entry(session, entry_id, visible_pids=pids)
+    ok = tm_module.delete_entry(
+        session, entry_id, visible_pids=pids, hide_hidden_keys=_hides_hidden_keys(me)
+    )
     if not ok:
         return _error_page(request, 404, "Translation-memory entry not found.")
     audit.log(
@@ -352,6 +438,7 @@ def tm_bulk_delete(
     # is looking at); a missing/foreign customer on a multi-customer ring, or any
     # malformed filter, is refused before anything is counted or deleted.
     me = security.session_user(request)
+    hides = _hides_hidden_keys(me)  # #1311: a hidden key's rows are neither counted nor deleted
     try:
         filters = tm_module.strict_bulk_filters(
             {
@@ -407,7 +494,9 @@ def tm_bulk_delete(
     filterless = _no_filters(filters)
 
     if confirm not in ("1", "true", "yes", "on"):
-        n = tm_module.bulk_delete(session, dry_run=True, visible_pids=pids, **filters)
+        n = tm_module.bulk_delete(
+            session, dry_run=True, visible_pids=pids, hide_hidden_keys=hides, **filters
+        )
         sep = "&" if qs else ""
         extra = "&confirm_all=1" if filterless else ""
         return RedirectResponse(f"/tm?{qs}{sep}confirm_n={n}{extra}", status_code=303)
@@ -422,7 +511,9 @@ def tm_bulk_delete(
             "a filter.",
         )
 
-    n = tm_module.bulk_delete(session, dry_run=False, visible_pids=pids, **filters)
+    n = tm_module.bulk_delete(
+        session, dry_run=False, visible_pids=pids, hide_hidden_keys=hides, **filters
+    )
     audit.log(
         actor=_actor_email(request),
         action="tm.bulk_delete",

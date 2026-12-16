@@ -176,6 +176,7 @@ def _dispatch_assets(
             target_locale,
             getattr(project, "content_type_id", None),
             None,
+            project=project,
         )
         segs = orchestrator._load_segments(session, doc.id, target_locale)
         plan = _gm.build_glossary_plan(

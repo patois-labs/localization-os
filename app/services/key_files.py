@@ -426,6 +426,20 @@ def _base_of(rec: dict):
     return rec.get("value", "")
 
 
+def _project_has_hidden_keys(session: Session, project) -> bool:
+    """True when any key of `project` (any state) is hidden from translators."""
+    from app.models import StringKey
+
+    return (
+        session.exec(
+            select(StringKey.id).where(
+                StringKey.project_id == project.id, StringKey.is_hidden.is_(True)
+            )
+        ).first()
+        is not None
+    )
+
+
 def import_keys(
     session: Session,
     project,
@@ -539,15 +553,23 @@ def import_keys(
             "export carries that marker. Import this file with an explicit namespace "
             "(or none, to take the file stem)."
         )
+    template_data = None
     if bridged:
         # Batch 9: a key another FORMAT already defined in this namespace is a collision,
         # refused before anything is written (two resource files are two key sets).
         bridge.check_cross_format(session, proj.id, ns_default, bridged, filename, records)
-        if is_base and records:
+        if is_base and records and not include_hidden and _project_has_hidden_keys(session, proj):
+            # #1124: the template decides what a MANAGER's export ships, hidden keys included,
+            # so a caller below manager never replaces it once the project hides any key.
+            notes.append(
+                "The stored export template was kept: this project has keys hidden from "
+                "translators, so only a manager can replace it."
+            )
+        elif is_base and records:
             # The source file is the export template for this namespace and format (only
             # when it brings keys: project delete finds templates through key namespaces).
             raw = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
-            bridge.save_template(proj, ns_default, bridged, bytes(raw))
+            template_data = bytes(raw)
 
     report = {
         "filename": filename,
@@ -699,6 +721,9 @@ def import_keys(
                     # deleted COUNT, and 200 per-key rows would bury it (review B9).
                     keys_svc.delete_key(session, key, actor=actor, audit_event=False)
                     report["deleted"] += 1
+    if template_data is not None:
+        # #1538: capture the identities created by this import, not the old rows.
+        bridge.save_template(proj, ns_default, bridged, template_data)
     # AUDITED (review B9): an import is the one key operation that can rewrite a whole
     # catalogue in a single call, and in cleanup mode it can retire keys wholesale.
     # The row names the MODE and what it did, so "who replaced the catalogue" is

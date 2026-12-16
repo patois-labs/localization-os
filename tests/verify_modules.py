@@ -193,7 +193,10 @@ from tests import _routes
 #: Bumped 2026-11-03 (1.1.0, ADR 0102 leverage report): the `vendors` row's cross_reach_allow lost
 #: three entries (app/web/queries.py, app/cli/cmd_project_part2.py, app/web/api_cli_projects_1.py)
 #: because they no longer import vendor_cost; app/services/leverage.py now owns the leverage seam.
-_FEATURES_DIGEST = "79a8c9047e9b54ac559409132d57fbf8141c1de786e565560e8a0be962145228"
+#: Bumped for 1.4.0: the `queries` row's cross_reach_allow gained app/services/worklist.py (#1603,
+#: query lists and counts reuse the hidden-key predicate) and the `data_export` seam text names
+#: SQLCipher installs. No flag, route or default changed.
+_FEATURES_DIGEST = "e1aab0e6d176040d436d4ecda86ca9880a4c6714fae899d97154c2b253021d99"
 
 #: The pre-migration router grouping: group -> ordered (submodule, attr) the three hand lists
 #: in app/web/__init__.py used to carry. router_groups() must resolve exactly these, in order.

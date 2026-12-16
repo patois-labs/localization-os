@@ -179,6 +179,8 @@ _loop_case(
         (api_misc, "_gate", lambda request: (ident, 1, None)),
         (api_misc, "_write_block", lambda ident: None),
         (api_misc.jobs, "run_sync", stub),
+        # translate_document books its budgets through run_sync_budgeted (#1160).
+        (api_misc.jobs, "run_sync_budgeted", stub),
         (api_misc, "_job_api_prepare", lambda request, i, k, p: (None, p)),
     ],
     json={"kind": "translate_document", "payload": {}},
@@ -484,6 +486,9 @@ _loop_case(
 
 # --- 13. static guard: no async def calls a known-blocking service directly ---------------------
 BLOCKING = {
+    # #1552: bulk key writes and translation launches are admitted worker work.
+    "keys_svc.create_key",
+    "keys_svc.launch_translation",
     # #746
     "eval_runner.run_experiment",
     "qmeta.evaluate",
@@ -511,6 +516,18 @@ BLOCKING = {
     "scim.replace_group",
     "scim.patch_group",
     "body_cap",
+    # security run 5 (#1386 #1404 #1484 #1486 #1488)
+    "key_images.attach_image",
+    "vendor_return.poll_leg",
+    "vendor_return.poll_due_legs",
+    "vendor_return.admit_return",
+    "vendor_return.admit_manual",
+    "vendor_quote.approve_quote",
+    "vendor_quote.decline_quote",
+    "vendor_rework.reject_and_rework",
+    "qmeta.import_labels",
+    "qmeta.import_rules",
+    "_svc.generate",
 }
 
 
@@ -578,9 +595,12 @@ async def _two_at_once():
 with (
     mock.patch.object(_config, "STREAM_WORKERS", 1),
     mock.patch.object(_config, "STREAM_WAIT_S", 0.1),
+    # #1243: jobs/run is a capped long holder; per-person caps aside, the pool is busy here.
+    mock.patch("app.web.streaming.long_caps", lambda: (99, 99)),
     mock.patch.object(api_misc, "_gate", lambda request: (ident, 1, None)),
     mock.patch.object(api_misc, "_write_block", lambda ident: None),
     mock.patch.object(api_misc.jobs, "run_sync", _stub),
+    mock.patch.object(api_misc.jobs, "run_sync_budgeted", _stub),
     mock.patch.object(api_misc, "_job_api_prepare", lambda request, i, k, p: (None, p)),
 ):
     _resps = asyncio.run(_two_at_once())
@@ -656,6 +676,7 @@ with (
     mock.patch.object(api_misc, "_gate", lambda request: (ident, 1, None)),
     mock.patch.object(api_misc, "_write_block", lambda ident: None),
     mock.patch.object(api_misc.jobs, "run_sync", _hold),
+    mock.patch.object(api_misc.jobs, "run_sync_budgeted", _hold),
     mock.patch.object(api_misc, "_job_api_prepare", lambda request, i, k, p: (None, p)),
     mock.patch.object(web_auth.saml, "enabled", lambda: True),
     mock.patch.object(web_auth.saml, "process_acs", _acs_ok),
@@ -702,6 +723,7 @@ with (
     mock.patch.object(api_misc, "_gate", lambda request: (ident, 1, None)),
     mock.patch.object(api_misc, "_write_block", lambda ident: None),
     mock.patch.object(api_misc.jobs, "run_sync", _hold),
+    mock.patch.object(api_misc.jobs, "run_sync_budgeted", _hold),
     mock.patch.object(api_misc, "_job_api_prepare", lambda request, i, k, p: (None, p)),
     mock.patch.object(scim_kernel, "enabled", lambda: True),
     mock.patch.object(scim_kernel, "resolve_identity", lambda token: {"org_id": 1, "actor": "s"}),

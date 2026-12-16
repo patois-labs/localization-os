@@ -83,6 +83,7 @@ Documented in: docs/architecture/identity-and-access.md
 """
 
 import hashlib
+import ipaddress
 import logging
 import os
 import secrets
@@ -153,6 +154,9 @@ _WARN_REARM_SECONDS = 600.0
 #: which further rejects are silently counted into `suppressed`. Reset in-place at the top
 #: of configure_at_boot alongside the secret (so a fresh boot warns immediately).
 _REJECT_WARN = {"next_at": 0.0, "suppressed": 0}
+
+#: Same throttle law for the no-secret browser refusal (#859/#872).
+_BROWSER_WARN = {"next_at": 0.0, "suppressed": 0}
 
 #: Throttle STATE (identical shape/law to _REJECT_WARN) for the dropped-forwarded-value
 #: diagnostic (LOW-8-ii): when a PRESENT `X-Loc-Trust-User` value is dropped (invalid/
@@ -283,8 +287,11 @@ def configure_at_boot() -> None:
         _logger.warning(
             "trust-host-auth is ARMED without LOC_TMS_TRUST_HEADER_SECRET(S): every tokenless "
             "caller that can reach /api is trusted. Set the secret (a long random value the "
-            "host proxy injects on every request) unless a network boundary guarantees only "
-            "the host proxy reaches this port."
+            "host proxy injects on every request). Loopback is not a boundary: any program "
+            "on this host, and a web page in a browser that can reach the port, is a caller. "
+            "While no secret is set, requests carrying browser headers are refused, and a "
+            "tokenless request is trusted only when its Host is localhost, a loopback address or "
+            "listed in security_allowed_hosts (a DNS-rebound page sends its own name)."
         )
     elif any(len(s) < 32 for s in accepted_secrets):
         # Weak-secret nudge (M-5), per accepted value: a boot WARNING, not a raise — a short
@@ -655,9 +662,10 @@ def source_permitted(request) -> bool:
     """(b) The boot-frozen shared-secret source gate for the tokenless trust branch.
 
     Returns True (permit — behave exactly as 0b) UNLESS a secret is configured AND the
-    request's `X-Loc-Trust-Secret` header matches NONE of the accept-list values. This helper
-    can only turn a would-be-trusted request into a 401, NEVER the reverse (directionality
-    law): a False makes deps' tokenless branch return None -> 401.
+    request's `X-Loc-Trust-Secret` header matches NONE of the accept-list values. With no
+    secret, a request carrying browser headers is refused too (#859/#872, _browser_request).
+    This helper can only turn a would-be-trusted request into a 401, NEVER the reverse
+    (directionality law): a False makes deps' tokenless branch return None -> 401.
 
     B-2: the FIRST condition is `if not _TRUST_HEADER_SECRET_DIGESTS: return True` (the
     boot-FROZEN digests, not a live Setting read) — NO active() short-circuit. When trust is
@@ -683,7 +691,16 @@ def source_permitted(request) -> bool:
     cannot smuggle a value in (the multiplicity that rotation needs lives on the APP's
     accept-list, never on a second header copy — the §4.5 two-value-overlap footgun)."""
     if not _TRUST_HEADER_SECRET_DIGESTS:
-        return True
+        # #859/#872: with no secret, anything that reaches the port is trusted, and a web
+        # browser can reach a loopback or LAN listener: a cross-site simple POST (no
+        # preflight, /api skips the Origin/CSRF checks because it expects a token) or a
+        # DNS-rebound same-origin fetch that can also READ the answer. The host proxy is
+        # a server-side caller; a request that carries a browser's fetch metadata, Origin
+        # or Referer is not one, so it never resolves to the principal.
+        # #1071: the absence of those headers is not proof (a rebound same-origin GET with
+        # referrerPolicy no-referrer sends none of them on a plain-http origin), so a
+        # positive server-side signal is required too: a Host a rebinding page cannot send.
+        return _pinned_host(request) and not _browser_request(request)
     sent = None
     values = request.headers.getlist("X-Loc-Trust-Secret")
     if len(values) == 1:
@@ -716,6 +733,76 @@ def source_permitted(request) -> bool:
             (" (%d more suppressed since the last line)" % n) if n else "",  # noqa: UP031
         )
     return False
+
+
+def _pinned_host(request) -> bool:
+    """#1071: True when the request's Host is one a DNS-rebinding web page cannot send:
+    `localhost`, a loopback IP literal, or a name the operator listed in
+    security_allowed_hosts. A rebound page always sends its own DNS name, so with no header
+    secret that name never reaches the trust principal.
+
+    Security run 5 (#1479): any OTHER IP literal is not pinned. The install's own guarded
+    connector egress may reach its private address (an egress_private_allowlist that covers
+    it) and sends that IP as Host with no browser headers, so a connector base URL aimed at
+    the install would run as the trust principal. A host proxy that calls the install by a
+    non-loopback IP lists that IP in security_allowed_hosts (or sets the header secret)."""
+    from app.services import security
+
+    values = request.headers.getlist("host")
+    if len(values) != 1:
+        return False
+    try:
+        name = security.host_name(values[0])
+    except ValueError:
+        return False
+    if name == "localhost":
+        return True
+    try:
+        if ipaddress.ip_address(name).is_loopback:
+            return True
+    except ValueError:
+        pass
+    allowed = set()
+    for entry in security.ingress_entries(config.SECURITY_ALLOWED_HOSTS):
+        try:
+            allowed.add(security.host_name(entry))
+        except ValueError:
+            continue
+    if name in allowed:
+        return True
+    n = _warn_due(_BROWSER_WARN)
+    if n is not None:
+        _logger.warning(
+            "trust-host-auth: refused a tokenless /api request for Host %r while no "
+            "LOC_TMS_TRUST_HEADER_SECRET is set: only localhost, a loopback address or a "
+            "security_allowed_hosts name is trusted without the secret (DNS rebinding)%s.",
+            name[:100],
+            (" (%d more suppressed since the last line)" % n) if n else "",  # noqa: UP031
+        )
+    return False
+
+
+def _browser_request(request) -> bool:
+    """True when a tokenless request carries what a web browser adds and a server-side
+    host proxy does not: Sec-Fetch-Site other than 'none' (every current browser sends it,
+    'same-origin' included, which is what a DNS-rebound page sends), an Origin header, or
+    a Referer. Throttled warning so an operator whose proxy forwards browser headers sees
+    why it gets 401 (the fix is the header secret)."""
+    headers = request.headers
+    sites = {(v or "").strip().lower() for v in headers.getlist("Sec-Fetch-Site")}
+    browser = bool(sites - {"", "none"}) or any(headers.getlist(h) for h in ("Origin", "Referer"))
+    if browser:
+        n = _warn_due(_BROWSER_WARN)
+        if n is not None:
+            _logger.warning(
+                "trust-host-auth: refused a tokenless /api request that came from a web "
+                "browser (Sec-Fetch-Site, Origin or Referer present) while no "
+                "LOC_TMS_TRUST_HEADER_SECRET is set: a web page could otherwise act as the "
+                "trust principal. If your host proxy forwards browser requests, set the "
+                "secret and have the proxy inject it%s.",
+                (" (%d more suppressed since the last line)" % n) if n else "",  # noqa: UP031
+            )
+    return browser
 
 
 def annotate_forwarded_actor(ident: dict, request) -> None:

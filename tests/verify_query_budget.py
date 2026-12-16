@@ -71,9 +71,16 @@ from tests._stmt_counter import StatementCounter
 TARGETS = ["es-ES", "fr-FR", "de-DE"]
 # Budgets per job (statements), measured 2026-10-23 on the S4 branch plus headroom. Raise one
 # only with a reason in the same change (a new per-job read someone decided is worth it).
-HTML_JOB_BUDGET = 110  # measured 98 here (with the glossary fixture); S4 was 134
-MD_JOB_BUDGET = 95  # measured 83 here; S4 was 116
-PER_SEGMENT_BUDGET = 3.6  # measured 3.25; one more read per segment gives about 4.3
+# #1058 (security run 3): every MT segment write is fenced to its own document (a pinned
+# check before the row is read and a pinned no-op UPDATE before the commit, so a document
+# deleted mid-run can never write into the rows that reuse its ids): +2 per MT segment.
+# #1240 (security run 4): the phase-1 loop (tags-only copy, TM fill, too-long routing) and the
+# full-text body run the same pin before each segment is read again, since a glossary
+# sense-selection engine call can outlive the document: +1 a segment (HTML 121 -> 133.3,
+# Markdown 96 -> 103.3, per extra segment 5.2 -> 6.15, measured at the run-4 integration).
+HTML_JOB_BUDGET = 142  # measured 98 here (with the glossary fixture); S4 was 134; #1058: 120
+MD_JOB_BUDGET = 112  # measured 83 here; S4 was 116; #1058: 96; #1240: 103
+PER_SEGMENT_BUDGET = 6.6  # measured 3.25; #1058 fences add 2 a segment: about 5.2; #1240: 6.15
 FIXTURE_PASSWORD = "offline-fixture-password-123"  # pregate: allow-secret offline fixture
 
 PRODUCTS = ["Ridgeline 45", "Ember 2 shelter", "Larch fleece", "Summit 30 pack"]

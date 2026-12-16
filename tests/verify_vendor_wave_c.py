@@ -368,6 +368,27 @@ def test_retry_stays_waiting_when_still_failing_midwindow():
     print("  [R] a still-failing retry stays RETRY_WAIT and advances the backoff: OK")
 
 
+def test_1594_unsupported_encoding_counts_and_exhausts():
+    env = _seed()
+    _run_id, leg_id = _run_to_external(env, _mock_transport(status=503))
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"content-encoding": "br"})
+    )
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        due = leg.next_attempt_at + timedelta(seconds=1)
+        assert vendor_dispatch.retry_leg(s, leg, now=due, transport=transport) == "retry_wait"
+        assert leg.attempt_count == 2 and leg.last_error
+        assert leg.next_attempt_at > due
+        leg.attempt_count = len(vendor_dispatch.RETRY_BACKOFF_SCHEDULE)
+        s.add(leg)
+        s.commit()
+        due = leg.next_attempt_at + timedelta(seconds=1)
+        assert vendor_dispatch.retry_leg(s, leg, now=due, transport=transport) == "dead_letter"
+        assert leg.status == VendorDispatchStatus.DEAD_LETTER
+    print("  [1594] unsupported reply encoding counts, backs off and dead-letters: OK")
+
+
 def test_due_retry_legs_selection():
     """The sweep's SELECTION: only a RETRY_WAIT leg whose next_attempt_at is in the past is
     due; a future one is not; and retry_due_legs wires to retry_leg for a due leg."""
@@ -653,6 +674,60 @@ def test_retry_leg_cancels_when_run_advanced():
         assert leg.status == VendorDispatchStatus.CANCELLED
         assert leg.retry_contract is None, "the held package must be dropped, never re-sent"
     print("  [HIGH-A] retry of a run that advanced is CANCELLED, never re-dispatched: OK")
+
+
+def test_retry_dead_letters_after_unlink_or_archive():
+    """Security (#978): a vendor unlinked from the customer, or
+    archived, while a leg waits in RETRY_WAIT must not be re-sent the held package."""
+    for how in ("unlink", "archive"):
+        env = _seed()
+        _run_id, leg_id = _run_to_external(env, _mock_transport(status=503))
+        sent = []
+
+        def handler(req, _sent=sent):
+            _sent.append(req.url)
+            return httpx.Response(200, json={"ok": True})
+
+        with Session(engine) as s:
+            if how == "unlink":
+                vendors.unlink_customer(s, env["vendor_id"], env["customer_id"])
+            else:
+                vendors.archive(s, env["vendor_id"])
+            leg = s.get(VendorDispatch, leg_id)
+            outcome = vendor_dispatch.retry_leg(
+                s,
+                leg,
+                now=leg.next_attempt_at + timedelta(seconds=1),
+                transport=httpx.MockTransport(handler),
+            )
+            assert outcome == "dead_letter", (how, outcome)
+            leg = s.get(VendorDispatch, leg_id)
+            assert leg.status == VendorDispatchStatus.DEAD_LETTER, (how, leg.status)
+        assert not sent, (how, "the held package must not be re-sent", sent)
+    print("  [978] unlink / archive while parked -> DEAD_LETTER, package NOT re-sent: OK")
+
+
+def test_concurrent_retry_sends_once():
+    """Security (#989): two ticks that both read the same due
+    RETRY_WAIT leg send the held package ONCE; the second claim loses and no-ops."""
+    env = _seed()
+    _run_id, leg_id = _run_to_external(env, _mock_transport(status=503))
+    sent = []
+
+    def handler(req):
+        sent.append(req.url)
+        return httpx.Response(200, json={"ok": True})
+
+    with Session(engine) as s1, Session(engine) as s2:
+        leg1 = s1.get(VendorDispatch, leg_id)
+        leg2 = s2.get(VendorDispatch, leg_id)  # the rival tick's read, before either sends
+        due = leg1.next_attempt_at + timedelta(seconds=1)
+        out1 = vendor_dispatch.retry_leg(s1, leg1, now=due, transport=httpx.MockTransport(handler))
+        out2 = vendor_dispatch.retry_leg(s2, leg2, now=due, transport=httpx.MockTransport(handler))
+    assert out1 == "dispatched", out1
+    assert out2 == "noop", out2
+    assert len(sent) == 1, ("the package must be sent once", sent)
+    print("  [989] two ticks on one due RETRY_WAIT leg -> one send, the loser no-ops: OK")
 
 
 def test_retry_leg_dead_letters_on_endpoint_change():
@@ -955,6 +1030,7 @@ def test_migration_downgrade_normalizes_new_statuses():
 
 
 def main():
+    test_1594_unsupported_encoding_counts_and_exhausts()
     test_protocol_registry_and_validation()
     test_poll_routes_through_protocol()
     test_transient_failure_parks_retry_wait_and_pauses()
@@ -971,6 +1047,8 @@ def main():
     test_retry_wait_blocks_resume_dead_letter_does_not()
     test_retry_leg_cancels_when_run_advanced()
     test_retry_leg_dead_letters_on_endpoint_change()
+    test_retry_dead_letters_after_unlink_or_archive()
+    test_concurrent_retry_sends_once()
     test_expired_retry_wait_escalates_above_the_gate()
     test_dead_letter_leg_is_unbilled_human_spend()
     test_partial_return_actual_reads_as_estimate()

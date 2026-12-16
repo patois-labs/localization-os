@@ -130,10 +130,15 @@ class _Budget:
 
     def __init__(self) -> None:
         self.left = 40 * config.MAX_DOCUMENT_SEGMENTS
+        self.attributes_left = zip_guard.attribute_budget()
 
     def spend(self, raw: bytes) -> None:
+        from app.filters.xml_guard import check_declared_encoding
+
+        check_declared_encoding(raw, what="This IDML package")  # #1213: UTF-7 hides '<'
         self.left -= raw.count(b"<")
-        if self.left < 0:
+        self.attributes_left -= zip_guard.attribute_count(raw)  # #1521, #1374
+        if self.left < 0 or self.attributes_left < 0:
             raise InputLimitError(
                 "This IDML package has far more markup than MAX_DOCUMENT_SEGMENTS allows "
                 f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split the document."
@@ -187,6 +192,7 @@ class _Package:
 def _open(data: bytes, budget: _Budget) -> _Package:
     data = bytes(data)
     zip_guard.check(data, "IDML package")
+    zip_guard.check_package_markup(data, "IDML package")
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, ValueError, OSError) as exc:

@@ -149,7 +149,15 @@ __all__ = [
 
 
 def _author_json_with_repair(
-    prov_ref, system, base_prompt, session, *, org_id, model, tap_origin: str = "setup_author"
+    prov_ref,
+    system,
+    base_prompt,
+    session,
+    *,
+    org_id,
+    model,
+    actor="",
+    tap_origin: str = "setup_author",
 ):
     """Single-shot authoring JSON call + the ONE repair retry (design decision #2):
     on a hard parse failure, re-issue the SAME prompt with the exact parse error
@@ -167,6 +175,7 @@ def _author_json_with_repair(
             org_id=org_id,
             model=model,
             tap_origin=tap_origin,
+            actor=actor,
         )
     except _ParseError as exc:
         retry_prompt = (
@@ -185,6 +194,7 @@ def _author_json_with_repair(
                 org_id=org_id,
                 model=model,
                 tap_origin=tap_origin,
+                actor=actor,
             )
         except _ParseError as exc2:
             raise SetupAuthorError(
@@ -223,7 +233,7 @@ def author_project_setup(
     system = "You are a localization setup assistant. Output only JSON."
     base_prompt = _project_prompt(description or "", catalogs)
     raw = _author_json_with_repair(
-        prov_ref, system, base_prompt, session, org_id=org_id, model=auth_model
+        prov_ref, system, base_prompt, session, org_id=org_id, model=auth_model, actor=actor
     )
     return _validate_project_draft(session, raw, catalogs)
 
@@ -253,7 +263,7 @@ def author_workflow_setup(
     system = "You are a localization setup assistant. Output only JSON."
     base_prompt = _workflow_prompt(description or "", catalogs)
     raw = _author_json_with_repair(
-        prov_ref, system, base_prompt, session, org_id=org_id, model=auth_model
+        prov_ref, system, base_prompt, session, org_id=org_id, model=auth_model, actor=actor
     )
     draft = _validate_workflow_draft(session, raw, catalogs)
     # QA-7 (#37): bind drafted EXECUTABLE step providers to the author's SELECTED engine.
@@ -780,6 +790,7 @@ def repair_workflow_draft(
         org_id=org_id,
         model=auth_model,
         tap_origin="draft_repair",
+        actor=actor,
     )
     repaired = _validate_workflow_draft(session, raw, catalogs)
     new_fields = repaired["fields"]

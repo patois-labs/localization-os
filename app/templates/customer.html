@@ -54,7 +54,7 @@
 {# --- rename / archive / delete (SPEC-rename-delete, SPEC-customer-archive):
      compact horizontal row of small edit affordances, mirroring project.html --- #}
 <div class="edit-row">
-  {% if can_edit %}
+  {% if can_edit and not rename_blocked %}
   <details class="inline-edit">
     <summary class="btnlink small">Rename customer</summary>
     <div class="mt">

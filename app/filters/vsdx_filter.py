@@ -122,15 +122,45 @@ def _check_markup_budget(zf: zipfile.ZipFile, names: list[str]) -> None:
     """Forty markup characters per allowed segment over the walked parts (the docx and
     xliff budget), counted on the raw bytes zip_guard already bounded, before lxml."""
     from app import config
+    from app.filters.xml_guard import check_declared_encoding
 
-    elements = 0
+    elements = attributes = 0
     for name in names:
-        elements += zf.read(name).count(b"<")
-        if elements > 40 * config.MAX_DOCUMENT_SEGMENTS:
+        raw = zf.read(name)
+        check_declared_encoding(raw, what="This Visio file")  # #1213: UTF-7 hides '<'
+        elements += raw.count(b"<")
+        attributes += zip_guard.attribute_count(raw)  # #1374
+        if elements > 40 * config.MAX_DOCUMENT_SEGMENTS or attributes > (
+            zip_guard.attribute_budget()
+        ):
             raise InputLimitError(
                 "This Visio file has far more shapes or markup than MAX_DOCUMENT_SEGMENTS "
                 f"allows ({config.MAX_DOCUMENT_SEGMENTS} segments). Split it into smaller files."
             )
+
+
+_REL_TARGET = re.compile(rb"""\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def budget_parts(zf: zipfile.ZipFile) -> list[str]:
+    """The parts the markup budget counts: every visio/pages/*.xml part, plus any part a
+    page relationship names (#1042), so a reader that follows a Target outside
+    visio/pages/ (the Bilingua engine) never parses an uncounted part, plus the page
+    relationships part itself, which _page_parts parses with lxml (#1369)."""
+    names = zf.namelist()
+    out = [n for n in names if n.startswith("visio/pages/") and n.endswith(".xml")]
+    if _PAGES_RELS in names:
+        out.append(_PAGES_RELS)
+        have = set(names)
+        for m in _REL_TARGET.finditer(zf.read(_PAGES_RELS)):
+            target = (m.group(1) or m.group(2) or b"").decode("utf-8", "replace")
+            if target.startswith("/"):
+                path = target.lstrip("/")
+            else:
+                path = posixpath.normpath(posixpath.join("visio/pages", target))
+            if path in have and path not in out:
+                out.append(path)
+    return out
 
 
 def _natural(name: str) -> int:
@@ -159,7 +189,14 @@ def _page_parts(zf: zipfile.ZipFile, pages_root) -> list[str]:
             for child in page:
                 if _local(child) == "Rel":
                     path = targets.get(child.get(f"{{{_R_NS}}}id"))
-                    if path in names and path not in out and path.endswith(".xml"):
+                    # #1042: a page part lives under visio/pages/; a Target such as
+                    # ../../big.xml normalised to a part the markup budget never counted.
+                    if (
+                        path in names
+                        and path not in out
+                        and path.startswith("visio/pages/")
+                        and path.endswith(".xml")
+                    ):
                         out.append(path)
     if not out:
         out = sorted((n for n in names if _PAGE_PART_RE.match(n)), key=_natural)
@@ -312,9 +349,8 @@ def _walk(data: bytes):
         names = set(zf.namelist())
         if _PAGES not in names and not any(_PAGE_PART_RE.match(n) for n in names):
             raise InputLimitError("This Visio file has no drawing pages (visio/pages/).")
-        _check_markup_budget(
-            zf, [n for n in zf.namelist() if n.startswith("visio/pages/") and n.endswith(".xml")]
-        )
+        _check_markup_budget(zf, budget_parts(zf))
+        zip_guard.check_package_markup(data, "Visio file")
         roots: dict = {}
         slots: list[_Slot] = []
         pages_root = None
@@ -354,6 +390,7 @@ def _comments_part(zf: zipfile.ZipFile) -> str | None:
     names = set(zf.namelist())
     rels = posixpath.join(posixpath.dirname(_DOCUMENT), "_rels", "document.xml.rels")
     if rels in names:
+        _check_markup_budget(zf, [rels])  # #1369: counted before lxml builds it
         root = _parse_part(zf.read(rels), rels)
         for rel in root:
             if _local(rel) != "Relationship" or (rel.get("TargetMode") or "") == "External":

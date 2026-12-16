@@ -1565,7 +1565,9 @@ def test_scope_widening_and_atomic_bind():
     }
     r = pa._scope_refusal
     assert r("zendesk", {"max_articles": "50"}, False, cur) == ""
-    assert r("zendesk", {"label_names": "a"}, False, cur) == ""
+    # Zendesk label_names is an AND filter (zendesk._label_ok): more labels narrow (run 5)
+    assert r("zendesk", {"label_names": "a, b, c"}, False, cur) == ""
+    assert "widen" in r("zendesk", {"label_names": "a"}, False, cur)
     assert r("zendesk", {"target_locales": "de"}, False, cur) == ""
     assert "widen" in r("zendesk", {"max_articles": "100000"}, False, cur)
     assert "widen" in r("zendesk", {"label_names": "a, c"}, False, cur)

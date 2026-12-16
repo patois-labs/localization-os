@@ -519,11 +519,15 @@ _ADDED_COLUMNS = {
         ("org_id", "INTEGER"),  # #129: legacy NULL ownership is operator-only under multi-org.
     ],
     "workflowbatch": [("reopened_members", "JSON"), ("dispatcher_owner", "JSON")],
+    # #1438/#1482: what an export artifact was built to hold (alembic 813a9758cc56).
+    "dataexportrun": [("built_flags", "JSON")],
     # #364: exact booked USD per Job, nullable, no default (NULL = pre-tracking / unknown).
     "job": [
         ("cost_usd", "FLOAT"),
         # S1 engine reliability: transient-retry count (alembic b4d8e2f6a9c1).
         ("retries", "INTEGER"),
+        # The job's org stamped at submit (alembic d9a4c7e2b5f1); NULL = legacy, resolved.
+        ("org_id", "INTEGER"),
     ],
     # S1 engine reliability: transient-retry backoff on the durable queue (b4d8e2f6a9c1).
     # ADR 0105: serial_key serializes one project's TM imports (alembic e5a1c9d3b7f2).
@@ -857,6 +861,9 @@ _ADDED_COLUMNS = {
         # (nullability-parity CI guard).
         ("doc_agent_mode", "VARCHAR NOT NULL DEFAULT ''"),
         ("doc_agent_chunk", "INTEGER"),
+        # Per-step add-on settings (inert in this edition): NULL = the built-in defaults.
+        # Mirrors the model + alembic revision b7e3f1a8c5d2.
+        ("doc_agent_options", "JSON"),
         # Parallel step routing (SPEC-parallel-routing §5.6, Phase 1).
         # NULLABLE, no default: NULL on every legacy row = "not in a
         # parallel group", so a pre-parallel install is byte-identical
@@ -1211,6 +1218,9 @@ _ADDED_COLUMNS = {
         ("source_project_id", "INTEGER"),
         ("source_customer_id", "INTEGER"),
     ],
+    # #1512 (alembic e3b7c5a9d2f4): an evaluation run's pre-run token estimate (schema
+    # parity; unused in this edition). 0 = legacy, nothing reserved.
+    "evalrun": [("estimated_tokens", "INTEGER NOT NULL DEFAULT 0")],
 }
 
 
@@ -1302,6 +1312,26 @@ def _build_nullable_create_sql(tmp_name, info_rows, fk_rows, nullable_cols) -> s
     return f'CREATE TABLE "{tmp_name}" (\n  ' + ",\n  ".join(col_defs) + "\n)"
 
 
+def _sqlite_seq(cur, table):
+    """The table's sqlite_sequence value, or None (no sqlite_sequence table or no row)."""
+    if not cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+    ).fetchone():
+        return None
+    row = cur.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _restore_sqlite_seq(cur, table, seq) -> None:
+    """Put back a table's sqlite_sequence value, never lower than one already there."""
+    cur.execute("DELETE FROM sqlite_sequence WHERE name = ? AND seq < ?", (table, seq))
+    cur.execute(
+        "INSERT INTO sqlite_sequence(name, seq) SELECT ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+        (table, seq, table),
+    )
+
+
 def _rebuild_table_nullable(table, nullable_cols) -> None:
     """Widen `nullable_cols` on `table` to NULLABLE via the canonical SQLite table
     rebuild (https://sqlite.org/lang_altertable.html#otheralter), preserving all data,
@@ -1343,8 +1373,14 @@ def _rebuild_table_nullable(table, nullable_cols) -> None:
             cur.execute(f'DROP TABLE IF EXISTS "{tmp}"')  # clear any prior crashed run
             cur.execute(create_sql)
             cur.execute(f'INSERT INTO "{tmp}" ({colnames}) SELECT {colnames} FROM "{table}"')  # noqa: S608 -- identifiers from sqlite_master/PRAGMA, quoted
+            # The id high-water mark (security run 5): DROP TABLE deletes the table's
+            # sqlite_sequence row, so keep it and put it back, or the next boot's id reuse
+            # guard would re-seed from max(id) and let one deleted id be handed out again.
+            seq_row = _sqlite_seq(cur, table)
             cur.execute(f'DROP TABLE "{table}"')
             cur.execute(f'ALTER TABLE "{tmp}" RENAME TO "{table}"')
+            if seq_row is not None:
+                _restore_sqlite_seq(cur, table, seq_row)
             for isql in idx_sqls:  # recreate the table's own indexes
                 cur.execute(isql)
             # Guard: the rebuilt table must have the SAME columns, and the targets must
@@ -1429,6 +1465,215 @@ def _ensure_nullability() -> None:
                 ", ".join(sorted(targets)),
                 exc_info=True,
             )
+
+
+# Security run 5, tenancy class (#1389 #1401 #1412 #1434 #1447 #1473
+# #1474 #1475 #1476 #1511): SQLite gives a new row max(rowid)+1, so deleting the newest row of
+# a table frees its id for the next insert in ANY project or org. Every long job that held the
+# old id (workflow write-back, TM/TMX/glossary imports, connector runs, term extraction,
+# ledger joins) then reads or writes the stranger's row.
+# AUTOINCREMENT makes SQLite never hand out an id again (Postgres sequences already behave so).
+# Existing tables gain it through SQLite's documented in-place schema edit for changes that do
+# not touch the stored data (https://sqlite.org/lang_altertable.html#otheralter): the rowid
+# b-tree of an `id INTEGER ... PRIMARY KEY (id)` table is identical with or without the
+# keyword, so only the CREATE TABLE text and a sqlite_sequence row change. No data is copied,
+# and indexes, triggers and the FTS/vector side tables stay exactly as they are.
+_AUTOINC_ID_COL = re.compile(r'([(,]\s*)("?id"?\s+INTEGER\s+NOT\s+NULL)(?=\s*,)', re.IGNORECASE)
+_AUTOINC_PK = re.compile(
+    r',\s*(?:CONSTRAINT\s+"?\w+"?\s+)?PRIMARY\s+KEY\s*\(\s*"?id"?\s*\)', re.IGNORECASE
+)
+_AUTOINC_KW = re.compile(r"\bPRIMARY\s+KEY\s+AUTOINCREMENT\b", re.IGNORECASE)
+# The outcome of the last boot's id reuse guard, for the admin health page: ok is False while
+# any integer-id model table can still reuse ids (listed in unconverted). Fail-open: boot goes on.
+AUTOINC_STATUS: dict = {"ok": None, "unconverted": []}
+
+
+def _has_autoinc(sql) -> bool:
+    """True when a CREATE TABLE text declares an INTEGER PRIMARY KEY AUTOINCREMENT column."""
+    return bool(sql) and bool(_AUTOINC_KW.search(sql))
+
+
+class _AlreadyConverted(Exception):
+    """Another process converted a table between our read and our write lock."""
+
+
+def _autoinc_sql(sql):
+    """The CREATE TABLE text with ``id`` as INTEGER PRIMARY KEY AUTOINCREMENT, or None when the
+    text is not the plain shape this rewrite understands (or already has the keyword)."""
+    if not sql or _has_autoinc(sql):
+        return None
+    if not sql.lstrip().upper().startswith("CREATE TABLE"):
+        return None
+    if len(_AUTOINC_PK.findall(sql)) != 1 or len(_AUTOINC_ID_COL.findall(sql)) != 1:
+        return None
+    out = _AUTOINC_PK.sub("", sql, count=1)
+    return _AUTOINC_ID_COL.sub(
+        lambda m: m.group(1) + m.group(2) + " PRIMARY KEY AUTOINCREMENT", out, count=1
+    )
+
+
+def _table_shape(cur, table):
+    """Columns, foreign keys and constraint indexes of `table` as SQLite itself parses them."""
+    q = table.replace('"', '""')
+    cols = cur.execute(f'PRAGMA table_xinfo("{q}")').fetchall()
+    fks = cur.execute(f'PRAGMA foreign_key_list("{q}")').fetchall()
+    idx = sorted(tuple(r[1:]) for r in cur.execute(f'PRAGMA index_list("{q}")').fetchall())
+    idx_cols = [
+        cur.execute(f'PRAGMA index_xinfo("{r[0].replace(chr(34), chr(34) * 2)}")').fetchall()
+        for r in idx
+    ]
+    return cols, fks, idx, idx_cols
+
+
+def _autoinc_rewrite_checked(table, old_sql):
+    """The rewritten CREATE TABLE text, only if SQLite parses it to the same columns, foreign
+    keys and constraint indexes as the original (checked on two scratch in-memory databases)
+    and the new text really is an AUTOINCREMENT table. Anything else returns None (skipped)."""
+    import sqlite3
+
+    new_sql = _autoinc_sql(old_sql)
+    if new_sql is None:
+        return None
+    a = sqlite3.connect(":memory:")
+    b = sqlite3.connect(":memory:")
+    try:
+        a.execute(old_sql)
+        b.execute(new_sql)
+        if _table_shape(a.cursor(), table) != _table_shape(b.cursor(), table):
+            return None
+        seq = b.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone()
+        return new_sql if seq and _has_autoinc(new_sql) else None
+    except sqlite3.Error:
+        return None
+    finally:
+        a.close()
+        b.close()
+
+
+def _id_pk_tables() -> set:
+    """Model tables whose primary key is the single integer column ``id``."""
+    from sqlalchemy import Integer
+
+    out = set()
+    for t in SQLModel.metadata.tables.values():
+        pk = list(t.primary_key.columns)
+        if len(pk) == 1 and pk[0].name == "id" and isinstance(pk[0].type, Integer):
+            out.add(t.name)
+    return out
+
+
+def _ensure_sqlite_autoincrement(eng=None) -> None:
+    """Give every model table with an integer ``id`` key AUTOINCREMENT on SQLite, so a deleted
+    row's id is never reused (see the comment above). Runs on every SQLite boot path; a DB that
+    is already converted does one sqlite_master read. All tables change in ONE transaction that
+    re-checks, after SQLite re-parses the edited schema, that every table still has the same
+    columns, foreign keys and constraint indexes, and rolls back otherwise. Never fatal to boot:
+    a failure is logged and the DB is left exactly as it was. `eng` defaults to the app engine."""
+    eng = engine if eng is None else eng
+    if eng.dialect.name != "sqlite":
+        return
+    wanted = _id_pk_tables()
+    raw = eng.raw_connection()
+    dbapi_conn = getattr(raw, "driver_connection", None) or raw.dbapi_connection
+    prev_iso = getattr(dbapi_conn, "isolation_level", "")
+    cur = raw.cursor()
+    try:
+        dbapi_conn.isolation_level = None  # explicit BEGIN/COMMIT around the schema edit
+        rows = cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+        plan = []
+        for name, sql in rows:
+            if name not in wanted:
+                continue
+            new_sql = _autoinc_rewrite_checked(name, sql)
+            if new_sql is not None:
+                plan.append((name, sql, new_sql))
+            elif sql and not _has_autoinc(sql):
+                log.warning("id reuse guard: table %s has an unexpected shape; left as is", name)
+        if not plan:
+            return
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            # Under the write lock: drop tables another booting process already converted.
+            now = dict(
+                cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+            )
+            done = [p[0] for p in plan if _has_autoinc(now.get(p[0]))]
+            plan = [p for p in plan if now.get(p[0]) == p[1]]
+            if not plan:
+                if done:
+                    raise _AlreadyConverted()
+                raise RuntimeError("id reuse guard: the schema changed under the edit")
+            before = {name: _table_shape(cur, name) for name, _old, _new in plan}
+            has_seq = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+            ).fetchone()
+            if not has_seq:  # SQLite creates sqlite_sequence with the first AUTOINCREMENT table
+                cur.execute("CREATE TABLE _loctms_seq_seed (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+                cur.execute("DROP TABLE _loctms_seq_seed")
+            version = int(cur.execute("PRAGMA schema_version").fetchone()[0])
+            cur.execute("PRAGMA writable_schema=ON")
+            try:
+                for name, old_sql, new_sql in plan:
+                    cur.execute(
+                        "UPDATE sqlite_master SET sql=? WHERE type='table' AND name=? AND sql=?",
+                        (new_sql, name, old_sql),
+                    )
+                    if cur.rowcount != 1:
+                        cur.execute("PRAGMA writable_schema=OFF")
+                        got = cur.execute(
+                            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)
+                        ).fetchone()
+                        if got and _has_autoinc(got[0]):
+                            raise _AlreadyConverted()
+                        raise RuntimeError(f"id reuse guard: {name} changed under the edit")
+                cur.execute(f"PRAGMA schema_version={version + 1}")
+            finally:
+                cur.execute("PRAGMA writable_schema=OFF")
+            for name, _old, _new in plan:
+                # Re-parsed from the edited schema: must match what it was, or roll back.
+                if _table_shape(cur, name) != before[name]:
+                    raise RuntimeError(f"id reuse guard: {name} changed shape; rolled back")
+                q = name.replace('"', '""')
+                seed = (
+                    "INSERT INTO sqlite_sequence(name, seq) "  # noqa: S608 -- quoted sqlite_master name
+                    f'SELECT ?, coalesce(max(id), 0) FROM "{q}" '
+                    "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)"
+                )
+                cur.execute(seed, (name, name))
+                # a kept row (a nullability rebuild put it back) never sits below max(id)
+                top = cur.execute(f'SELECT coalesce(max(id), 0) FROM "{q}"').fetchone()[0]  # noqa: S608 -- quoted sqlite_master name
+                _restore_sqlite_seq(cur, name, int(top))
+            cur.execute("COMMIT")
+        except Exception:
+            cur.execute("ROLLBACK")
+            raise
+        log.info("id reuse guard: %d table(s) now never reuse a deleted row's id", len(plan))
+    except _AlreadyConverted:
+        log.info("id reuse guard: already converted by another process")
+    except Exception:
+        log.warning(
+            "id reuse guard: could not add AUTOINCREMENT; DB left unchanged, continuing boot",
+            exc_info=True,
+        )
+    finally:
+        try:
+            _record_autoinc_status(cur, wanted)
+        finally:
+            try:
+                dbapi_conn.isolation_level = prev_iso
+            finally:
+                raw.close()
+
+
+def _record_autoinc_status(cur, wanted) -> None:
+    """Store which integer-id model tables still lack AUTOINCREMENT (AUTOINC_STATUS)."""
+    try:
+        rows = cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+        left = sorted(n for n, sql in rows if n in wanted and not _has_autoinc(sql))
+        AUTOINC_STATUS.update(ok=not left, unconverted=left)
+    except Exception:
+        AUTOINC_STATUS.update(ok=False, unconverted=["(unreadable)"])
+        log.warning("id reuse guard: could not read the schema to record status", exc_info=True)
 
 
 def _backfill_auditlog_org(conn) -> None:
@@ -2387,6 +2632,7 @@ def init_db() -> None:
                     "file, run 'alembic upgrade head') to make alembic the authority."
                 )
                 _init_sqlite_create_all()
+        _ensure_sqlite_autoincrement()
         _ensure_default_org()
     else:
         # Alembic owns the schema here; refuse to serve an un-migrated DB.

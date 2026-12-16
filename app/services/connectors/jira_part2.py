@@ -5,11 +5,13 @@ Documented in: docs/architecture/connectors.md
 
 from __future__ import annotations
 
+import logging
 import re
 
 import httpx
 
 from app.filters import adf
+from app.filters.base import InputLimitError
 from app.services.connectors import oauth
 from app.services.connectors.base import (
     Connector,
@@ -43,6 +45,8 @@ _SCOPED_CRED_HINT = (
 )
 
 _ORDER_BY_RE = re.compile(r"\border\s+by\b", re.IGNORECASE)
+
+_log = logging.getLogger(__name__)
 
 
 def _split_order_by(jql: str) -> tuple[str, str]:
@@ -258,6 +262,23 @@ class JiraConnector(Connector):
             return 0, "Nothing to push."
         mode = (self.config.get("target_mode") or "comment").strip().lower()
         cf = (self.config.get("target_field") or "").strip()
+        if mode == "field" and cf:
+            # Issue #641, on this write path too (security run 2): field mode writes only a
+            # custom field that is not a source field, so a push can never overwrite an
+            # issue's own summary, description or other source text.
+            sources = {
+                f.strip()
+                for f in (self.config.get("source_field") or "summary,description")
+                .replace(";", ",")
+                .split(",")
+                if f.strip()
+            }
+            if not cf.startswith("customfield_") or cf in sources:
+                return 0, (
+                    f"Field mode target '{cf}' must be a custom field that is not one of the "
+                    "source fields: the source summary and description are never "
+                    "overwritten. Nothing was pushed."
+                )
         wkw = self._write_kwargs()
         base = self._base()
         budget = WriteBudget()
@@ -519,7 +540,14 @@ class JiraConnector(Connector):
                     if isinstance(val, dict) and val.get("type") == "doc":
                         # ADF field: carry the raw tree; texts holds the flattened
                         # preview (used only for empty-check / plain fallbacks).
-                        if adf.extract(val).units:
+                        try:
+                            has_units = bool(adf.extract(val).units)
+                        except InputLimitError as exc:
+                            # #1026: one issue's field nested too deep to walk is left
+                            # out; it no longer fails the fetch of every other issue.
+                            _log.warning("Jira %s %s skipped: %s", iss.get("key"), fld, exc)
+                            continue
+                        if has_units:
                             raw[fld] = val
                             adf_fields.append(fld)
                             texts[fld] = _adf_text(val).strip()
@@ -593,11 +621,22 @@ class JiraConnector(Connector):
         with self._client() as c:
             self_aid = self._self_account_id(c)
             r = self._get(
-                c, f"/rest/api/3/issue/{issue_key}/comment", params={"maxResults": min(100, cap)}
+                c,
+                f"/rest/api/3/issue/{issue_key}/comment",
+                params={"maxResults": min(100, cap), "expand": "properties"},
             )
             if r.status_code != 200:
                 return []
             for cm in (r.json().get("comments") or [])[:cap]:
+                # #1568: replies must never publish restricted or JSM internal content.
+                if cm.get("visibility") or cm.get("jsdPublic") is False:
+                    continue
+                if any(
+                    p.get("key") == "sd.public.comment"
+                    and (p.get("value") or {}).get("internal") is not False
+                    for p in (cm.get("properties") or [])
+                ):
+                    continue
                 body = cm.get("body")
                 author_id = ((cm.get("author") or {}).get("accountId") or "").strip()
                 if self_aid:

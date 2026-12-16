@@ -41,7 +41,7 @@ import re
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlmodel import Session, select
 
 from app import config
@@ -366,6 +366,33 @@ _SPAN_CLAUSE = (
 )
 
 
+# #1291: a judge reply is a short JSON findings list; the expected size per call for the
+# budget reservation (not a cap on the call).
+JUDGE_OUTPUT_TOKENS_EST = 150
+# The judge prompt's fixed wording around the rulebook (header, MQM list, span clause, JSON
+# instruction, system line), in tokens.
+JUDGE_FIXED_TOKENS_EST = 160
+
+
+def judge_pass_estimate(source_locale: str, target_locale: str, pairs) -> tuple[int, int]:
+    """#1291: (input, output) tokens one LQA judge pass is expected to spend: ONE call per
+    translated (source, target) pair, each carrying the fixed judge prompt and the pair's
+    language rulebook as well as the two texts. The reservation used to price the texts as a
+    single call, about 7-8x under the real cost on short segments."""
+    from app.services.segment import est_tokens
+
+    pairs = [(s or "", t or "") for s, t in pairs if (t or "").strip()]
+    if not pairs:
+        return 0, 0
+    try:
+        rulebook = load_rulebook(source_locale, target_locale)
+    except Exception:
+        rulebook = ""
+    per_call = JUDGE_FIXED_TOKENS_EST + est_tokens(rulebook or "")
+    est_in = sum(est_tokens(s + t) for s, t in pairs) + per_call * len(pairs)
+    return est_in, JUDGE_OUTPUT_TOKENS_EST * len(pairs)
+
+
 def _llm_errors(
     source,
     target,
@@ -521,7 +548,7 @@ def _llm_errors(
         # below. The CLEAN fast-path case bypasses the belt by design and is closed per shape:
         # a STRAY dict by the errors-shape backstop below, a template ECHO by the SEVERITY
         # guard further down (its `"..."` severity is off-vocab — see §7b case 2b).
-        data = llm_json.loads(res["text"], reject=_reject_non_verdict)
+        data = llm_json.loads(res["text"], reject=_reject_non_verdict, exclude=(source, target))
         # Shape normalization (list-judge fix, HIGH, live-repro'd on translategemma-12b-it):
         # some judges return the findings as a TOP-LEVEL JSON ARRAY `[{...}, ...]` whenever
         # they have >=1 finding, reserving `{"errors":[...]}` for the zero-finding case.
@@ -923,7 +950,7 @@ def _score_document(
 
     persisted = None
     if persist:
-        if agg == JUDGE_UNAVAILABLE:
+        if agg == JUDGE_UNAVAILABLE or not scored:  # #1585: no verdict cannot replace findings
             # F1 ABORT: a configured judge did not deliver a verdict. Preserve the prior
             # scoring — write nothing, delete nothing — so a dead-judge re-score cannot
             # wipe real findings and render a clean page. The caller reads persisted=False
@@ -951,11 +978,9 @@ def _score_document(
             stale = session.exec(
                 select(LQAResult).where(
                     LQAResult.document_id == doc_id,
-                    # L5: case-normalize BOTH sides so a row stored 'es-ES' and a re-score of
-                    # 'es-es' match. The IS NULL / == '' arms stay explicit — func.lower(NULL)
-                    # is NULL and lower('') never equals a real locale.
+                    # #1585: use the same exact locale as the segment selection above.
                     or_(
-                        func.lower(LQAResult.target_locale) == (locale or "").lower(),
+                        LQAResult.target_locale == locale,
                         LQAResult.target_locale.is_(None),
                         LQAResult.target_locale == "",
                     ),

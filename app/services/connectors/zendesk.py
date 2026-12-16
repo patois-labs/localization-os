@@ -400,7 +400,15 @@ class ZendeskConnector(Connector, ConnectorPlugin):
                 # article would be silently dropped if the filter re-applied. The
                 # event/retry NAMES the article — that IS the selection.
                 out = []
-                for aid in list(article_ids)[:cap]:
+                # #1574: named ids (a webhook batch of up to _MAX_CHANGED_IDS, or a retry
+                # of a capped run's failures) are all fetched, never silently cut at the
+                # listing cap; a longer list is refused, not truncated.
+                from app.services.connectors.webhooks import _MAX_CHANGED_IDS
+
+                limit = max(cap, _MAX_CHANGED_IDS)
+                if len(article_ids) > limit:
+                    raise ConnectorError(f"At most {limit} article ids may be requested at once.")
+                for aid in article_ids:
                     aid = _zd_id(aid, "article id")  # fail closed: no path escape
                     r = self._get(c, self._hc(f"/articles/{aid}"))
                     if r.status_code == 200:
@@ -411,7 +419,16 @@ class ZendeskConnector(Connector, ConnectorPlugin):
                             out.append(self._charge_record(art))
                 return out
             if (cfg.get("section_id") or "").strip():
-                path = self._hc(f"/sections/{_zd_id(cfg['section_id'], 'section id')}/articles")
+                sid = _zd_id(cfg["section_id"], "section id")
+                cat = (cfg.get("category_id") or "").strip()
+                if cat:
+                    # #1540: a section under a configured category must belong to it. Help
+                    # Center articles carry no category_id, so the section is asked.
+                    r = self._get(c, self._hc(f"/sections/{sid}"))
+                    sec = ((r.json() or {}).get("section") or {}) if r.status_code == 200 else {}
+                    if str(sec.get("category_id") or "") != cat:
+                        return []
+                path = self._hc(f"/sections/{sid}/articles")
             elif (cfg.get("category_id") or "").strip():
                 path = self._hc(f"/categories/{_zd_id(cfg['category_id'], 'category id')}/articles")
             else:
@@ -419,7 +436,12 @@ class ZendeskConnector(Connector, ConnectorPlugin):
             arts = self._paginate(c, path, "articles", params, cap)
         # label_names is not honored on the section/category-scoped list endpoints
         # (only on /articles), so post-filter to keep AND semantics uniform.
-        return [a for a in arts if self._label_ok(a, labels)]
+        sec = (cfg.get("section_id") or "").strip()
+        return [
+            a
+            for a in arts
+            if (not sec or str(a.get("section_id") or "") == sec) and self._label_ok(a, labels)
+        ]
 
     @staticmethod
     def _label_ok(article: dict, labels: list[str]) -> bool:
@@ -730,7 +752,17 @@ def _zendesk_changed_ids(body_json) -> list[str]:
     # Some article events put the id under event; take it too (deduped by caller).
     if event.get("id") and str(event["id"]) not in ids:
         ids.append(str(event["id"]))
-    return ids
+    # #1437: only well-formed article ids reach a job, so one planted id can not fail a
+    # job other deliveries' ids were folded into
+    return [i for i in ids if _valid_zd_id(i)]
+
+
+def _valid_zd_id(value) -> bool:
+    try:
+        _zd_id(value)
+    except ConnectorError:
+        return False
+    return True
 
 
 webhooks.register_changed_ids("zendesk", _zendesk_changed_ids)

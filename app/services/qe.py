@@ -323,7 +323,7 @@ def score_segment(
         # prose-wrapped non-estimate-only leaves no candidate -> loads raises -> junk_json. The
         # CLEAN fast-path case (a lone stray/echo dict) bypasses the belt by design and is caught
         # by the two post-parse backstops below.
-        data = llm_json.loads(res["text"], reject=_reject_qe_non_estimate)
+        data = llm_json.loads(res["text"], reject=_reject_qe_non_estimate, exclude=(source, target))
         if not isinstance(data, dict):
             raise ValueError("judge did not return a JSON object")
         # Template-echo backstop (R2-3): a CLEAN echo-only reply is returned by the parser's

@@ -88,6 +88,11 @@ def _local(el) -> str:
 def _decode(raw: bytes) -> tuple[str, str, bytes]:
     """(text, codec, bom). TTX is usually UTF-16 LE with a BOM; UTF-16 without a BOM and
     UTF-8 (BOM or not) are read too. The build writes the same codec and BOM back."""
+    from app.filters.xml_guard import check_declared_encoding
+
+    # #1372: lxml parses these bytes and honours their whole declaration, however padded
+    # (the check below reads only 200 characters of it): UTF-7 hid the tags from _budget.
+    check_declared_encoding(raw, what="This TTX file")
     if raw.startswith(b"\xef\xbb\xbf"):
         codec, bom = "utf-8", raw[:3]
     elif raw[:2] == b"\xff\xfe":
@@ -117,8 +122,14 @@ def _decode(raw: bytes) -> tuple[str, str, bytes]:
 
 def _budget(text: str) -> None:
     """Pre-parse budget (#571 pattern): bound the tree before lxml builds it."""
+    from app.filters import zip_guard
+
     cap = config.MAX_DOCUMENT_SEGMENTS
-    if len(_TU_OPEN.findall(text)) > 4 * cap or text.count("<") > 40 * cap:
+    if (
+        len(_TU_OPEN.findall(text)) > 4 * cap
+        or text.count("<") > 40 * cap
+        or zip_guard.attribute_count(text.encode("utf-8")) > zip_guard.attribute_budget()
+    ):
         raise InputLimitError(
             "This TTX file has far more segments or tags than MAX_DOCUMENT_SEGMENTS "
             f"allows ({cap} segments). Split it into smaller files."
@@ -146,8 +157,9 @@ def _parse(raw: bytes, text: str | None = None):
         text = _decode(raw)[0]
     if _DOCTYPE_RE.search(text):
         raise TtxParseError("This TTX file declares a DOCTYPE or entity; TTX never needs one.")
-    from app.filters.xml_guard import check_tag_budget
+    from app.filters.xml_guard import check_declared_encoding, check_tag_budget
 
+    check_declared_encoding(raw, what="This TTX file")  # #1372: lxml parses these bytes
     check_tag_budget(text, what="This TTX file")  # #792: many xmlns on one tag is quadratic
     try:
         root = etree.fromstring(raw, parser=make_hardened_parser())

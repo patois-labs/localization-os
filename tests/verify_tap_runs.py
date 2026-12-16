@@ -148,21 +148,25 @@ def _classic_run_fixture(
     return aid, rid
 
 
-def _advanced_run_fixture(*, adv_id=1):
+def _advanced_run_fixture(*, adv_id=1, action_id=None, tag=""):
     """An advanced run (advrun-<id>): 2 unit_keys, each with 2 committee roles = 4 calls, in
-    the legacy file (advanced action_id is not a ULID, so no per-action file)."""
+    the legacy file (advanced action_id is not a ULID, so no per-action file). `action_id` is
+    the run's launch nonce, stamped like the harness tap_base does."""
     rid = f"advrun-{adv_id}"
     for uk in ("seg:1", "seg:2"):
         for role in ("delegate", "adjudicator"):
+            meta = {
+                "run_id": rid,
+                "advanced_run_id": adv_id,
+                "advanced_mission_id": 9,
+                "unit_key": uk,
+                "committee_role": role,
+            }
+            if action_id:
+                meta["action_id"] = action_id
             _cap(
-                {
-                    "run_id": rid,
-                    "advanced_run_id": adv_id,
-                    "advanced_mission_id": 9,
-                    "unit_key": uk,
-                    "committee_role": role,
-                },
-                prompt=f"{uk}-{role}-source",
+                meta,
+                prompt=f"{tag}{uk}-{role}-source",
                 response=f"{uk}-{role}-target",
                 cost=0.002,
             )
@@ -479,7 +483,7 @@ def test_partial_and_withheld_marks():
             )
         )
         s.commit()
-    adv = _advanced_run_fixture(adv_id=11)  # 4 captures for advrun-11
+    adv = _advanced_run_fixture(adv_id=11, action_id="advaction")  # 4 captures for advrun-11
     tap_runs.invalidate_index()
     a = {r["run_id"]: r for r in tap_runs.list_runs()}[adv]
     assert a.get("partial") is True, ("advanced partial flagged", a)
@@ -510,6 +514,52 @@ def test_partial_and_withheld_marks():
     d = tap_runs.run_detail(rid)
     assert d.get("capture_withheld") is True, ("detail agrees", d)
     print("  (M5/M3) advanced partial totals + DB-only capture_withheld surfaces on the list OK")
+
+
+def test_reused_advanced_id_not_inherited():
+    """#975: AdvancedRun ids are reused on SQLite. When org A's run N is deleted and org B's
+    next run gets id N, B's admin must not see A's captures (list counts, digest or bodies);
+    B still sees its own, and so does an unscoped reader of the current row."""
+    from app.models import AdvancedMission, AdvancedRun, Organization, Project
+
+    _reset()
+    with Session(engine) as s:
+        org_a, org_b = Organization(name="reuse-a"), Organization(name="reuse-b")
+        s.add(org_a)
+        s.add(org_b)
+        s.commit()
+        a_id, b_id = org_a.id, org_b.id
+        proj = Project(name="tap-run-reuse", project_type="strings", created_by="admin")
+        s.add(proj)
+        s.commit()
+        s.refresh(proj)
+        pid = proj.id
+        s.add(AdvancedMission(id=21, project_id=pid, name="m"))
+        s.add(AdvancedRun(id=21, mission_id=21, project_id=pid, org_id=a_id, action_id="nonce-a"))
+        s.commit()
+    key = _advanced_run_fixture(adv_id=21, action_id="nonce-a", tag="ORG-A-SECRET ")
+    with Session(engine) as s:
+        s.delete(s.get(AdvancedRun, 21))
+        s.commit()
+        s.add(AdvancedRun(id=21, mission_id=21, project_id=pid, org_id=b_id, action_id="nonce-b"))
+        s.commit()
+    _advanced_run_fixture(adv_id=21, action_id="nonce-b", tag="org-b-own ")
+    tap_runs.invalidate_index()
+    settings.set_many({"security_auth_required": "1", "multi_org_enabled": "1"})
+    try:
+        listed = {r["run_id"]: r for r in tap_runs.list_runs(org_id=b_id)}
+        assert listed[key]["calls"] == 4, ("only org B's own 4 calls are listed", listed[key])
+        detail = tap_runs.run_detail(key, bodies=True, org_id=b_id)
+        assert detail is not None and detail["calls"] == 4, detail
+        text = json.dumps(detail)
+        assert "ORG-A-SECRET" not in text, "org A's captured bodies leaked to org B"
+        assert "org-b-own" in text, "org B still reads its own run"
+        assert tap_runs.run_detail(key, org_id=a_id) is None, "org A's ring is gone (404)"
+    finally:
+        settings.set_many({"security_auth_required": "0", "multi_org_enabled": "0"})
+    unscoped = tap_runs.run_detail(key, bodies=True)
+    assert unscoped["calls"] == 4 and "ORG-A-SECRET" not in json.dumps(unscoped), unscoped
+    print("  (#975) a reused advanced run id never inherits the earlier run's captures OK")
 
 
 def test_slow_rebuild_self_throttles():
@@ -737,6 +787,7 @@ def main():
     test_run_detail_targeted_read()
     test_list_index_built_and_swept()
     test_partial_and_withheld_marks()
+    test_reused_advanced_id_not_inherited()
     test_slow_rebuild_self_throttles()
     test_cursor_tsless_run_not_stranded()
     test_no_dir_creation_when_disabled()

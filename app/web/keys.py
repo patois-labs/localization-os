@@ -120,8 +120,10 @@ from app.web.keys_common import (
     api_router,
 )
 from app.web.keys_hub import (
+    HIDE_NEEDS_MANAGER,
     _api_key_row,
     _api_project,
+    _api_sees_hidden_keys,
     _grid_key,
     _key_project,
     api_keys_list,
@@ -366,6 +368,8 @@ async def api_key_patch(key_id: int, request: Request, session: Session = Depend
     if not isinstance(body, dict):
         return _api_error("body must be a JSON object")
     fields = {f: body[f] for f in keys_svc.EDIT_FIELDS if f in body}
+    if fields.get("is_hidden") and not key.is_hidden and not _api_sees_hidden_keys(ident):
+        return _api_error(HIDE_NEEDS_MANAGER, status=403)  # #1006
     try:
         keys_svc.apply_key_edit(session, key, actor=ident["actor"], **fields)
     except keys_svc.KeyServiceError as exc:
@@ -580,7 +584,6 @@ async def api_key_image_add(key_id: int, request: Request, session: Session = De
     else:
         import base64
         import binascii
-        import json as _json
 
         cap = config.KEY_IMAGE_MAX_RAW_BODY_BYTES
         declared = request.headers.get("content-length")
@@ -598,8 +601,15 @@ async def api_key_image_add(key_id: int, request: Request, session: Session = De
                 return _api_error("image payload too large", status=413)
             chunks.append(piece)
         raw = b"".join(chunks)
+        from fastapi import HTTPException
+
+        from app.web.api_cli_common import _loads
+
         try:
-            body = _json.loads(raw or b"{}")
+            # #1411: parsed off the event loop (and a large body only as a flat object).
+            body = await _loads(raw or b"{}")
+        except HTTPException:
+            raise
         except Exception:
             return _api_error("body must be a JSON object or a multipart upload")
         if not isinstance(body, dict):
@@ -608,16 +618,21 @@ async def api_key_image_add(key_id: int, request: Request, session: Session = De
         if not b64:
             return _api_error("pass image_base64 (base64 of a PNG or JPEG image)")
         try:
-            data = base64.b64decode(str(b64), validate=True)
+            if not isinstance(b64, str):
+                raise ValueError("base64 must be a string")
+            data = await deps.offload_parse(base64.b64decode, b64, validate=True)
         except (ValueError, binascii.Error):
             return _api_error("image_base64 is not valid base64")
         if len(data) > config.KEY_IMAGE_MAX_BYTES:
             return _api_error("image exceeds the upload cap", status=413)
         caption = str(body.get("caption") or "")
     try:
-        img = key_images.attach_image(
-            session, key, data, caption=caption, uploaded_by=ident["actor"]
+        # #1386: the decode/resize/encode runs in the bounded worker pool, not on the loop.
+        img = await deps.offload_blocking(
+            key_images.attach_image, session, key, data, caption=caption, uploaded_by=ident["actor"]
         )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except key_images.KeyImageError as exc:
         session.rollback()
         return _api_error(exc)

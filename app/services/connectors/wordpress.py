@@ -566,6 +566,25 @@ class WordPressConnector(Connector, ConnectorPlugin):
     def _has_scope(self) -> bool:
         return bool(self._scope_params())
 
+    def _in_source_scope(self, item: dict) -> bool:
+        """#1053: is an explicitly NAMED post inside the admin-set scope the listing applies
+        (source_status; on the free tier the source category / tag)? A post outside it is
+        treated as not found, so a caller who may not change the scope cannot read past it
+        by naming ids."""
+        want = self._source_status()
+        status = str(item.get("status") or "").strip().lower()
+        if want != "any" and status != want:
+            return False
+        if want == "any" and status == "trash":
+            return False
+        if not self._assisted():
+            for key, val in self._scope_params().items():
+                if key in item and int(val) not in {
+                    int(x) for x in (item.get(key) or []) if str(x).isdigit()
+                }:
+                    return False
+        return True
+
     def _post_types(self) -> list[str]:
         raw = (self.config.get("post_types") or "").strip()
         if not raw:
@@ -993,7 +1012,7 @@ class WordPressConnector(Connector, ConnectorPlugin):
                         self._named_own_skipped.append(ref)
                         continue
                     item = self._fetch_post(c, t, num)
-                    if item is not None:
+                    if item is not None and self._in_source_scope(item):
                         rec = self._normalize(item, t)
                         if rec is not None:
                             out.append(self._charge_record(rec))
@@ -1044,7 +1063,9 @@ class WordPressConnector(Connector, ConnectorPlugin):
         t, num = self._split_ref(str(ref))
         with self._client() as c:
             item = self._fetch_post(c, t, num)
-        return self._normalize(item, t) if item is not None else None
+        if item is None or not self._in_source_scope(item):
+            return None
+        return self._normalize(item, t)
 
     # ------------------------------------------- write-back payload assembly
     @staticmethod
@@ -1561,7 +1582,7 @@ def _wp_is_suppressed(connector, aid, loc):
 
 def _wp_build_payload(prep, loc, seg0_target, mapping):
     from app.filters import get_filter
-    from app.filters.html_filter import escape_fragment_translation
+    from app.filters.html_filter import escape_added_markup, escape_fragment_translation
     from app.services.connectors.template_integrity import SHORTCODE_SPANS, template_spans_match
 
     ex = prep.extra
@@ -1570,6 +1591,10 @@ def _wp_build_payload(prep, loc, seg0_target, mapping):
     # source excerpt. Body: rebuild from the MASKED bytes (so block comments survive), then
     # UNMASK shortcodes back to verbatim (H3).
     title = seg0_target if seg0_target is not None else ex["source_title"]
+    if seg0_target is not None:
+        # #881: a title is written raw and themes print it unescaped; markup the source
+        # title does not have is literal text, as in the excerpt
+        title = escape_added_markup(ex["source_title"], title, _SHORTCODE_RE)
     excerpt_t = mapping.get("excerpt")
     excerpt = ex.get("source_excerpt", "")
     if excerpt_t is not None:

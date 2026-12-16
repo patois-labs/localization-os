@@ -998,13 +998,15 @@ def _set_paragraph_text(para, text: str, inline_map: dict) -> None:
     for r in list(para.runs):
         r._r.getparent().remove(r._r)
     new_runs = []
+    used_rpr: set = set()  # #1556: ship policy must not multiply a source formatting tree
     for key, span_text in spans:
         if not span_text:
             continue
         run = para.add_run(span_text)
         new_runs.append(run._r)
         rpr_xml = inline_map.get(key) if key is not None else None
-        if rpr_xml:
+        if rpr_xml and key not in used_rpr:
+            used_rpr.add(key)
             existing = run._r.find(_RPR)
             if existing is not None:
                 run._r.remove(existing)
@@ -1758,7 +1760,7 @@ def _missing_alt_findings(doc, paras: list, unit_indices: list[int]) -> tuple[in
     from app.filters import a11y
 
     index_of = {p._p: i for i, p in enumerate(paras)}
-    spans = [(i, i, i) for i in unit_indices]
+    anchor_at = a11y.AnchorIndex([(i, i, i) for i in unit_indices])  # #860
     count = 0
     found = []
     for dp in doc.element.body.iter(_DOCPR):
@@ -1768,13 +1770,13 @@ def _missing_alt_findings(doc, paras: list, unit_indices: list[int]) -> tuple[in
         descr = dp.get("descr")
         if descr is not None and descr.strip():
             continue
+        if len(found) >= a11y.MAX_MISSING_ALT:  # #865: the count stays exact
+            continue
         p = dp
         while p is not None and p.tag != _W_P:
             p = p.getparent()
         pos = index_of.get(p, -1) if p is not None else -1
-        anchor = (
-            a11y.anchor_for(pos, spans) if pos >= 0 else (unit_indices[0] if unit_indices else None)
-        )
+        anchor = anchor_at(pos) if pos >= 0 else (unit_indices[0] if unit_indices else None)
         kind = "missing" if descr is None else "empty"
         found.append(a11y.missing_alt(kind, anchor, dp.get("name") or ""))
     return count, found
@@ -2103,26 +2105,24 @@ def _check_markup_budget(data: bytes) -> None:
     The paragraph cap alone let ONE paragraph hold a million runs: a 3.5 MB upload
     (well under the ZIP ratio limit) took three minutes, because every run costs
     several python-docx XPath calls (about 0.2 ms each run). Counted on the raw XML of
-    the word/ parts, which zip_guard has already bounded: two runs per allowed segment
+    every XML part (any name), which zip_guard has already bounded: two runs per allowed segment
     (100000 at the default; real documents carry one or two per paragraph, and the
     paragraph cap's own worst case costs about as much) and forty elements per allowed
     segment (2000000; real documents use about twenty per paragraph plus a fixed 25000
     for styles and settings) for the tree as a whole."""
-    import zipfile
-
     from app import config
     from app.filters.base import InputLimitError
 
-    runs = elements = 0
-    with zipfile.ZipFile(BytesIO(data)) as zf:
-        for info in zf.infolist():
-            name = info.filename
-            if not (name.startswith("word/") and name.endswith(".xml")):
-                continue
-            xml = zf.read(info)
-            runs += xml.count(b"<w:r>") + xml.count(b"<w:r ")
-            elements += xml.count(b"<")
-    if runs > 2 * config.MAX_DOCUMENT_SEGMENTS or elements > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    # #928: every run start tag, whatever its prefix and however its name ends (`<w:r/>`,
+    # `<w:r\n`, `<q:r>` with q bound to WordprocessingML); counting only `<w:r>` and `<w:r `
+    # let those past the cap. #1035: over every part that reads as XML, whatever its name:
+    # python-docx finds the main part through _rels/.rels, so `x/d.xml` was never counted.
+    runs, elements, attributes = zip_guard.markup_counts(data)
+    if (
+        runs > 2 * config.MAX_DOCUMENT_SEGMENTS
+        or elements > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or attributes > zip_guard.attribute_budget()  # #1374
+    ):
         raise InputLimitError(
             "This DOCX has far more formatting runs or markup than MAX_DOCUMENT_SEGMENTS "
             f"allows ({config.MAX_DOCUMENT_SEGMENTS} segments). Split it into smaller files."

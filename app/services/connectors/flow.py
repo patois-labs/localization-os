@@ -46,8 +46,10 @@ from app import config
 from app.db import engine
 from app.filters.base import InputLimitError
 from app.models import ConnStatus, Segment, SegStatus
+from app.services import project_budgets as _project_budgets
 from app.services import providers, seed_caps, translate
 from app.services.connectors import egress_guard, harvest, run_ctx
+from app.services.connectors.store_common_leaf import target_safe
 
 log = logging.getLogger("loc_tms.connectors")
 
@@ -221,7 +223,20 @@ def _drain_fetch_notes(ctx) -> None:
         ctx.dropped_meta.append(n.get("meta") or {})
 
 
-def run_translate_flow(
+_CONN_GONE = "The connection was deleted while it was being synced; the run stopped."
+
+
+def run_translate_flow(spec: TranslateFlowSpec, cid: int, *args, **kwargs):
+    """Drive the invariant T2 translate pipeline for `spec`, pinned to the connection row it
+    starts with (#1216: a run that outlives its connection never touches the row that
+    reuses the id)."""
+    from app.services.connectors import run_ctx, store
+
+    with run_ctx.pinned(store.get(cid)):
+        return _run_translate_flow(spec, cid, *args, **kwargs)
+
+
+def _run_translate_flow(
     spec: TranslateFlowSpec,
     cid: int,
     article_ids: list | None = None,
@@ -319,7 +334,7 @@ def run_translate_flow(
                     articles.append(a)
                     have.add(str(a.get("id")))
     except Exception as e:
-        msg = f"{type(e).__name__}: {e}"
+        msg = target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
         store._set_status(cid, ConnStatus.ERROR, msg, tested=True)
         store._log(cid, "translate", False, 0, msg, actor)
         return False, msg, {}
@@ -356,11 +371,19 @@ def run_translate_flow(
         ctx.usable = [l for l in locales if l in ctx.enabled]  # noqa: E741
 
     # -- stage 5: ensure project + register canonical TargetLocale rows ----------
+    # #1216: discovery can outlive the connection's delete; a reused id is not this run's
+    if store.get(cid) is None:
+        return False, _CONN_GONE, {}
     with Session(engine) as s:
-        proj = store._ensure_project(s, conn)
+        try:
+            proj = store._ensure_project(s, conn)
+        except ValueError:
+            return False, _CONN_GONE, {}
         store._add_missing_locales(s, proj.id, [store._canonical_locale(l) for l in ctx.usable])  # noqa: E741
         s.commit()
     conn = store.get(cid)  # re-read: the commit expired the detached instance
+    if conn is None:
+        return False, _CONN_GONE, {}
     ctx.conn = conn
 
     # -- stage 6/7/10 state: snapshot hashes (+ watermark); this run's delta only --
@@ -409,14 +432,20 @@ def run_translate_flow(
                 prep = spec.prepare(ctx, art)
                 _drain_fetch_notes(ctx)
                 _hold_dropped()
-            except InputLimitError as limit_exc:
+            except (InputLimitError, RecursionError) as limit_exc:
                 # #576: a record whose body parse already tripped a #571 cap (the HTML
                 # filter stops at the cap). Recorded on the run like any other refusal;
                 # the rest of the run carries on and the record is held behind the
                 # watermark so it is reported again next run, never silently dropped.
+                # #1026: a record nested too deep for a recursive walker is the same case.
+                why = (
+                    "the record is nested too deeply to read"
+                    if isinstance(limit_exc, RecursionError)
+                    else str(limit_exc)
+                )
                 guess = str(art.get("id", "")) if isinstance(art, dict) else ""
-                ctx.errors.append(f"{guess or 'record'}: {limit_exc}")
-                ctx.failures.append({"article_id": guess, "locale": "", "error": str(limit_exc)})
+                ctx.errors.append(f"{guess or 'record'}: {why}")
+                ctx.failures.append({"article_id": guess, "locale": "", "error": why})
                 ctx.listing_incomplete = True
                 if spec.watermark_key and spec.article_epoch:
                     _mark_incomplete(spec.article_epoch(art))
@@ -521,6 +550,7 @@ def run_translate_flow(
             # stage 8: materialize doc + segments, pretranslate per locale
             doc_id = _materialize(store, ctx, prep, pending)
             try:
+                _project_budgets.connector_record_gate(doc_id)  # #1135
                 with Session(engine) as s:
                     for loc in pending:
                         translate.pretranslate_document(s, doc_id, loc)
@@ -620,7 +650,7 @@ def run_translate_flow(
                         connector, aid, loc, payload, draft=ctx.draft
                     )
                 except Exception as write_exc:
-                    msg = f"{type(write_exc).__name__}: {write_exc}"
+                    msg = target_safe(f"{type(write_exc).__name__}: {write_exc}", cid)
                     art_failed = True
                     ctx.errors.append(f"{aid}/{loc}: {msg}")
                     ctx.failures.append({"article_id": aid, "locale": loc, "error": msg})
@@ -672,8 +702,9 @@ def run_translate_flow(
                         spec.on_write_ok(ctx, prep, loc)
                 else:
                     art_failed = True
-                    ctx.errors.append(f"{aid}/{loc}: {res.message}")
-                    ctx.failures.append({"article_id": aid, "locale": loc, "error": res.message})
+                    msg = target_safe(res.message, cid)
+                    ctx.errors.append(f"{aid}/{loc}: {msg}")
+                    ctx.failures.append({"article_id": aid, "locale": loc, "error": msg})
 
             if not art_failed and not (ctx.budget.ceiling_hit and len(pending) < n_wanted):
                 run_ctx.mark_done(aid)  # full-pull cursor: every pair of this item is written

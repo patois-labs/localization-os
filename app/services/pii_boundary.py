@@ -45,6 +45,13 @@ def _redaction_on() -> bool:
         return "no such table" not in str(exc).lower()
 
 
+def redaction_active() -> bool:
+    """True when this call's prompt will be PII-redacted at the engine boundary (the switch,
+    or a step's redact_pii scope). Callers that rely on prompt offsets (run_completion's
+    cache_prefix) skip them then, since redaction changes the text lengths."""
+    return _redaction_on()
+
+
 def _map_strings(value, transform):
     if isinstance(value, str):
         return transform(value)

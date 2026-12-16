@@ -5203,6 +5203,10 @@ def test_p73d_raw_gate_off_byte_identical() -> None:
 # `if access.org_scope_blocked(org_id): return []` and DELETE it from this list.
 _P73D_CALLER_RESOLVED_BARE = frozenset(
     {
+        # #1284: a write-side name-uniqueness check, not a read; org None is the host's
+        # profile and checks every org (wider, never narrower), so nothing fails open.
+        ("app/services/engines.py", "name_taken"),
+        ("app/services/segmentation_profiles.py", "name_taken"),
         ("app/services/apikeys.py", "list_keys_scoped"),
         ("app/services/audit.py", "_filtered"),
         ("app/services/budgets.py", "get_budget"),
@@ -5252,7 +5256,6 @@ _P73D_CALLER_RESOLVED_BARE = frozenset(
             "unarchive_project",
         ),  # SRP split 2026-09-14
         ("app/services/content_types.py", "reference_count"),
-        ("app/services/context_pkg.py", "_profile_context"),
         ("app/services/context_pkg.py", "find_by_scope"),
         ("app/services/context_pkg.py", "get_profile"),
         ("app/services/context_pkg.py", "list_profiles"),
@@ -5325,6 +5328,12 @@ _P73D_CALLER_RESOLVED_BARE = frozenset(
         # the key-verified --operator door. Caller-resolved by that gate, not by a scope id.
         ("app/services/tap_view.py", "list_action_summaries"),
         ("app/services/tap_view.py", "list_actions"),
+        # Security run 2 (#976, dc939d6fe; reviewed at the run-2 integration): the
+        # duplicate-name check on save/rename/create. Its callers pass the caller's resolved
+        # org, the project's or the template row's own org_id, and a bare None only widens
+        # the check to every template (more conflicts, never fewer), so there is no
+        # cross-org read to fail closed: it returns a bool, never rows.
+        ("app/services/templates.py", "_name_taken"),
         ("app/services/templates.py", "all_templates"),
         ("app/services/templates.py", "get_template"),
         ("app/services/templates.py", "list_templates"),
@@ -5357,6 +5366,16 @@ _P73D_CALLER_RESOLVED_BARE = frozenset(
 # here with a reason).
 _P73D_WEB_CALLER_RESOLVED_BARE = frozenset(
     {
+        # Security run 2 (#996, fa88896d8; reviewed at the run-2 integration): the
+        # background-call fair-share keys. It reads nothing: it names the counters a call
+        # is charged to (the actor always, the org when there is one), so a bare None
+        # only drops the per-org share and the per-actor cap still applies.
+        ("app/web/background_calls.py", "_share_keys"),
+        # Security run 5 (spend #1493; reviewed at the run-5 integration): the LQA run
+        # admission counter. It reads nothing: org_id only selects the per-org share of
+        # in-flight runs, so a bare None drops that share and the install-wide and
+        # per-actor caps still apply.
+        ("app/web/documents_tm_only_delivery_empty_g.py", "_lqa_admit"),
         (
             "app/web/api_cli_misc_6.py",
             "_connection_in_org",

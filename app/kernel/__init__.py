@@ -197,6 +197,9 @@ _KERNEL_SURFACE = (
     "ledger_controls",
     "prompts",
     "providers",
+    # Security run 3 (#1072): app/web/admin.py dials org engines and Setup AI probes under
+    # providers_common.tenant_egress, the first shell to import it.
+    "providers_common",
     "qa",
     "qe",
     "qe_jev",  # Independent Jev QE comparison CLI, through the kernel facade.

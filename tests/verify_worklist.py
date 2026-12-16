@@ -702,12 +702,17 @@ def test_feature_gate():
 
     # worklist OFF: /my-work + /api/worklist 404; nav absent; CLI refuses.
     _worklist(False)
+    u = _user(Role.LINGUIST, email="fgk%d@x.com" % _uniq())  # noqa: UP031
     for auth in (False, True):
         _set(security_auth_required=("1" if auth else "0"))
-        rweb = TestClient(app).get("/my-work", follow_redirects=False)
+        # #1349 (security run 4): with the wall on the probe signs in; an anonymous one gets
+        # the wall's 303 like any walled page, so it cannot map switched-off features.
+        rweb = (_web(u.email) if auth else TestClient(app)).get("/my-work", follow_redirects=False)
         assert rweb.status_code == 404, "/my-work off/auth=%s -> %d" % (auth, rweb.status_code)  # noqa: UP031
+        if auth:
+            anon = TestClient(app).get("/my-work", follow_redirects=False)
+            assert anon.status_code == 303, "/my-work off anon -> %d" % anon.status_code  # noqa: UP031
     _auth(False)
-    u = _user(Role.LINGUIST, email="fgk%d@x.com" % _uniq())  # noqa: UP031
     rapi = TestClient(app).get("/api/worklist", headers=_h(_key(u)))
     assert rapi.status_code == 404 and rapi.json().get("ok") is False, rapi.text
     from app.cli import cmd_work

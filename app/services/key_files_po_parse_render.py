@@ -21,6 +21,7 @@ import re
 
 from sqlmodel import Session
 
+from app.filters.base import MAX_KEY_PARENT_PATH_CHARS
 from app.services import keys as keys_svc
 from app.services.key_files_po_parse_render_leaf import (
     _FORCED_NUMERIC_SEGMENT,
@@ -158,6 +159,54 @@ def check_key_count(n: int) -> None:
         )
 
 
+def _too_many_plurals(num_plurals) -> KeyFileError:
+    from app.filters.plurals import MAX_GETTEXT_PLURALS
+
+    return KeyFileError(
+        f"this catalog's Plural-Forms header asks for nplurals={num_plurals}; at most "
+        f"{MAX_GETTEXT_PLURALS} plural forms are supported. Fix the header."
+    )
+
+
+def _read_po_capped(raw: bytes):
+    """babel's read_po, refusing an oversized Plural-Forms nplurals the moment the parser
+    asks for it (#1060). Babel builds a list of num_plurals slots for every plural message
+    while it reads, so the #888 check after read_po came too late: nplurals=1000000000 in a
+    180-byte file allocated about 15 GB. Same parser, same Catalog, one property guarded."""
+    from babel.messages.catalog import Catalog
+    from babel.messages.pofile import PoFileParser
+
+    from app.filters.plurals import MAX_GETTEXT_PLURALS
+
+    class _CappedCatalog(Catalog):
+        @property
+        def num_plurals(self) -> int:
+            num = Catalog.num_plurals.fget(self)
+            if num > MAX_GETTEXT_PLURALS:
+                raise _too_many_plurals(num)
+            return num
+
+    catalog = _CappedCatalog(locale=None)
+    PoFileParser(catalog, False, abort_invalid=False).parse(io.BytesIO(raw))
+    return catalog
+
+
+# A JSON object or array whose key path is longer than MAX_KEY_PARENT_PATH_CHARS (1024) is
+# refused. Every leaf below it copies the path (twice), so one huge parent key made about
+# 10 GB from a 600 KB file (#887). Real parent paths are far
+# shorter; a LEAF key may still be a long source sentence. The nested resource filters
+# apply the same limit (filters.base.check_key_path); PO keys are never copied per leaf.
+
+
+def check_key_parent_path(name: str) -> None:
+    if len(name) > MAX_KEY_PARENT_PATH_CHARS:
+        raise KeyFileError(
+            "this file nests too deeply to import: keys sit under a path longer than "
+            f"{MAX_KEY_PARENT_PATH_CHARS} characters "
+            f"(it starts {name[:60]!r}). Shorten it."
+        )
+
+
 def check_key_records(records) -> None:
     """#576: the key-file twin of filters.base.check_unit_texts. Too many keys, or one
     value longer than MAX_SEGMENT_CHARS (a single huge string), refuses the whole file
@@ -227,8 +276,6 @@ def parse_po_keys(
     An msgstr INDEX the file's own header has no slot for is dropped -- there is
     nowhere to put it -- but the drop is REPORTED through `notes` rather than being
     silent (review B7)."""
-    from babel.messages.pofile import read_po
-
     raw = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
     from app import config
 
@@ -240,15 +287,22 @@ def parse_po_keys(
             f"({config.MAX_DOCUMENT_SEGMENTS}). Split it into smaller files."
         )
     try:
-        catalog = read_po(io.BytesIO(bytes(raw)), locale=None)
+        catalog = _read_po_capped(bytes(raw))
+    except KeyFileError:
+        raise
     except Exception as exc:
         raise KeyFileError(f"this file is not a valid gettext catalog: {exc}") from exc
     if meta is not None and PO_META_COMMENT in (getattr(catalog, "header_comment", "") or ""):
         meta["namespaces"] = NS_MODE_QUALIFIED
+    from app.filters.plurals import MAX_GETTEXT_PLURALS
+
+    num_plurals = int(getattr(catalog, "num_plurals", 0) or 0)
+    if num_plurals > MAX_GETTEXT_PLURALS:  # #888
+        raise _too_many_plurals(num_plurals)
     cats = keys_svc.gettext_categories_for(
         locale,
         getattr(catalog, "plural_expr", "") or "",
-        int(getattr(catalog, "num_plurals", 0) or 0),
+        num_plurals,
     )
     out: list[dict] = []
     for msg in catalog:

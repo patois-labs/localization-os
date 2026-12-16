@@ -56,6 +56,7 @@ from app import config
 from app.branding import brand_name
 from app.db import engine
 from app.models import Connection, ConnStatus, Project, ProjectType, SegStatus
+from app.services import project_budgets as _project_budgets
 from app.services.connectors import egress_guard
 from app.services.connectors.base import ConnectorError, _validate_target, content_hash
 
@@ -396,7 +397,9 @@ def load_settings(cfg: dict, cid: int, nested_repo: bool = False) -> GitSettings
         if ns in seen_ns:
             raise GitRefused(f"The patterns {seen_ns[ns]!r} and {p!r} would share one namespace.")
         seen_ns[ns] = p
-    source = (cfg.get("source_locale") or cfg.get("source_language") or "en-US").strip()
+    # Only the declared source_locale (#1498: the undeclared source_language alias let a
+    # non-admin move the source of an admin-credentialed connection).
+    source = (cfg.get("source_locale") or "en-US").strip()
     if not _LOCALE.fullmatch(source):
         raise GitRefused(f"The source locale {source[:40]!r} is not a valid language code.")
     style = (cfg.get("locale_style") or "bcp47").strip().lower()
@@ -659,6 +662,7 @@ class _Run:
 
 
 def _fail(store, cid: int, actor: str, msg: str):
+    msg = store.target_safe(msg, cid)
     store._set_status(cid, ConnStatus.ERROR, msg, tested=True)
     store._log(cid, "translate", False, 0, msg, actor)
     return False, msg, {}
@@ -792,6 +796,48 @@ def _ensure_key_project(conn, st: GitSettings, locales: list, actor: str) -> int
         return pid
 
 
+def _refuse_foreign_workflow(session, proj, workflow_id) -> None:
+    """config.workflow_id is a free integer any connection editor can set, so the run checks it
+    belongs to the key project's org, customer and project ring (and is not archived) before
+    launching it: another org's workflow would spend
+    that org's engines and keys on this org's content (security, #903).
+    A missing workflow gets the same refusal, so the message never tells another org's id
+    from one that does not exist."""
+    from app.models import Project, Workflow
+    from app.services import access
+
+    def _foreign(wf) -> bool:
+        if wf is None or getattr(wf, "archived_at", None) is not None:
+            return True
+        wf_org = getattr(wf, "org_id", None)
+        proj_org = getattr(proj, "org_id", None)
+        if wf_org is not None and proj_org is not None and wf_org != proj_org:
+            return True
+        # #1106: an org-less workflow fails closed under multi-org, and the customer and
+        # project rings apply too, all BEFORE launch_translation, whose own refusals name
+        # the workflow (another customer's workflow name must not reach the caller).
+        if wf_org is None and access.multi_org_active():
+            return True
+        proj_cust = getattr(proj, "customer_id", None)
+        if getattr(wf, "customer_id", None) is not None and wf.customer_id != proj_cust:
+            return True
+        if getattr(wf, "project_id", None) is not None:
+            owner = session.get(Project, wf.project_id)
+            if owner is None or (
+                owner.org_id is not None and proj_org is not None and owner.org_id != proj_org
+            ):
+                return True
+            if access.customer_ring_blocks(proj_cust, owner.customer_id):
+                return True
+        return False
+
+    if _foreign(session.get(Workflow, workflow_id)):
+        raise GitRefused(
+            f"Workflow {workflow_id} is not available to this connection's project; "
+            "choose one of its own workflows."
+        )
+
+
 def _translate_locale(pid: int, namespaces: list, loc: str, st: GitSettings, actor: str):
     """Translate every untranslated value of `loc` in the given namespaces."""
     from app.services import keys as keys_svc
@@ -801,6 +847,7 @@ def _translate_locale(pid: int, namespaces: list, loc: str, st: GitSettings, act
     with Session(engine) as s:
         proj = s.get(Project, pid)
         if st.workflow_id:
+            _refuse_foreign_workflow(s, proj, st.workflow_id)
             outcome = keys_svc.launch_translation(
                 s, proj, st.workflow_id, loc, actor=actor, wait=True
             )
@@ -808,6 +855,7 @@ def _translate_locale(pid: int, namespaces: list, loc: str, st: GitSettings, act
         wanted = {keys_svc.document_filename(ns) for ns in namespaces}
         for doc in translatable_documents(s, proj):
             if doc.filename in wanted:
+                _project_budgets.connector_record_gate(doc.id)  # #1135
                 translate.pretranslate_document(s, doc.id, loc)
     return []
 
@@ -1289,7 +1337,7 @@ def _run_locked(
                     )
                     continue
                 except Exception as exc:
-                    msg = f"{type(exc).__name__}: {exc}"
+                    msg = store.target_safe(f"{type(exc).__name__}: {exc}", cid)
                     run.errors.append(f"{p.src_path}/{p.locale}: {msg}")
                     run.failures.append(
                         {"article_id": p.src_path, "locale": p.locale, "error": msg}

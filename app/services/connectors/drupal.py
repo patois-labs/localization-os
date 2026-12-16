@@ -1156,10 +1156,13 @@ def _drupal_is_suppressed(connector, aid, loc):
 def _drupal_build_payload(prep, loc, seg0_target, mapping):
     """The write payload for one language: ONLY what was translated. A held-back title is
     omitted (never the source), and a formatted field is sent whole or not at all."""
+    from app.filters.md_safety import inert_field
+
     out: dict = {}
     tf = prep.extra["title_field"]
     if tf is not None and seg0_target is not None:
-        out[tf] = seg0_target
+        # #1219 (as #938): markup or a script address the source title lacks is text
+        out[tf] = inert_field(prep.title_text, seg0_target, False)
     for plan in prep.extra["plans"]:
         v = field_payload(plan, mapping)
         if v is not None:

@@ -256,6 +256,18 @@ def attach_image(
         racing insert that would exceed it collides on the ordinal and is refused.
     A duplicate/cap IntegrityError on commit is rolled back and surfaced as KeyImageError.
     """
+    # #1386: refuse a duplicate (or a key already at the cap) from the raw-bytes hash
+    # BEFORE the decode/resize/encode, so re-sending the same large image costs a hash and
+    # one query, not a render. The checks after the render below stay the authority.
+    raw_hash = hashlib.sha256(data).hexdigest()
+    before = _live_rows(session, key.id, key.project_id)
+    if any(r.content_hash == raw_hash and r.ready for r in before):
+        raise KeyImageError("that image is already attached to this key.")
+    if len(before) >= MAX_IMAGES_PER_KEY and not any(r.content_hash == raw_hash for r in before):
+        raise KeyImageError(
+            f"this key already has the maximum of {MAX_IMAGES_PER_KEY} images; delete one "
+            "before adding another."
+        )
     meta = validate_and_render(data)
 
     # Serialize concurrent attaches on THIS key (Postgres row lock; SQLite no-op). The

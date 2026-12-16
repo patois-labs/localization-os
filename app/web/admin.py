@@ -56,6 +56,7 @@ from app.kernel.providers import (
     resolve_default_model,
     run_completion,
 )
+from app.kernel.providers_common import tenant_egress
 from app.models import Role, User
 from app.web import one_time_stash
 from app.web._forms import EnvelopeGuardForm
@@ -81,6 +82,7 @@ from app.web.admin_part2 import AUDIT_PAGE_SIZE, _seg_redirect, audit_page
 from app.web.admin_part2 import router as admin_part2_router
 from app.web.admin_part3 import _engine_cfg_from_form, _owned_profile_or_redirect
 from app.web.deps import (
+    WorkerBusy,
     _actor_email,
     _admin_block,
     _ai_block,
@@ -90,6 +92,8 @@ from app.web.deps import (
     _my_customer_id,
     _my_org_id,
     _org_block,
+    offload_blocking,
+    offload_check,
     read_capped_upload,
     templates,
 )
@@ -133,7 +137,8 @@ def setup_ai(request: Request):
     # tunes AI without reading whole-install spend, the same asymmetry the cost report
     # already enforces. can_manage on the RESOLVED user (SYSTEM admin under auth-off ->
     # True; a real linguist -> False). Non-managers get a neutral stub card, no figures.
-    can_see_spend = security.can_manage(me)
+    # #1141: the install-wide meter is a host read under multi-org
+    can_see_spend = security.can_manage(me) and not access.multi_org_active()
     cloud = [p for p in config.PROVIDERS if p != "local"]
     # Engine registry (P3): the profile cards + the Add-engine form. Scoped to the
     # caller's org when multi-org is on (no-op single-tenant). Include an
@@ -180,7 +185,9 @@ def setup_ai(request: Request):
             # tiles render. NEVER carries the key itself (last4 only).
             "cloud_keys": cloud_keys.all_status(),
             "local": {
-                "base_url": engines.display_base_url(config.LOCAL_BASE_URL),
+                "base_url": settings.redact_url_value(config.LOCAL_BASE_URL)
+                if access.multi_org_active()
+                else engines.display_base_url(config.LOCAL_BASE_URL),
                 "key_status": settings.local_key_status(),
                 "model": config.DEFAULT_MODELS.get("local", ""),
                 # #342: the pinned sampling params the local card's form pre-fills.
@@ -198,6 +205,7 @@ def setup_ai(request: Request):
             # on top of the same cap/spent/tripped fields this card always rendered.
             "spend": _spend.meter_state() if can_see_spend else None,
             "can_see_spend": can_see_spend,
+            "spend_host_only": security.can_manage(me) and access.multi_org_active(),
             "assist_limits": {
                 "minute": settings.get("assist_calls_per_minute"),
                 "day": settings.get("assist_calls_per_day"),
@@ -392,24 +400,20 @@ def prompt_tap_view(request: Request):
     # "unscoped", leaking every org). Not reachable via the web today (login 401s such
     # users), but the code must match the fail-closed claim.
     _fail_closed = _scoped and _org_id is None
-    legacy_total = prompt_tap.count_legacy_records()
+    legacy_total = 0 if _scoped else prompt_tap.count_legacy_records()
     if _scoped:
-        # F3: the org filter is applied BEFORE the page cap (over-fetch with limit=0) so a
-        # loud sibling org's volume cannot consume the cap and blank a quiet org's page --
-        # and all counts derive from the PRE-CAP filtered set.
+        # #1593: select the org's files before reading, then cap retained records.
         if _fail_closed:
             records, matching, total = [], 0, 0
         else:
-            all_recs, _m, _s = prompt_tap.page_snapshot(
-                limit=0,
+            records, matching, total = prompt_tap.page_snapshot(
+                limit=PROMPT_TAP_PAGE_ROWS,
+                org_id=_org_id,
                 provider=provider,
                 workflow_id=workflow_id,
                 workflow_run_id=workflow_run_id,
                 document_id=document_id,
             )
-            filtered = tap_view.filter_records_for_org(all_recs, _org_id)
-            matching = total = len(filtered)
-            records = filtered[:PROMPT_TAP_PAGE_ROWS]
         legacy_total = 0  # legacy is hidden under multi-org (fail closed)
     else:
         # ONE pass for EVERY number this page prints — rows, matching, stored. Splitting
@@ -818,6 +822,9 @@ def setup_ai_spend_save(request: Request, spend_cap_usd: str = Form("0")):
     me, blocked = _admin_block(request)
     if blocked:
         return blocked
+    # #1317: refused for a tenant under multi-org BEFORE any comparison with the stored cap;
+    # set_many's changed-keys-only refusal let a guess equal to the hidden cap through.
+    settings.refuse_request_install_wide(["spend_cap_usd", "spend_period"])
     # T11 (HECVAT APPL-09): ONE parser for every door (settings.spend_cap_value, also the
     # registered validator behind `config set` and /api/admin/config). A negative or
     # non-numeric value is refused with the page's error summary (it used to be saved as
@@ -948,8 +955,13 @@ def setup_ai_test(request: Request, provider: str = Form(...)):
     blocked = _ai_block(request)[1]
     if blocked:
         return blocked
-    live = provider_is_live(provider)
-    spec = ProviderSpec(provider=provider, model=config.DEFAULT_MODELS.get(provider))
+    # #1137: under multi-org another org's engine:<id> answers exactly like a missing one (the
+    # keyless branch, run against an id that never exists), never as live.
+    foreign = engines.ref_foreign_to_org(provider, _my_org_id(request))
+    live = not foreign and provider_is_live(provider)
+    spec = ProviderSpec(
+        provider="engine:0" if foreign else provider, model=config.DEFAULT_MODELS.get(provider)
+    )
     _prompt = "Translate to French: Hello world"
     _sys = "Output only the translation."
     _payload = {"text": "Hello world", "target": "fr-FR", "glossary": []}
@@ -1100,11 +1112,19 @@ def setup_ai_local_models(
     blocked = _admin_block(request)[1]
     if blocked:
         return blocked
-    return JSONResponse(
-        local_list_models_result(
+    # #817: under multi-org an org admin's typed target gets the public egress policy.
+    if engines.tenant_target_refused(base_url):
+        return JSONResponse({"models": [], "blocked": True})
+    # #1072: and the dial itself runs under that policy (no fresh local-policy lookup).
+    tenant = engines.tenant_door_active(base_url)
+    with tenant_egress(tenant):
+        result = local_list_models_result(
             base_url, _local_probe_key(base_url, api_key), quick=quick.strip() == "1"
         )
-    )
+    if tenant and (result.get("blocked") or result.get("unreachable")):
+        # #1285: a tenant gets one answer for blocked and unreachable (no DNS oracle)
+        return JSONResponse({"models": [], "blocked": True})
+    return JSONResponse(result)
 
 
 @router.post("/setup-ai/cloud/models")
@@ -1153,17 +1173,42 @@ def setup_ai_local_test(
                 "error": "Local engine is not configured - enter the server base URL first.",
             }
         )
+    # #1285: a tenant (an org admin under multi-org) gets ONE answer for every blocked,
+    # private or unreachable target; the raw egress/resolver text stays in the log.
+    tenant = engines.tenant_door_active(base_url)
+    tenant_refused = {"ok": False, "error": engines.TENANT_TARGET_REFUSED, "blocked": True}
     try:
         settings.validate_value("local_base_url", base_url)
     except settings.InvalidSettingValue as exc:
+        if tenant:
+            return JSONResponse(tenant_refused)
         return JSONResponse({"ok": False, "error": str(exc), "blocked": True})
+    # #817: under multi-org an org admin's typed target gets the public egress policy.
+    refused = engines.tenant_target_refused(base_url)
+    if refused:
+        return JSONResponse({"ok": False, "error": refused, "blocked": True})
     api_key = _local_probe_key(base_url, api_key)
     model = (local_model or "").strip()
+    from app.kernel.providers_common import ProbeBusy, probe_slot
+
+    # #1393: at most PROBE_MAX_PER_ORG local-engine checks per org at once.
+    try:
+        with probe_slot():
+            return _local_test_dial(tenant, tenant_refused, base_url, api_key, model)
+    except ProbeBusy as exc:
+        return JSONResponse({"ok": False, "error": str(exc)})
+
+
+def _local_test_dial(tenant, tenant_refused, base_url, api_key, model):
+    # #1072: every dial below runs under the tenant policy the preflight used.
     if not model:
         model = resolve_default_model("local") or ""
         if not model:
-            listed = local_list_models(base_url, api_key)
+            with tenant_egress(tenant):
+                listed = local_list_models(base_url, api_key)
             model = listed[0] if listed else ""
+        if not model and tenant:
+            return JSONResponse(tenant_refused)
         if not model:
             return JSONResponse(
                 {
@@ -1173,19 +1218,30 @@ def setup_ai_local_test(
                 }
             )
     try:
-        text = local_complete(
-            base_url,
-            api_key,
-            model,
-            "Translate to French, output only the translation: Hello world",
-            system="You are a translator. Output only the translation.",
-        )
+        with tenant_egress(tenant):
+            text = local_complete(
+                base_url,
+                api_key,
+                model,
+                "Translate to French, output only the translation: Hello world",
+                system="You are a translator. Output only the translation.",
+            )
         return JSONResponse({"ok": True, "text": text})
     except Exception as e:
         detail = f"{type(e).__name__}: {e}"
         if api_key:
             detail = detail.replace(api_key, "[redacted]")
+        if tenant:
+            _log_tenant_probe(detail)
+            return JSONResponse(tenant_refused)
         return JSONResponse({"ok": False, "error": detail})
+
+
+def _log_tenant_probe(detail: str) -> None:
+    """#1285: keep a tenant's withheld probe detail for the host operator."""
+    import logging
+
+    logging.getLogger("loc_tms").info("tenant local-engine test failed: %s", detail)
 
 
 @router.post("/setup-ai/engines")
@@ -1473,7 +1529,7 @@ def settings_page(request: Request):
                 {"row": p, "use": segprof.in_use_count(p.id)}
                 for p in segprof.list_profiles(org_id=_my_org_id(request))
             ],
-            "seg_customers": customer_service_list(),
+            "seg_customers": customer_service_list(_my_org_id(request)),
             # SPEC-context-metadata phase 1: the org-default context card (all-NULL scope).
             "org_context_card": _org_context_card(request),
             # Central feature-flag admin: one card row per toggleable feature.
@@ -1702,7 +1758,7 @@ async def settings_segmentation_save(
             return RedirectResponse(
                 "/settings?srx_error=SRX+file+too+large+(max+1MB).", status_code=303
             )
-        ok, msg = srx.validate(raw)
+        ok, msg = await offload_check(srx.validate, raw)  # #1399: off the event loop
         if not ok:
             from urllib.parse import quote
 
@@ -1794,12 +1850,11 @@ async def segprofile_create(
         raw = await read_capped_upload(srx_upload, segprof.MAX_SRX_BYTES)
         if raw is None:
             return _seg_redirect(err="Rejected: SRX ruleset too large (max 1MB).")
-        ok, msg = segprof.validate_ruleset(raw)
-        if not ok:
-            return _seg_redirect(err="Rejected: " + msg)
         blob = raw.decode("utf-8", errors="replace")
     try:
-        prof = segprof.create_profile(
+        # #1545: validate the stored bytes once, inside the bounded worker.
+        prof = await offload_blocking(
+            segprof.create_profile,
             (name or "").strip(),
             srx_blob=blob,
             customer_id=customer_id or None,
@@ -1808,7 +1863,7 @@ async def segprofile_create(
             actor=getattr(me, "email", "system"),
             org_id=_my_org_id(request),
         )
-    except segprof.SegProfileError as exc:
+    except (segprof.SegProfileError, WorkerBusy) as exc:
         return _seg_redirect(err=str(exc))
     audit.log(
         actor=getattr(me, "email", "system"),
@@ -2512,6 +2567,11 @@ def security_page(request: Request):
     _me, blocked = _admin_block(request)
     if blocked:
         return blocked
+    from app.kernel import access
+
+    if access.multi_org_active():
+        # Security run 2: every value on this page is install-wide host configuration.
+        return _error_page(request, 403, access.INSTALL_CONFIG_HOST_ONLY)
     keys = [
         "oauth_airtable_client_id",
         "oauth_atlassian_client_id",
@@ -2650,6 +2710,10 @@ def security_save(
     me, blocked = _admin_block(request)
     if blocked:
         return blocked
+    if access.multi_org_active():
+        # Security run 5 (#1481): refused before any branch that reads a stored value, so
+        # the answer (one 403, like GET /security) never tells an org admin the posture.
+        return _error_page(request, 403, access.INSTALL_CONFIG_HOST_ONLY)
     # a11y T9 Sessions card. A post that omits a field (an older form, a script) leaves
     # that limit unchanged; a present value must pass the same validator as `config set`
     # and /api config, or nothing on the page is saved.
@@ -2744,6 +2808,35 @@ def security_save(
         except settings.InvalidSettingValue:
             return RedirectResponse("/security?err=mfa_required_value", status_code=303)
         mfa_update["mfa_required"] = mfa_required.strip()
+    # Run 2: a declared server or embedded install keeps its login wall (the boot turns it
+    # on). On a loopback-HOST server behind a proxy, auth_required() follows this setting,
+    # so a web admin session must not switch the wall, CSRF and RBAC off for every caller.
+    # #1157: the same lock on a loopback install published through a forwarder
+    # (security_allowed_hosts or app_base_url set): a wall that is on stays on. One that is
+    # already off is left as saved, so a save never locks out a sign-in-off desktop install.
+    published = bool(
+        (config.SECURITY_ALLOWED_HOSTS or "").strip() or (config.APP_BASE_URL or "").strip()
+    )
+    # Security run 5 (#1468): a non-loopback HOST keeps the wall on whatever is stored, so a
+    # stored "0" there would only unlock the audit switches (audit_off_is_host_only); it is
+    # saved as "1".
+    if (
+        config.IS_SERVER
+        or not config.loopback_bind()
+        or (published and settings.get("security_auth_required") == "1")
+    ):
+        security_auth_required = "1"
+    # #1318: clearing app_base_url removes the published signal the lock above reads, so a
+    # second save could then switch the wall off. While the wall is locked on a published
+    # install the page may change the URL but not clear it (the host CLI still can).
+    if (
+        not config.IS_SERVER
+        and published
+        and settings.get("security_auth_required") == "1"
+        and (config.APP_BASE_URL or "").strip()
+        and not app_base_url.strip()
+    ):
+        return RedirectResponse("/security?err=base_url_locked", status_code=303)
     updates = {
         "security_auth_required": security_auth_required,
         "audit_enabled": audit_enabled,

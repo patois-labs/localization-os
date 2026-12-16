@@ -532,7 +532,9 @@ def test_f_web_routes_persist_bound_scope():
 
         # UPDATE / MED-3: a bound-A caller saves settings on an EXISTING GLOBAL
         # connection, submitting customer_id=B. It must STAY GLOBAL (None) — never
-        # captured into A (nor B). This is the load-bearing MED-3 pin.
+        # captured into A (nor B). This is the load-bearing MED-3 pin. Since security
+        # run 2 (#913) a shared global connection is read-only
+        # for a bound caller altogether (#468 write ring): the save is a 403.
         glob = store.create("airtable", "web-global", {}, {})  # customer NULL
         assert glob.customer_id is None
         r = client.post(
@@ -540,7 +542,7 @@ def test_f_web_routes_persist_bound_scope():
             data={"name": "web-global", "customer_id": str(cust_b)},
             follow_redirects=False,
         )
-        assert r.status_code == 303, f"update POST should redirect ({r.status_code})"
+        assert r.status_code == 403, f"update POST on a global should be refused ({r.status_code})"
         assert _conn_customer(glob.id) is None, (
             "MED-3: a bound caller CAPTURED a shared GLOBAL connection on update "
             f"(customer_id now {_conn_customer(glob.id)!r}, must stay None/global)"

@@ -19,18 +19,60 @@ is returned unchanged.
 
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 
 _RUN = re.compile(r"\*+|_+")
 # Regions whose characters are never delimiters: code spans (matched by equal backtick
 # runs), autolinks / HTML tags, link and image destinations, inline-fidelity tokens.
+# #868: code spans are paired run by run (_protected), not by the backreference regex
+# `(`+)[\s\S]*?(?<!`)(?P=tick)(?!`)`, which tried every tick length at every start and was
+# cubic on a run of backticks (quality_part2._md_blank_code made the same change).
 _PROTECT = re.compile(
-    r"(?P<tick>`+)[\s\S]*?(?<!`)(?P=tick)(?!`)"
-    r"|<[^<>\s][^<>]*>"
+    r"<[^<>\s][^<>]*>"
     r"|\]\([^()\s]*(?:\s+\"[^\"]*\")?\)"
     r"|⟦/?[a-z]?\d+⟧"
 )
+_TICKS = re.compile(r"`+")
+
+
+def _protected(s: str) -> list[tuple[int, int]]:
+    """Spans of the protected regions of `s`, left to right: a code span (a run of N
+    backticks up to the next run of exactly N, CommonMark 6.1) or a _PROTECT match,
+    whichever starts first; nothing inside a chosen region starts another. Linear: the
+    backtick runs are paired through a per-length index and each _PROTECT search is
+    reused while it is still ahead of the scan."""
+    runs = [m.span() for m in _TICKS.finditer(s)] if "`" in s else []
+    by_len: dict[int, list[int]] = {}
+    for k, (a, b) in enumerate(runs):
+        by_len.setdefault(b - a, []).append(k)
+    out: list[tuple[int, int]] = []
+    pos, k = 0, 0
+    other: tuple[int, int] | None = None
+    other_from = -1  # where `other` was searched from (None there = no match after it)
+    while True:
+        while k < len(runs) and runs[k][0] < pos:
+            k += 1
+        code = None
+        while k < len(runs):
+            a, b = runs[k]
+            same = by_len[b - a]
+            j = bisect.bisect_right(same, k)
+            if j < len(same):
+                code = (a, runs[same[j]][1])
+                break
+            k += 1  # a run with no closer is text
+        if other_from < 0 or (other is not None and other[0] < pos):
+            m = _PROTECT.search(s, pos)
+            other, other_from = (m.span() if m else None), pos
+        if code is None and other is None:
+            return out
+        if other is None or (code is not None and code[0] < other[0]):
+            out.append(code)
+        else:
+            out.append(other)
+        pos = out[-1][1]
 
 
 def _ws(c: str) -> bool:
@@ -78,8 +120,8 @@ def _runs(s: str) -> list[tuple[int, int]]:
     """Delimiter runs of one or two marks outside protected regions, unescaped, and not
     an identifier underscore (``my_var``: ASCII letters or digits on both sides)."""
     masked = [False] * len(s)
-    for m in _PROTECT.finditer(s):
-        for i in range(m.start(), m.end()):
+    for a, b in _protected(s):
+        for i in range(a, b):
             masked[i] = True
     out = []
     for m in _RUN.finditer(s):
@@ -179,7 +221,8 @@ def fix_cjk_emphasis(src: str, new: str) -> str:
 # not linked at all). An explicit autolink ends where it says and works in any position.
 _BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+")
 _URL_TRAIL = "?!.,:*_~"
-_URL_RUN = re.compile(r"[^\s<]*")
+_URL_STOP = re.compile(r"[\s<]")  # where the run GFM keeps adding to a URL stops
+_NOT_TRAIL = re.compile(r"[^\s<?!.,:*_~]")  # a character of a run that _URL_TRAIL does not strip
 
 
 # Whole inline / reference links (text included): a URL used as link text is already a link
@@ -187,12 +230,17 @@ _URL_RUN = re.compile(r"[^\s<]*")
 _LINKS = re.compile(r"!?\[[^\[\]]*\](?:\([^()\s]*(?:\s+\"[^\"]*\")?\)|\[[^\[\]]*\])")
 
 
-def _masked_spans(s: str) -> list[tuple[int, int]]:
-    return [m.span() for m in _PROTECT.finditer(s)] + [m.span() for m in _LINKS.finditer(s)]
+def _masked_spans(s: str) -> bytearray:
+    """1 at each index inside a protected region or a whole link (#868: a lookup table, so
+    a check per URL is not a walk over every span)."""
+    mask = bytearray(len(s))
+    for x, y in _protected(s) + [m.span() for m in _LINKS.finditer(s)]:
+        mask[x:y] = b"\x01" * (y - x)
+    return mask
 
 
-def _inside(spans: list[tuple[int, int]], a: int) -> bool:
-    return any(x <= a < y for x, y in spans)
+def _inside(mask: bytearray, a: int) -> bool:
+    return 0 <= a < len(mask) and mask[a] == 1
 
 
 def _glued_before(s: str, a: int) -> bool:
@@ -241,27 +289,44 @@ def fix_cjk_autolinks(src: str, new: str, mdx: bool = False) -> str:
         return new
     spans = _masked_spans(new)
     edits = []
+    starts: list[int] = []  # #1087: the edits' starts and ends, sorted (they never overlap)
+    ends: list[int] = []
+
+    stops = [m.start() for m in _URL_STOP.finditer(new)]  # #1087: once, not a run per URL
+
+    def overlaps(a: int, b: int) -> bool:
+        k = bisect.bisect_left(starts, b)  # the edits that start before b
+        return k > 0 and ends[k - 1] > a
+
     for url in sorted(urls, key=len, reverse=True):
         start = 0
         while (a := new.find(url, start)) >= 0:
             b = a + len(url)
             start = b
-            if _inside(spans, a) or any(x < b and a < y for x, y, _ in edits):
+            if _inside(spans, a) or overlaps(a, b):
                 continue
-            run = _URL_RUN.match(new, b).group(0)  # what GFM would keep adding
-            if run and run[0].isascii() and run[0] not in _URL_TRAIL:
+            k = bisect.bisect_left(stops, b)
+            run_end = stops[k] if k < len(stops) else len(new)  # what GFM would keep adding
+            first = new[b] if b < run_end else ""
+            if first and first.isascii() and first not in _URL_TRAIL:
                 continue  # the translation's URL goes on (another path, a ")"): leave it
             glued_before = _glued_before(new, a)
-            glued_after = bool(run.rstrip(_URL_TRAIL))
+            glued_after = _NOT_TRAIL.search(new, b, run_end) is not None
             if glued_before or glued_after:
                 if url.startswith("www."):
                     # <www.x> is not an autolink (needs a scheme); GFM links www. to http://
                     edits.append((a, b, f"[{url}](http://{url})"))
                 else:
                     edits.append((a, b, f"[{url}]({url})" if mdx else f"<{url}>"))
-    for a, b, rep in sorted(edits, reverse=True):
-        new = new[:a] + rep + new[b:]
-    return new
+                k = bisect.bisect_left(starts, a)
+                starts.insert(k, a)
+                ends.insert(k, b)
+    out, pos = [], 0
+    for a, b, rep in sorted(edits):
+        out += [new[pos:a], rep]
+        pos = b
+    out.append(new[pos:])
+    return "".join(out)
 
 
 # #704: a line that starts with one of these is block markup in CommonMark (an ordered list

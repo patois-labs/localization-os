@@ -13,7 +13,6 @@ from lxml import etree
 
 from app.filters.base import Filter, ParseResult, legacy_read, note_new_read, register
 from app.filters.xml_resource_common import (
-    _LEX,
     ResourceRecord,
     Slot,
     Splicer,
@@ -549,14 +548,42 @@ class QtTsFilter(XmlResourceFilter):
 _BY_ROOT = {"resources": AndroidStringsFilter(), "properties": JavaXmlPropertiesFilter()}
 
 
+_DOCTYPE_START = re.compile(r"<!DOCTYPE\b")
+_ROOT_NAME = re.compile(r"[^\s/>!?]+")
+
+
 def root_name(text: str) -> str:
-    """Local name of the first element (skips the declaration, comments and DOCTYPE)."""
-    for m in _LEX.finditer(text):
-        if m.group(1):
-            return m.group(1).rsplit(":", 1)[-1]
-        if m.group(0).startswith("</"):
-            break
-    return ""
+    """Local name of the first element (skips the declaration, comments and DOCTYPE).
+
+    A linear walk from '<' to '<' (#854): the _LEX finditer this replaced rescanned to the
+    end of the file from every unterminated construct ('<!DOCTYPE a ' repeated, no '>').
+    An unterminated comment, CDATA, PI or DOCTYPE, or an end tag first, means the file is
+    not well-formed: "" sends it to the fallback filter, whose parse refuses it."""
+    pos = 0
+    while True:
+        i = text.find("<", pos)
+        if i < 0:
+            return ""
+        for opener, closer in (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")):
+            if text.startswith(opener, i):
+                j = text.find(closer, i + len(opener))
+                if j < 0:
+                    return ""
+                pos = j + len(closer)
+                break
+        else:
+            if _DOCTYPE_START.match(text, i):
+                j = text.find(">", i)
+                if j < 0:
+                    return ""
+                pos = j + 1
+            elif text.startswith("</", i):
+                return ""
+            else:
+                m = _ROOT_NAME.match(text, i + 1)
+                if m:
+                    return m.group(0).rsplit(":", 1)[-1]
+                pos = i + 1
 
 
 def _its_fallback():

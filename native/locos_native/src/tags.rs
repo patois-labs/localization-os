@@ -1,7 +1,7 @@
 //! quality_common.tag_damage_py and the segment / ai_tagging helpers it reads, over code points.
 //! Token order: Python sorts str by code point, which is slice order on u32 here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::text::{find_tokens, is_space, to_string, Tok, CLOSE, OPEN};
 
@@ -12,34 +12,58 @@ fn is_hex(c: u32) -> bool {
     matches!(c, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66)
 }
 
-fn contains(hay: &[u32], needle: &[u32]) -> bool {
-    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
-}
-
 /// True when `t` holds "TAG" (needed by any sentinel match).
 fn has_tag(t: &[u32]) -> bool {
     t.windows(3).any(|w| w == [0x54, 0x41, 0x47])
 }
 
+/// The index of the closing `_` when a `TAG[0-9a-fA-F]{6,}_` match starts at `i`.
+#[inline]
+fn sentinel_end(t: &[u32], i: usize) -> Option<usize> {
+    let n = t.len();
+    if i + 3 > n || t[i..i + 3] != [0x54, 0x41, 0x47] {
+        return None;
+    }
+    let mut j = i + 3;
+    while j < n && is_hex(t[j]) {
+        j += 1;
+    }
+    (j - (i + 3) >= 6 && j < n && t[j] == 0x5F).then_some(j)
+}
+
 /// ai_tagging.has_residual_sentinel(text, source): a `TAG[0-9a-fA-F]{6,}_` match of `text`
 /// that is not a substring of `source` (finditer: non-overlapping; greedy hex then `_`, so no
 /// backtracking choice).
+///
+/// Security (#1251): the substring test used to be a naive window scan
+/// of `source` per target match, quadratic on 10,000 sentinels against a 100,000-character
+/// source (about 6 s under the GIL). A match `TAG<hex>_` occurs in `source` exactly when some
+/// `TAG` of `source` is followed by that same maximal hex run and `_` (`_`, `T` and `G` are not
+/// hex), so every such source match goes into a set once and each target match is one lookup.
 fn has_residual_sentinel(text: &[u32], source: &[u32]) -> bool {
     let n = text.len();
+    let mut in_source: Option<HashSet<&[u32]>> = None;
     let mut i = 0;
     while i + 3 <= n {
-        if text[i..i + 3] == [0x54, 0x41, 0x47] {
-            let mut j = i + 3;
-            while j < n && is_hex(text[j]) {
-                j += 1;
-            }
-            if j - (i + 3) >= 6 && j < n && text[j] == 0x5F {
-                if !contains(source, &text[i..=j]) {
-                    return true;
+        if let Some(j) = sentinel_end(text, i) {
+            let set = in_source.get_or_insert_with(|| {
+                let mut s = HashSet::new();
+                let mut k = 0;
+                while k + 3 <= source.len() {
+                    if let Some(e) = sentinel_end(source, k) {
+                        s.insert(&source[k..=e]);
+                        k = e + 1;
+                    } else {
+                        k += 1;
+                    }
                 }
-                i = j + 1;
-                continue;
+                s
+            });
+            if !set.contains(&text[i..=j]) {
+                return true;
             }
+            i = j + 1;
+            continue;
         }
         i += 1;
     }

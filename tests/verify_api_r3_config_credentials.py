@@ -337,7 +337,14 @@ def test_endpoint_url_read_redacted(d, api):
     settings.invalidate_cache()
     _remote_admin(True)
     admin = _h(d["keys"]["admin_scope"])
+    # Security run 2: under multi-org the host's endpoint configuration is not listed at all.
     r = api.get("/api/admin/config", headers=admin)
+    _is(r, 200, "config read (multi-org)")
+    assert SECRET not in r.text and "collector.internal" not in r.text, r.text[:300]
+    assert "otel_endpoint" not in r.json()["settings"]
+    settings.set_many({"multi_org_enabled": "0"})
+    r = api.get("/api/admin/config", headers=admin)
+    settings.set_many({"multi_org_enabled": "1"})
     _is(r, 200, "config read")
     assert SECRET not in r.text, "an endpoint URL LEAKED its embedded credential"
     got = r.json()["settings"]
@@ -447,10 +454,13 @@ def test_secret_write_only(d, api):
     # #426 (merged 2026-10-05): the mail transport serves every org, so under multi-org
     # (this world) smtp_password is a host-only key: the org admin's write is a 403 that
     # stores nothing and never echoes the value. The write-only proof below then runs on a
-    # single-org install, the same shape as [5]'s OIDC migration.
+    # single-org install, the same shape as [5]'s OIDC migration. Security run 4 (#1236):
+    # smtp_password is host-only now (400 LOCAL-ONLY), so the write-only proof runs on the
+    # Airtable OAuth client secret, the remaining /api-writable config secret.
     before = settings.read_secret_setting("smtp_password")
     r = api.post("/api/admin/config", headers=admin, json={"settings": {"smtp_password": SECRET}})
-    _is(r, 403, "config secret set under multi-org")
+    _is(r, 400, "config secret set under multi-org")
+    assert "LOCAL-ONLY" in r.json()["error"], r.text
     assert "smtp_password" in r.json()["error"], r.text
     assert SECRET not in r.text, "a refused config secret leaked into the response"
     assert settings.read_secret_setting("smtp_password") == before, "a refused secret was stored"
@@ -458,22 +468,34 @@ def test_secret_write_only(d, api):
     settings.set_many({"multi_org_enabled": "0"})
     try:
         r = api.post(
-            "/api/admin/config", headers=admin, json={"settings": {"smtp_password": SECRET}}
+            "/api/admin/config",
+            headers=admin,
+            json={"settings": {"oauth_airtable_client_secret": SECRET}},
         )
     finally:
         settings.set_many({"multi_org_enabled": "1"})
     _is(r, 200, "config secret set")
     assert SECRET not in r.text, "a config secret leaked into the response"
-    assert r.json()["settings"]["smtp_password"] == "(set)", r.text
-    assert settings.read_secret_setting("smtp_password") == SECRET
-    assert settings.get("smtp_password") != SECRET, "the secret is stored in cleartext"
+    assert r.json()["settings"]["oauth_airtable_client_secret"] == "(set)", r.text
+    assert settings.read_secret_setting("oauth_airtable_client_secret") == SECRET
+    assert settings.get("oauth_airtable_client_secret") != SECRET, (
+        "the secret is stored in cleartext"
+    )
     # masked read.
     got = api.get("/api/admin/config", headers=admin)
-    assert got.json()["settings"]["smtp_password"] == "(set)", got.text
+    assert got.json()["settings"]["oauth_airtable_client_secret"] == "(set)", got.text
     assert SECRET not in got.text, "a config secret leaked into the masked read"
     # provider key -> last4 only, never the key.
     PKEY = "sk-ant-provider-key-abc9999"
+    # #830: the shared provider key is install-wide, so under multi-org it is host-only.
     r = api.post("/api/admin/providers/claude/key", headers=admin, json={"key": PKEY})
+    _is(r, 403, "provider key set under multi-org")
+    assert PKEY not in r.text
+    settings.set_many({"multi_org_enabled": "0"})
+    try:
+        r = api.post("/api/admin/providers/claude/key", headers=admin, json={"key": PKEY})
+    finally:
+        settings.set_many({"multi_org_enabled": "1"})
     _is(r, 200, "provider key set")
     assert PKEY not in r.text and r.json()["last4"] == "9999", r.text
     show = api.get("/api/admin/providers/claude/key", headers=admin)
@@ -500,33 +522,48 @@ def test_secret_write_only(d, api):
 def test_plaintext_migration(d, api):
     _remote_admin(True)
     admin = _h(d["keys"]["admin_scope"])
-    # Simulate a PRE-R3 install: a plaintext sso_client_secret Setting row.
-    settings.set_many({"sso_client_secret": "legacy-plaintext-secret-1"})
+    # Simulate a PRE-R3 install: a plaintext smtp_password Setting row. (Security run 3,
+    # #1158: sso_client_secret is host-only now; run 4, #1236: so is smtp_password, so the
+    # /api migration runs on the Airtable OAuth client secret over /api/admin/config.)
+    settings.set_many({"oauth_airtable_client_secret": "legacy-plaintext-secret-1"})
     settings.invalidate_cache()
     # read_secret_setting is legacy-safe: it returns the plaintext until it is migrated.
-    assert settings.read_secret_setting("sso_client_secret") == "legacy-plaintext-secret-1"
-    assert settings.get("sso_client_secret") == "legacy-plaintext-secret-1"  # still plaintext
-    # An R3 write MIGRATES it to Fernet ciphertext. The OIDC keys are security-sensitive
-    # (#280: confirm) and install-wide (#281: host-only under multi-org), so this runs on a
-    # single-org install with confirm.
+    assert (
+        settings.read_secret_setting("oauth_airtable_client_secret") == "legacy-plaintext-secret-1"
+    )
+    assert (
+        settings.get("oauth_airtable_client_secret") == "legacy-plaintext-secret-1"
+    )  # still plaintext
+    # An R3 write MIGRATES it to Fernet ciphertext. Install-wide (#281: host-only under
+    # multi-org), so this runs on a single-org install with confirm.
     settings.set_many({"multi_org_enabled": "0"})
     try:
-        r = api.post(
+        refused = api.post(
             "/api/admin/oidc",
             headers=admin,
             json={OIDC_CRED_FIELD: ROTATED_OIDC_VALUE, "confirm": ["sso_client_secret"]},
         )
+        r = api.post(
+            "/api/admin/config",
+            headers=admin,
+            json={
+                "settings": {"oauth_airtable_client_secret": ROTATED_OIDC_VALUE},
+                "confirm": True,
+            },
+        )
     finally:
         settings.set_many({"multi_org_enabled": "1"})
-    _is(r, 200, "oidc secret migrate")
-    assert "rotated-secret-2" not in r.text, "the rotated OIDC secret leaked"
-    raw = settings.get("sso_client_secret")
+    _is(refused, 400, "oidc client secret is host-only")
+    assert "LOCAL-ONLY" in refused.text and "rotated-secret-2" not in refused.text
+    _is(r, 200, "config secret migrate")
+    assert "rotated-secret-2" not in r.text, "the rotated secret leaked"
+    raw = settings.get("oauth_airtable_client_secret")
     assert raw != "rotated-secret-2" and raw.startswith("gAAAA"), (
         f"the migrated secret is not Fernet ciphertext: {raw[:12]!r}"
     )
-    assert settings.read_secret_setting("sso_client_secret") == "rotated-secret-2"
+    assert settings.read_secret_setting("oauth_airtable_client_secret") == "rotated-secret-2"
     print(
-        "  [5] plaintext migration: a legacy plaintext sso_client_secret reads "
+        "  [5] plaintext migration: a legacy plaintext config secret reads "
         "correctly, and the first R3 write encrypts it to Fernet ciphertext in place"
     )
 
@@ -688,24 +725,36 @@ def test_engine_egress_door_on_the_api_write_surface(d, api):
     )
     _is(r, 400, "#144: /api engine create with a denied base_url")
     body = r.json()
-    assert body.get("ok") is False and "169.254.0.0/16" in body.get("error", ""), (
-        f"#144: the /api refusal must carry the door's own text, got {r.text[:300]}"
+    # #1285 (security run 4): under multi-org an org admin gets one fixed refusal with no
+    # resolver or address detail; the door's own text is checked with multi-org off below.
+    assert body.get("ok") is False and body.get("error") == engines.TENANT_TARGET_REFUSED, (
+        f"#144/#1285: the tenant /api refusal must be the fixed text, got {r.text[:300]}"
     )
     assert engines.get_by_name("ApiBad") is None, "#144: the /api create must write no row"
 
-    ok = api.post(
-        "/api/admin/engines",
-        headers=admin,
-        json={"name": "ApiOk", "kind": "local", "base_url": "http://127.0.0.1:1234", "model": "m"},
-    )
-    _is(ok, 200, "#144: a legitimate local target still creates over /api")
-    eid = ok.json()["engine"]["id"]
-    r2 = api.post(f"/api/admin/engines/{eid}/update", headers=admin, json={"base_url": denied})
-    _is(r2, 400, "#144: /api engine update with a denied base_url")
-    assert engines.get_profile(eid).base_url == "http://127.0.0.1:1234", (
-        "#144: a refused /api update must leave the row untouched"
-    )
-    api.post(f"/api/admin/engines/{eid}/delete", headers=admin, json={})
+    # #817: under multi-org an org admin's engine target gets the public egress policy, so a
+    # loopback target is refused over /api (the host CLI keeps the local-engine policy).
+    body = {"name": "ApiOk", "kind": "local", "base_url": "http://127.0.0.1:1234", "model": "m"}
+    r = api.post("/api/admin/engines", headers=admin, json=body)
+    _is(r, 400, "#817: a loopback target from an org admin under multi-org")
+    assert r.json().get("error") == engines.TENANT_TARGET_REFUSED, r.text[:300]  # #1285
+    assert engines.get_by_name("ApiOk") is None, "#817: the refused create must write no row"
+    settings.set_many({"multi_org_enabled": "0"})
+    try:
+        ok = api.post("/api/admin/engines", headers=admin, json=body)
+        _is(ok, 200, "#144: a legitimate local target still creates over /api")
+        eid = ok.json()["engine"]["id"]
+        r2 = api.post(f"/api/admin/engines/{eid}/update", headers=admin, json={"base_url": denied})
+        _is(r2, 400, "#144: /api engine update with a denied base_url")
+        assert "169.254.0.0/16" in r2.json().get("error", ""), (
+            f"#144: the /api refusal must carry the door's own text, got {r2.text[:300]}"
+        )
+        assert engines.get_profile(eid).base_url == "http://127.0.0.1:1234", (
+            "#144: a refused /api update must leave the row untouched"
+        )
+        api.post(f"/api/admin/engines/{eid}/delete", headers=admin, json={})
+    finally:
+        settings.set_many({"multi_org_enabled": "1"})
     print("  [9] #144: /api engine create/update refuse an egress-denied base_url (clean 400)")
 
 

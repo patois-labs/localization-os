@@ -660,7 +660,8 @@ def main() -> None:
         ca = TestClient(app)
 
         # API (surface 2): POST /api/admin/ldap — the endpoint named for this job.
-        # #280: every LDAP key is security-sensitive, so the body confirms it.
+        # Security run 3 (#1068): every LDAP key is host-only now, so both /api doors
+        # refuse it LOCAL-ONLY before the ldap3 check is reached; still a 400, never a 500.
         r = ca.post(
             "/api/admin/ldap",
             headers=hdr,
@@ -671,9 +672,9 @@ def main() -> None:
             r.status_code,
             r.text[:200],
         )
-        assert r.json().get("ok") is False and _HINT in r.json().get("error", ""), r.text
+        assert r.json().get("ok") is False and "LOCAL-ONLY" in r.json().get("error", ""), r.text
         assert settings.get("ldap_enabled") == "0", "/api/admin/ldap refusal must write nothing"
-        print("  LOW-1 api: POST /api/admin/ldap (LDAP on, no ldap3) -> 400 with the message")
+        print("  LOW-1 api: POST /api/admin/ldap (LDAP on) -> 400 LOCAL-ONLY (host-only key)")
 
         # API (surface 3): POST /api/admin/config — the generic settings door.
         r = ca.post(
@@ -682,9 +683,9 @@ def main() -> None:
             json={"settings": {"ldap_enabled": "1"}, "confirm": ["ldap_enabled"]},
         )
         assert r.status_code == 400, ("/api/admin/config must be 400", r.status_code, r.text[:200])
-        assert r.json().get("ok") is False and _HINT in r.json().get("error", ""), r.text
+        assert r.json().get("ok") is False and "LOCAL-ONLY" in r.json().get("error", ""), r.text
         assert settings.get("ldap_enabled") == "0", "/api/admin/config refusal must write nothing"
-        print("  LOW-1 api: POST /api/admin/config (LDAP on, no ldap3) -> 400 with the message")
+        print("  LOW-1 api: POST /api/admin/config (LDAP on) -> 400 LOCAL-ONLY (host-only key)")
     finally:
         ldap_auth.require_installed = orig_req
         settings.set_many({"remote_admin_enabled": "0", "ldap_enabled": "0"})

@@ -651,8 +651,31 @@ class HhkFilter(HhcFilter):
 # Project file (.hhp)
 # ---------------------------------------------------------------------------------------------
 _SECTION = re.compile(r"\A\s*\[([^\]]*)\]\s*\Z")
-_KEYVAL = re.compile(r"\A(\s*)([^=\r\n]+?)(\s*=[ \t]*)(.*?)([ \t]*)\Z")
-_WINDOW = re.compile(r'\A(\s*[^=\r\n]+?\s*=\s*")([^"\r\n]*)(")')
+# #853: key=value lines split at the first '=' in linear time. The earlier regexes
+# (`\A(\s*)([^=\r\n]+?)(\s*=...` and its [WINDOWS] twin) had three overlapping blank
+# quantifiers and backtracked cubically on one long line of blanks with no '='.
+_WINDOW_VALUE = re.compile(r'\s*"([^"\r\n]*)"')
+
+
+def _keyval(body: str) -> tuple[str, int, int] | None:
+    """(key, value start, value end) of `key = value`, the value without the blanks around
+    it; None when the line has no '=' or nothing before it."""
+    eq = body.find("=")
+    if eq < 1:
+        return None
+    vs = eq + 1
+    while vs < len(body) and body[vs] in " \t":
+        vs += 1
+    return body[:eq].strip(), vs, max(vs, len(body.rstrip(" \t")))
+
+
+def _window_caption(body: str) -> tuple[int, int] | None:
+    """(start, end) of the quoted caption of a [WINDOWS] `name="caption",...` line."""
+    eq = body.find("=")
+    if eq < 1:
+        return None
+    m = _WINDOW_VALUE.match(body, eq + 1)
+    return (m.start(1), m.end(1)) if m else None
 
 
 def _walk_hhp(text: str):
@@ -672,20 +695,21 @@ def _walk_hhp(text: str):
         if body.lstrip().startswith(";"):
             continue
         if section == "OPTIONS":
-            km = _KEYVAL.match(body)
-            if not km:
+            kv = _keyval(body)
+            if not kv:
                 continue
-            key = km.group(2).strip().lower()
-            vs, ve = start + km.start(4), start + km.end(4)
-            if key == "title" and _translatable(km.group(4)):
-                units.append(_Span(vs, ve, km.group(4), "title", "raw"))
+            key, vs, ve = kv[0].lower(), kv[1], kv[2]
+            value = body[vs:ve]
+            if key == "title" and _translatable(value):
+                units.append(_Span(start + vs, start + ve, value, "title", "raw"))
                 check_segment_cap(len(units))
             elif key == "language":
-                lang = _Span(vs, ve, km.group(4), "language", "raw")
+                lang = _Span(start + vs, start + ve, value, "language", "raw")
         elif section == "WINDOWS":
-            wm = _WINDOW.match(body)
-            if wm and _translatable(wm.group(2)):
-                units.append(_Span(start + wm.start(2), start + wm.end(2), wm.group(2), "w", '"'))
+            wc = _window_caption(body)
+            if wc and _translatable(body[wc[0] : wc[1]]):
+                cap = body[wc[0] : wc[1]]
+                units.append(_Span(start + wc[0], start + wc[1], cap, "w", '"'))
                 check_segment_cap(len(units))
     return units, lang
 

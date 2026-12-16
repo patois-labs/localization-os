@@ -201,13 +201,14 @@ def test_delete_semantics_match_best_effort_contract():
 def test_encrypt_uploads_setting_honored_end_to_end():
     store = blobstore.get()
 
-    # encrypt ON: on-disk bytes carry the _MAGIC marker; get() returns plaintext.
+    # encrypt ON: on-disk bytes carry the key-bound _MAGIC2 marker (#1142: the port passes the
+    # blob key); get() returns plaintext.
     settings.set_many({"encrypt_uploads": "1"})
     enc_key = "9003.txt"
     store.put(enc_key, b"secret-bytes")
     raw = (config.UPLOADS_DIR / enc_key).read_bytes()
-    assert raw.startswith(storage._MAGIC), (
-        "encrypt_uploads=1 must write the _MAGIC-prefixed ciphertext through the port"
+    assert raw.startswith(storage._MAGIC2), (
+        "encrypt_uploads=1 must write the _MAGIC2-prefixed (key-bound) ciphertext through the port"
     )
     assert b"secret-bytes" not in raw, "the plaintext must not appear on disk when encrypted"
     assert store.get(enc_key) == b"secret-bytes", "get() must decrypt transparently"

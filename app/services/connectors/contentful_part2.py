@@ -11,6 +11,7 @@ from urllib.parse import quote
 import httpx
 
 from app.filters import contentful_rich_text as rich_text
+from app.filters.base import InputLimitError
 from app.services.connectors.base import (
     Connector,
     ConnectorError,
@@ -550,7 +551,11 @@ class ContentfulConnector(Connector, ConnectorPlugin):
             if not ok:
                 skipped[fid] = reason
                 continue
-            val = _source_value(fid)
+            try:
+                val = _source_value(fid)
+            except InputLimitError as exc:  # #1026: a Rich Text value nested too deep
+                skipped[fid] = str(exc)
+                continue
             if val is None:
                 skipped[fid] = "no non-empty source-locale text on this entry"
                 continue

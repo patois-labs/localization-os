@@ -1175,14 +1175,19 @@ def _stash(out: dict, name: str, value) -> None:
 
 
 def _build_payload(prep, loc, seg0_target, mapping):
-    """Only translated text. A held title or body field is OMITTED (never the source)."""
+    """Only translated text. A held title or body field is OMITTED (never the source).
+    #1048: as the REST connectors (#938), markup a target adds beyond its source value, and a
+    script link a markdown value lacks, is written as text: the CMS renders these fields."""
+    from app.filters.md_safety import inert_field
+
     out: dict = {}
+    src = {u.p_index: u.text for u in prep.body_units}
     tf = prep.extra["title_field"]
     if tf is not None and seg0_target is not None:
-        _stash(out, tf, seg0_target)
+        _stash(out, tf, inert_field(prep.title_text, seg0_target, True))
     for name in prep.extra["body_names"]:
         if name in mapping:
-            _stash(out, name, mapping[name])
+            _stash(out, name, inert_field(src.get(name, ""), mapping[name], True))
     return out
 
 

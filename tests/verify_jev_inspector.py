@@ -1132,14 +1132,21 @@ def test_scoping():
         s.add(b)
         s.commit()
         oa, ob = a.id, b.id
+    # #817: under multi-org an org-owned judge dials under the public egress policy, so each
+    # org's judge sits on a private LAN address the host allowlists (the transport is mocked).
     a_judge = engines.create_profile(
-        "A SemIf", "jev_local", base_url="http://127.0.0.1:8091", org_id=oa
+        "A SemIf", "jev_local", base_url="http://10.91.0.1:8091", org_id=oa
     )
     b_judge = engines.create_profile(
-        "B SemIf", "jev_local", base_url="http://127.0.0.1:8092", api_key=LOCAL_KEY, org_id=ob
+        "B SemIf", "jev_local", base_url="http://10.92.0.1:8092", api_key=LOCAL_KEY, org_id=ob
     )
     settings.set_many(
-        {"security_auth_required": "1", "multi_org_enabled": "1", "remote_admin_enabled": "1"}
+        {
+            "security_auth_required": "1",
+            "multi_org_enabled": "1",
+            "remote_admin_enabled": "1",
+            "egress_private_allowlist": "10.91.0.1/32,10.92.0.1/32",
+        }
     )
     settings.invalidate_cache()
     try:
@@ -1222,7 +1229,12 @@ def test_scoping():
         check(r.status_code == 403, f"[8] a linguist cannot import the env key: {r.status_code}")
     finally:
         settings.set_many(
-            {"security_auth_required": "0", "multi_org_enabled": "0", "remote_admin_enabled": "0"}
+            {
+                "security_auth_required": "0",
+                "multi_org_enabled": "0",
+                "remote_admin_enabled": "0",
+                "egress_private_allowlist": "",
+            }
         )
         settings.invalidate_cache()
     print("[8] org scoping + admin-only OK")

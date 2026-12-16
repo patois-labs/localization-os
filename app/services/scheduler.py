@@ -68,6 +68,32 @@ PRESETS = [(15, "Every 15 minutes"), (60, "Hourly"), (360, "Every 6 hours"), (14
 
 _started = False
 _start_lock = threading.Lock()
+_VENDOR_SWEEP_LOCKS = {kind: threading.Lock() for kind in ("poll", "retry")}
+
+
+def _vendor_sweep_async(kind, now):
+    """#1602: one bounded worker per sweep, never network work on the tick thread."""
+    lock = _VENDOR_SWEEP_LOCKS[kind]
+    if not lock.acquire(blocking=False):
+        return False
+
+    def run():
+        try:
+            from app.services import vendor_dispatch, vendor_return
+
+            with Session(engine) as session:
+                if kind == "poll":
+                    vendor_return.poll_due_legs(session, now=now, actor="scheduler", resume="async")
+                else:
+                    vendor_dispatch.retry_due_legs(session, now=now, actor="scheduler")
+        except Exception:
+            log.exception("Vendor %s sweep crashed", kind)
+        finally:
+            lock.release()
+
+    threading.Thread(target=run, daemon=True, name=f"vendor-{kind}").start()
+    return True
+
 
 # One active pass across direct, daemon and manual callers. The admission lock
 # protects only the active flag, never sessions, dispatch or audit writes.
@@ -151,6 +177,7 @@ def set_schedule(cid: int, minutes: int, actor: str = "") -> None:
             cid,
             {
                 "sync_every_minutes": minutes,
+                "sync_actor": actor or conn.created_by,
                 "sync_next_at": (datetime.utcnow() + timedelta(minutes=minutes)).isoformat(
                     timespec="seconds"
                 ),
@@ -306,11 +333,7 @@ def tick(now: datetime | None = None) -> list[int] | None:
         # cannot hammer a vendor, with a short per-poll timeout so a hung vendor can't wedge the
         # single scheduler thread. Resumes async — the scheduler thread never executes inline.
         try:
-            from app.db import engine as _eng
-            from app.services import vendor_return
-
-            with Session(_eng) as _s:
-                vendor_return.poll_due_legs(_s, now=now, actor="scheduler", resume="async")
+            _vendor_sweep_async("poll", now)
         except Exception:
             log.exception("Vendor-return poll sweep crashed")
         # Wave C (interop R5): the DEAD-LETTER/BACKOFF retry sweep for parked RETRY_WAIT legs
@@ -321,11 +344,7 @@ def tick(now: datetime | None = None) -> list[int] | None:
         # backoff (RETRY_BACKOFF_SCHEDULE) bounds the attempts; exhaustion dead-letters + escalates
         # to a human (decision 3 — never a hard-fail on vendor unreachability).
         try:
-            from app.db import engine as _eng
-            from app.services import vendor_dispatch
-
-            with Session(_eng) as _s:
-                vendor_dispatch.retry_due_legs(_s, now=now, actor="scheduler")
+            _vendor_sweep_async("retry", now)
         except Exception:
             log.exception("Vendor-dispatch retry sweep crashed")
     # Project notifications (Part B): the delivery RETRY sweep is outbound egress, so like the

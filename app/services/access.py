@@ -74,8 +74,19 @@ def install_wide_security_refused(keys) -> list[str]:
     STRICT NO-OP with the gate off (every install today): multi_org_active() is False."""
     if not multi_org_active():
         return []
-    guarded = settings.security_setting_keys()
-    return sorted(k for k in keys if k in guarded)
+    # #830: every install-wide key (not only the security groups), so a new DEFAULTS key
+    # can never ship writable by one org for every org.
+    return sorted(k for k in keys if settings.is_install_wide_key(k))
+
+
+#: Security run 2: under multi-org the install's identity and mail configuration (LDAP, OIDC,
+#: SMTP, OAuth apps, trusted networks) and the all-org audit count are host configuration, so
+#: an org admin may not read them either (writes were already refused, #281). Shared wording
+#: for the web Security page and the /api status reads.
+INSTALL_CONFIG_HOST_ONLY = (
+    "This install-wide configuration applies to every organization, so under multi-org it is "
+    "a host-operator view. Use the CLI on the host: `config get <key>`."
+)
 
 
 def engine_profile_permitted(profile_org_id, mission_org_id) -> bool:
@@ -316,6 +327,28 @@ def org_id_clause(col, org_id):
 
         return or_(col == org_id, col.is_(None))
     return col == org_id
+
+
+def org_match_mode(org_id):
+    """org_id_clause's rule as a statement SHAPE, for the prebuilt statements that bind
+    the org as a parameter (db.prebuilt caches one statement per shape): None = no org
+    filter, "eq" = `col == :org`, "eq_or_null" = `col == :org OR col IS NULL` (the
+    default org off-gate, where a NULL-org row normalizes to it). Takes the value AFTER
+    org_scope_blocked / org_scope_value, as the callers already compute it."""
+    if org_id is None:
+        return None
+    if not multi_org_active() and org_id == _install_default_org_id():
+        return "eq_or_null"
+    return "eq"
+
+
+def org_bind_clause(col, mode, name="org_id"):
+    """The clause for an org_match_mode() shape, with the org bound as `name`."""
+    import sqlalchemy as sa
+
+    if mode == "eq_or_null":
+        return sa.or_(col == sa.bindparam(name), col.is_(None))
+    return col == sa.bindparam(name)
 
 
 def cross_project_scope_allows(target, source) -> bool:
@@ -665,6 +698,24 @@ def list_members(session, project_id: int):
     )
 
 
+def account_predates(user, row) -> bool:
+    """#1453/#1578: a reused email does not own records made by its earlier holder."""
+    if user is None or row is None:
+        return False
+    born = getattr(user, "created_at", None)
+    made = getattr(row, "created_at", getattr(row, "started_at", None))
+    return born is None or made is None or born <= made
+
+
+def owns_job(user, job) -> bool:
+    return (
+        user is not None
+        and job is not None
+        and job.created_by == getattr(user, "email", None)
+        and account_predates(user, job)
+    )
+
+
 def add_member(session, project_id: int, email: str, added_by: str = ""):
     """Grant a user visibility into a project. Idempotent. Returns (ok, msg).
 
@@ -677,6 +728,17 @@ def add_member(session, project_id: int, email: str, added_by: str = ""):
     if not email:
         return False, "Email is required."
     user = session.exec(select(User).where(User.email == email)).first()
+    project = session.get(Project, project_id)
+    # #1565: foreign-customer and inactive accounts answer exactly like unknown emails.
+    if user is not None and (
+        not user.active
+        or (
+            project is not None
+            and project.customer_id is not None
+            and user.customer_id not in (None, project.customer_id)
+        )
+    ):
+        user = None
     if user is not None and multi_org_active():
         project = session.get(Project, project_id)
         if project is None or project.org_id is None or user.org_id != project.org_id:
@@ -926,8 +988,43 @@ def delete_org(session, org_id: int, *, caller_org_id: int | None = None) -> Org
     if blockers:
         raise _not_empty(blockers)
     name, oid, active = org.name, org.id, org.active
+    from datetime import datetime as _dt
+
     from sqlalchemy.exc import IntegrityError
 
+    from app.models import Invite
+
+    # A pending invitation names its org by a bare id (no FK). Revoke them with the org, in
+    # the same transaction: SQLite reuses the deleted id, so a live token would otherwise
+    # grant its role in whichever new org takes this id next.
+    for inv in session.exec(
+        select(Invite).where(
+            Invite.org_id == org_id,
+            Invite.accepted == False,  # noqa: E712
+            Invite.revoked_at.is_(None),
+        )
+    ).all():
+        inv.revoked_at = _dt.utcnow()
+        session.add(inv)
+    # The org's LLM Ledger envelopes (TapAction.org_id is a bare id, no FK) go with it, with
+    # their runs; their raw capture files are removed after the commit. Left behind they
+    # would be listed, with full prompt and response bodies, to the next org given this id.
+    from sqlalchemy import delete as _sa_delete
+
+    from app.models import TapAction, TapRun
+
+    tap_ids = list(session.exec(select(TapAction.id).where(TapAction.org_id == org_id)).all())
+    if tap_ids:
+        session.exec(_sa_delete(TapRun).where(TapRun.action_id.in_(tap_ids)))
+        session.exec(_sa_delete(TapAction).where(TapAction.id.in_(tap_ids)))
+    # #1096: the org's stamped Job rows (Job.org_id is a bare id, no FK) go with it too, with
+    # their queue rows; the next org given this id would list them on /jobs and /api/jobs.
+    from app.models import Job, JobQueue
+
+    job_ids = list(session.exec(select(Job.id).where(Job.org_id == org_id)).all())
+    if job_ids:
+        session.exec(_sa_delete(JobQueue).where(JobQueue.job_id.in_(job_ids)))
+        session.exec(_sa_delete(Job).where(Job.id.in_(job_ids)))
     try:
         session.delete(org)
         session.commit()
@@ -939,6 +1036,21 @@ def delete_org(session, org_id: int, *, caller_org_id: int | None = None) -> Org
         session.rollback()
         blockers = _org_stamped_counts(session, org_id) or [("row", 1)]
         raise _not_empty(blockers) from e
+    if tap_ids:
+        from app.services import prompt_tap
+
+        for aid in tap_ids:
+            try:
+                if prompt_tap.is_action_id(aid):
+                    path = prompt_tap._action_path(aid)
+                    if path.is_file() and not path.is_symlink():
+                        path.unlink()
+            except OSError:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "org delete: could not remove ledger capture %s", aid, exc_info=True
+                )
     detached = Organization(id=oid, name=name, active=active)
     return detached
 
@@ -967,6 +1079,7 @@ def move_user_to_org(session, user_id: int, org_id: int):
     if org is None:
         raise ValueError(f"No such organization: {org_id}")
     old_org_id = user.org_id
+    scim_prefixes = []
     # #467: a customer binding names a customer in ONE org. Moving the account to another
     # org would leave it bound to the old org's customer (and clearing the binding here
     # would silently widen a customer account to the whole new org), so the move is refused
@@ -983,8 +1096,60 @@ def move_user_to_org(session, user_id: int, org_id: int):
             f"{user.email} is the last active administrator of organization "
             f"#{old_org_id}; make another account an administrator there first."
         )
+    if old_org_id is not None and old_org_id != org_id:
+        # #1079 #1168: a job row with no org stamp (made before job.org_id existed, or by an
+        # insert site that did not stamp it) resolves through its creator's CURRENT org.
+        # Pin the user's unstamped jobs to the org they were made in before the move.
+        from sqlalchemy import update as _update
+
+        from app.models import Job
+
+        # #1566: the same born-before-record rule as job attribution and erasure.
+        for job in session.exec(
+            select(Job).where(Job.org_id.is_(None), Job.created_by == user.email)
+        ).all():
+            if account_predates(user, job):
+                job.org_id = old_org_id
+                session.add(job)
+        # #1305: the user's pending invitations into the old org are revoked with the move,
+        # so a former admin cannot mint a new account there (a later scoped erase in the new
+        # org would not reach these rows either).
+        from datetime import datetime as _dt
+
+        from app.models import Invite
+
+        session.exec(
+            _update(Invite)
+            .where(
+                Invite.created_by == user.email,
+                Invite.org_id == old_org_id,
+                Invite.accepted == False,  # noqa: E712
+                Invite.revoked_at.is_(None),
+            )
+            .values(revoked_at=_dt.utcnow())
+        )
+    if old_org_id != org_id:
+        # #1530: an IdP credential must never follow its owner into another directory.
+        from app.models import ApiKey
+
+        scim_prefixes = security.scim_token_prefixes(session, user_id)
+        for key in session.exec(select(ApiKey).where(ApiKey.user_id == user_id)).all():
+            if key.active and security.is_scim_key(key):
+                key.active = False
+                session.add(key)
     user.org_id = org_id
     session.add(user)
     session.commit()
     session.refresh(user)
+    for prefix in scim_prefixes:
+        from app.services import audit
+
+        audit.log(
+            actor="operator",
+            action="scim.token_revoked",
+            target=user.email,
+            detail=f"SCIM token {prefix} revoked on organization move. "
+            + security.SCIM_SYNC_STOPS_WARNING,
+            force=True,
+        )
     return user, old_org_id

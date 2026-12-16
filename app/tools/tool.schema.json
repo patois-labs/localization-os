@@ -1,0 +1,53 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://localizationos.com/schemas/tool.schema.json",
+ "title": "Localization OS JSON tool file (app/tools/<name>.tool.json)",
+ "description": "A tool that makes ONE request to this install's own /api routes, declared without Python. Enforced field by field by app/tools/json_tools.py (which is the authority; this schema documents it for editors). Phase 1: read and write tiers only.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": ["name", "family", "summary", "tier", "scope", "input_schema", "binding"],
+ "properties": {
+  "$schema": {"type": "string"},
+  "name": {
+   "type": "string",
+   "pattern": "^[a-z][a-z0-9_]{0,63}$",
+   "description": "The tool name; the file must be named <name>.tool.json."
+  },
+  "family": {"type": "string", "description": "One of registry.py FAMILIES."},
+  "summary": {"type": "string", "maxLength": 320, "description": "What the model sees."},
+  "guidance": {"type": "string", "description": "When to use it, when not, what to call next."},
+  "tier": {"enum": ["read", "write"], "description": "Spend and destructive tools are Python only."},
+  "scope": {"type": "string", "description": "One of registry.py SCOPES: the grant the route needs."},
+  "feature_gate": {"type": ["string", "null"], "description": "A settings key that switches the tool off."},
+  "pins": {"type": "array", "items": {"type": "string"}, "description": "Substrings the summary must keep."},
+  "title": {"type": ["string", "null"]},
+  "output_schema": {"type": ["object", "null"]},
+  "examples": {"type": "array"},
+  "input_schema": {
+   "type": "object",
+   "required": ["type", "properties"],
+   "properties": {
+    "type": {"const": "object"},
+    "properties": {"type": "object"},
+    "required": {"type": "array", "items": {"type": "string"}}
+   },
+   "description": "JSON Schema of the arguments. Every property is used exactly once in the binding."
+  },
+  "binding": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": ["kind", "method", "path"],
+   "properties": {
+    "kind": {"const": "http"},
+    "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+    "path": {
+     "type": "string",
+     "pattern": "^/api(/([A-Za-z0-9_.-]+|\\{[a-z_][a-z0-9_]*\\}))+$",
+     "description": "A path template on this install. Each {placeholder} is a required string or integer property, sent percent-encoded as one segment."
+    },
+    "query": {"type": "array", "items": {"type": "string"}, "description": "Properties sent as query parameters."},
+    "body": {"type": "array", "items": {"type": "string"}, "description": "Properties sent in the JSON body (not for GET or DELETE)."}
+   }
+  }
+ }
+}

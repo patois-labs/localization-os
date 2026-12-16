@@ -31,7 +31,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(_ROOT)
 sys.path.insert(0, _ROOT)
 
-_CHILD = len(sys.argv) > 1 and sys.argv[1] == "--child"
+_CHILD = len(sys.argv) > 1 and sys.argv[1] in ("--child", "--book", "--project")
 if not _CHILD:
     from tests._bootstrap import init_env
 
@@ -342,7 +342,141 @@ def test_5_unique_door_takes_submit_lock_before_db_lock():
     print("  [5] unique door waits for _submit_lock without holding the database write lock")
 
 
+BOOK_PROCS = 4
+BOOK_EACH = 150
+BOOK_COST = 0.01
+
+
+def _book_child(ready_path, go_path):
+    """One booking process (#973): book BOOK_EACH external costs into the install ledger."""
+    from app.services import spend
+
+    open(ready_path, "w").close()
+    while not os.path.exists(go_path):
+        time.sleep(0.01)
+    for _ in range(BOOK_EACH):
+        spend.record_external_usd(BOOK_COST)
+    print("RESULT booked")
+
+
+def test_6_spend_ledger_keeps_every_booking_across_processes():
+    """Security (#973): four processes booking into the install spend
+    ledger at once lose no booking (the ledger is one atomic UPSERT, not a thread-locked
+    read-modify-write)."""
+    from app.services import spend
+
+    before = spend.spent_this_period()
+    tmp = os.environ["LOC_TMS_DATA_DIR"]
+    go = os.path.join(tmp, "book-go.flag")
+    procs, readies = [], []
+    for n in range(BOOK_PROCS):
+        ready = os.path.join(tmp, f"book-ready{n}.flag")
+        readies.append(ready)
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--book", ready, go],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        )
+    deadline = time.time() + 120
+    while not all(os.path.exists(r) for r in readies):
+        assert time.time() < deadline, "booking processes never became ready"
+        assert all(p.poll() is None for p in procs), "a booking process died early"
+        time.sleep(0.05)
+    open(go, "w").close()
+    for p in procs:
+        out, _ = p.communicate(timeout=300)
+        assert p.returncode == 0 and "RESULT booked" in out, out
+    got = round(spend.spent_this_period() - before, 6)
+    want = round(BOOK_PROCS * BOOK_EACH * BOOK_COST, 6)
+    assert got == want, f"the ledger lost bookings across processes: {got} != {want}"
+    print(f"  [6] {BOOK_PROCS} processes x {BOOK_EACH} bookings: ledger keeps every one ({got})")
+
+
+def _project_child(ready_path, go_path, doc_id):
+    """One racing process for a PROJECT budget (no department): widen the gap, then race."""
+    real_submit = jobs.submit
+
+    def slow_submit(kind, payload, actor="", **kw):
+        time.sleep(0.6)
+        return real_submit(kind, payload, actor=actor, **kw)
+
+    jobs.submit = slow_submit
+    jobs.ensure_workers = lambda: None
+    open(ready_path, "w").close()
+    while not os.path.exists(go_path):
+        time.sleep(0.01)
+    payload = {"document_id": doc_id, "locale": "fr-FR", "est_tokens": 100_000}
+    try:
+        jobs.submit_budgeted("translate_document", payload, actor="racer@example.com")
+        print("RESULT admitted")
+    except jobs.LiveBudgetRefused:
+        print("RESULT refused")
+
+
+def test_7_project_budget_four_processes_one_winner():
+    """Security (#891 leftover): the project USD budget check and the Job insert share one
+    locked transaction, so four processes racing a project's last budget admit exactly one
+    (each 100,000-token job is worth more than the whole $0.05 cap)."""
+    from app.services import project_budgets
+
+    _clear_jobs()
+    with Session(engine) as s:
+        p = Project(name="race-proj", source_locale="en-US", default_provider="openai")
+        s.add(p)
+        s.commit()
+        pid = p.id
+        project_budgets.upsert_project_budget(s, pid, 0.05)
+        doc = Document(project_id=pid, filename="race.txt", fmt="txt")
+        s.add(doc)
+        s.commit()
+        did = doc.id
+    project_budgets.forget_budget_state(pid)
+    tmp = os.environ["LOC_TMS_DATA_DIR"]
+    go = os.path.join(tmp, "proj-go.flag")
+    procs, readies = [], []
+    for n in range(4):
+        ready = os.path.join(tmp, f"proj-ready{n}.flag")
+        readies.append(ready)
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--project", ready, go, str(did)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        )
+    deadline = time.time() + 120
+    while not all(os.path.exists(r) for r in readies):
+        assert time.time() < deadline, "racing processes never became ready"
+        assert all(p.poll() is None for p in procs), "a racing process died early"
+        time.sleep(0.05)
+    open(go, "w").close()
+    outs = []
+    for p in procs:
+        out, _ = p.communicate(timeout=120)
+        outs.append(out)
+        assert p.returncode == 0, out
+    results = sorted(line.split()[1] for o in outs for line in o.splitlines() if "RESULT" in line)
+    assert results == ["admitted", "refused", "refused", "refused"], (results, outs)
+    assert _job_rows() == 1, f"expected exactly one Job row, got {_job_rows()}"
+    _clear_jobs()
+    print("  [7] four processes race a project's last budget: exactly one admitted, one Job row")
+
+
 if __name__ == "__main__":
+    if _CHILD and sys.argv[1] == "--project":
+        _project_child(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        raise SystemExit(0)
+    if _CHILD and sys.argv[1] == "--book":
+        _book_child(sys.argv[2], sys.argv[3])
+        raise SystemExit(0)
     if _CHILD:
         _child_main(sys.argv[2], sys.argv[3])
         raise SystemExit(0)

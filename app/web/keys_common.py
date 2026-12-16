@@ -6,7 +6,7 @@ Documented in: docs/architecture/string-keys.md
 import logging
 from urllib.parse import quote, unquote
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from app import config
@@ -73,7 +73,7 @@ def _flag_off_block(request: Request):
 
 def _api_flag_block():
     # Layer-2 /api kill switch, delegated to the shared deps.feature_api_block; the JSON
-    # 404 body ({"ok": False, "error": "not found"}) is byte-identical to `_NOT_FOUND`,
+    # 404 body is the framework's unknown-route body (security run 5, #1514),
     # and its strict is_enabled matches the old inline keys_svc.enabled() for every value.
     return deps.feature_api_block("keys")
 
@@ -445,6 +445,8 @@ async def _json_body(request: Request):
     """The request's JSON body, or None when it is not JSON. Never raises — a
     malformed body is a 400 the caller can read, not a 500."""
     try:
-        return await request.json()
+        return await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         return None

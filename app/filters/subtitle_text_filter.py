@@ -43,6 +43,7 @@ from app.filters.base import (
     check_unit_texts,
     decode_text_bom,
     encode_text_lossless,
+    fold_breaks,
     note_source_encoding,
     read_text_bom,
     register,
@@ -443,7 +444,7 @@ def _render(translation: str, slot: dict, dialect: str) -> str:
         pieces = (p.strip(" \t") for p in _NEWLINE_RE.split(t))
         r = joiner.join(p for p in pieces if p.strip())
     else:
-        r = re.sub(r"[ \t]*(?:\r\n|\r|\n)+[ \t]*", lambda _m: joiner, t)
+        r = fold_breaks(t, joiner, "empty")  # #927: linear
     # #799.1: refuse a cue that would read back differently from what was written.
     if dialect == "microdvd":
         # Joining the lines with "|" can close a code the line break had split (`{y:a<newline>b}`

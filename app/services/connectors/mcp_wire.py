@@ -53,7 +53,7 @@ import json
 import logging
 import re
 
-from app.services.connectors.base import ConnectorError, io_budget
+from app.services.connectors.base import ConnectorError, check_json_tokens, io_budget
 from app.services.connectors.vendor_text import clean_vendor_text, vendor_excerpt
 
 log = logging.getLogger("loc_tms.connectors")
@@ -185,6 +185,7 @@ def result_data(result: dict):
         if isinstance(c, dict) and c.get("type") == "text"
     ]
     joined = "".join(texts)
+    check_json_tokens(joined)
     try:
         return json.loads(joined)
     except ValueError:

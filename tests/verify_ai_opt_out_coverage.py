@@ -106,8 +106,8 @@ CLASSIFIED = {
     "app/services/qe_jev.py::score_segment::_post": SEAM,  # _post runs guard() first
     "app/services/qe_jev.py::score_segment::score_segment": SEAM,  # recursion / retry
     "app/web/documents.py::segment_alternates::run_completion": G,  # refuse()
-    "app/services/context_ab.py::run_ab::score_segment": G,  # refuse_for_document
-    "app/services/style_ab.py::run_ab::score_segment": G,  # refuse_for_document
+    "app/services/context_ab.py::_run_ab_unbudgeted::score_segment": G,  # refuse_for_document
+    "app/services/style_ab.py::_run_ab_unbudgeted::score_segment": G,  # refuse_for_document
     "app/services/orchestrator.py::_run_workflow_stream_impl::run_completion": G,
     (
         "app/services/orchestrator.py::_run_workflow_stream_segmented_impl._score_seg"
@@ -127,7 +127,8 @@ CLASSIFIED = {
         "app/services/ingest.py::ingest_document", "app/services/ingest.py::reingest_document"
     ),
     "app/services/image_localization.py::context_brief_for_image::_guarded_vision_call": U(
-        "app/services/image_localization.py::ingest_image"
+        # ingest_image only adds the #1449 budget scope around _ingest_image
+        "app/services/image_localization.py::_ingest_image"
     ),
     "app/services/image_localization.py::escalate_recognition::_guarded_vision_call": U(
         # image_filter.parse -> escalate_recognition, run by ingest inside the scope
@@ -232,7 +233,8 @@ CLASSIFIED = {
     "app/services/workflows_part3.py::adapt_instruction::run_completion": PL(
         "workflow variant authoring: rewrites a step INSTRUCTION, never content"
     ),
-    "app/web/admin.py::setup_ai_local_test::local_complete": PL(
+    # Run 5 (ops #1393): the dial moved into _local_test_dial under the per-org probe slot.
+    "app/web/admin.py::_local_test_dial::local_complete": PL(
         "Setup AI 'Test connection' with a fixed probe string"
     ),
     "app/web/admin.py::setup_ai_test::run_completion": PL(

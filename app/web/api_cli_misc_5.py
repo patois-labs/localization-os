@@ -287,7 +287,7 @@ async def api_context_ab(request: Request):
     if blocked:
         return blocked
     body = await _json(request)
-    from app.kernel import context_ab
+    from app.kernel import context_ab, routing
 
     with Session(engine) as s:
         doc_id = _int_id(body.get("document"))
@@ -308,7 +308,8 @@ async def api_context_ab(request: Request):
             return mock
         # #746: an A/B translates the sample twice through the engine; off the event loop.
         try:
-            res = await deps.offload_blocking(
+            res = await deps.offload_long(  # #1321: capped long holder
+                request,
                 context_ab.run_ab,
                 s,
                 doc,
@@ -320,11 +321,14 @@ async def api_context_ab(request: Request):
                     else context_ab.DEFAULT_MAX_SEGMENTS
                 ),
                 org_id=org_id,
+                actor=ident["actor"],  # #1170: reserved on the budgets
+                department=routing.department_for(ident),
             )
         except deps.WorkerBusy as exc:
-            return deps.busy_response(str(exc))
+            return deps.busy_response(exc)
         except context_ab.ABError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            code = 429 if isinstance(exc, context_ab.ABBudgetRefused) else 400
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=code)
         data = res.as_dict()
     audit.log(
         actor=ident["actor"], action="context.ab", target=f"document {doc_id}", ip=deps._ip(request)

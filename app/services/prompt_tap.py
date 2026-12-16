@@ -1500,28 +1500,56 @@ def read_records_with_total(
 
 
 def page_snapshot(
-    *, limit=100, provider=None, workflow_id=None, workflow_run_id=None, document_id=None
+    *,
+    limit=100,
+    provider=None,
+    workflow_id=None,
+    workflow_run_id=None,
+    document_id=None,
+    org_id=None,
 ):
     """(rows, matching, stored) — EVERY number the viewer prints, from ONE walk of the
     capture file. Splitting them across passes is what let the page say "0 records
     stored" above five rendered rows when a clear() landed in between; the first fix
     put the rows and the MATCHING count on one snapshot and left the STORE total on a
     second pass, which is the same defect one field over."""
+    import heapq
+
     rows = []
     stored = 0
-    for rec in _iter_records():
+    matching = 0
+    records = _iter_records() if org_id is None else _iter_org_records(org_id)
+    for rec in records:
         stored += 1
         if workflow_id is not None and (rec.get("meta") or {}).get("workflow_id") != workflow_id:
             continue
         if _matches(
             rec, provider=provider, workflow_run_id=workflow_run_id, document_id=document_id
         ):
-            rows.append(rec)
-    rows.sort(key=_ts_key, reverse=True)  # newest first by record ts, not file order (H3)
-    matching = len(rows)
-    if limit and limit > 0:
-        rows = rows[:limit]
+            matching += 1
+            # #1593: bounded retention, with stable file order on equal timestamps.
+            item = (_ts_key(rec), -stored, rec)
+            if not limit or limit < 0 or len(rows) < limit:
+                heapq.heappush(rows, item)
+            elif item[:2] > rows[0][:2]:
+                heapq.heapreplace(rows, item)
+    rows = [item[2] for item in sorted(rows, reverse=True)]
     return rows, matching, stored
+
+
+def _iter_org_records(org_id):
+    """#1593: never open another org's captures or the unattributable legacy file."""
+    from sqlmodel import Session, select
+
+    from app.db import engine
+    from app.models import TapAction
+
+    with Session(engine) as session:
+        stmt = select(TapAction.id).where(TapAction.org_id == org_id).order_by(TapAction.id)
+        for aid in session.exec(stmt.execution_options(yield_per=100)):
+            for rec in _iter_file(_action_path(aid)):
+                if (rec.get("meta") or {}).get("action_id") == aid:
+                    yield rec
 
 
 def count_records(*, workflow_id=None) -> int:

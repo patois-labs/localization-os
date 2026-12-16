@@ -17,6 +17,7 @@ from app.models import (
     SegStatus,
 )
 from app.services import audit, providers, seed_caps
+from app.services import project_budgets as _project_budgets
 from app.services.connectors import egress_guard, harvest
 from app.services.connectors.base import content_hash
 from app.services.connectors.store_common import (
@@ -29,6 +30,7 @@ from app.services.connectors.store_common import (
     effective_locales,
     get,
 )
+from app.services.connectors.store_common_leaf import target_safe
 from app.services.connectors.store_part2 import (
     _new_connector_doc,
     _refuse_archived_sync,
@@ -169,6 +171,7 @@ def jira_translate(
     from app.filters import adf as adf_walker
     from app.services import translate
     from app.services.connectors.jira import _adf_doc, _cf_schema_kind
+    from app.services.connectors.jira_part1 import _adf_text as jira_adf_text
 
     conn = get(cid)
     if not conn or conn.kind != "jira":
@@ -277,7 +280,7 @@ def jira_translate(
             scope_jql=cfg.get("jql"),
         )
     except Exception as e:
-        msg = f"{type(e).__name__}: {e}"
+        msg = target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
         _set_status(cid, ConnStatus.ERROR, msg, tested=True)
         _log(cid, "translate", False, 0, msg, actor)
         return False, msg, {}
@@ -314,7 +317,8 @@ def jira_translate(
                 cmts = []
             usable = []
             for cm in cmts:
-                txt = adf_walker.plain_text(cm.get("body")).strip()
+                # #1052: the guarded walker; an over-deep comment reads as empty (skipped).
+                txt = jira_adf_text(cm.get("body")).strip()
                 if txt:
                     usable.append({"id": cm["id"], "text": txt})
                     # F1(a): per-comment source hash, so an edited comment (hash
@@ -458,6 +462,8 @@ def jira_translate(
     try:
         with Session(engine) as s:
             for loc in locales:
+                # #1135, #1292: re-checked before each locale, not once for the whole run.
+                _project_budgets.connector_record_gate(doc_id)
                 translated += translate.pretranslate_document(s, doc_id, loc).get("translated", 0)
     except providers.DeadEngineError as e:
         # Dead engine:<id> ref -> fail loud, never post mock output to Jira.
@@ -879,7 +885,7 @@ def jira_count(
     try:
         count = jr.approximate_count(jql=jql, issue_keys=issue_keys, scope_jql=cfg.get("jql"))
     except Exception as e:
-        msg = f"{type(e).__name__}: {e}"
+        msg = target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
         _log(cid, "count", False, 0, msg, actor)
         return False, msg, {}
     msg = f"~{count} issue(s) match this JQL."

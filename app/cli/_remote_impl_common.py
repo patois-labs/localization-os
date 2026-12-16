@@ -18,6 +18,7 @@ from app.cli._common import (
     EXIT_USAGE,
     CliError,
     remote_client,
+    write_data_stdout,
 )
 from app.cli._remote_impl_common_leaf import (
     _POLL_CEILING_S,
@@ -551,7 +552,6 @@ def _body_arg(args) -> str:
 def _emit_export_lines(args, emit, lines, count, *, label: str, noun: str) -> int:
     """The shared tail of the memory / suggestions `export` verbs: write the rendered chunks
     to `--out` (or stdout, byte-exact), and report. One copy for both (#533)."""
-    import sys
 
     if args.out:
         n_chars = 0
@@ -568,16 +568,8 @@ def _emit_export_lines(args, emit, lines, count, *, label: str, noun: str) -> in
         )
         return 0
 
-    buf = getattr(sys.stdout, "buffer", None)
-    if buf is not None:
-        sys.stdout.flush()
     for chunk in lines:
-        if buf is not None:
-            buf.write(chunk.encode("utf-8"))
-        else:
-            sys.stdout.write(chunk)
-    if buf is not None:
-        buf.flush()
+        write_data_stdout(chunk)  # #1254
     if not count:
         emit.warn(f"no {noun} match (the export is empty).")
     return 0

@@ -149,6 +149,36 @@ def customer_label(customer) -> str:
 
 
 # --- rename + fail-closed delete (SPEC-rename-delete) ------------------------
+#: #1113: what a CUSTOMER-BOUND caller is told when a rename collides with another customer's
+#: name. The usual DuplicateNameError text carries the other customer's id, which a bound
+#: account (it may only see its own customer) must never learn.
+BOUND_RENAME_REFUSED = "That name cannot be used for this customer. Choose another name."
+
+
+#: #1279: a customer-bound caller may not rename its customer at all. The rename's
+#: duplicate check has to read every customer name of the org, so any answer that differs
+#: between a taken name and a free one is a name-existence oracle across customers.
+BOUND_RENAME_FORBIDDEN = "Renaming a customer is limited to staff accounts."
+
+
+def bound_rename_block(user) -> str | None:
+    """The #1279 refusal text when `user` is customer-bound, else None."""
+    from app.services import access
+
+    if user is not None and access.current_customer_id(user) is not None:
+        return BOUND_RENAME_FORBIDDEN
+    return None
+
+
+def rename_refusal_for(user, exc) -> tuple[str, int | None]:
+    """(message, existing_id) for a rename's DuplicateNameError, as `user` may see it."""
+    from app.services import access
+
+    if access.current_customer_id(user) is not None:
+        return BOUND_RENAME_REFUSED, None
+    return str(exc), exc.existing_id
+
+
 def rename_customer(
     session: Session, cid: int, name: str, *, actor: str = "system", ip: str = "", org_id=None
 ) -> Customer | None:
@@ -239,6 +269,31 @@ def reference_count(session: Session, cid: int) -> dict:
     return refs
 
 
+def _retire_customer_lenses(session: Session, cid: int) -> None:
+    """#1112: a customer's own Quality Lenses (and their examples) carry a bare customer id, no
+    FK, and are never hard deleted (findings and missions keep naming them). Archive them and
+    move them to the tombstone ring -cid, which no customer id can ever match, in the
+    customer delete's own transaction: SQLite reuses the id, and the next customer's accounts
+    would otherwise list, edit and gate missions with them."""
+    from sqlalchemy import update as _update
+
+    from app.models import QualityLens, QualityLensExample, _utcnow
+
+    session.exec(
+        _update(QualityLens)
+        .where(QualityLens.customer_id == cid, QualityLens.archived_at.is_(None))
+        .values(archived_at=_utcnow())
+    )
+    session.exec(
+        _update(QualityLens).where(QualityLens.customer_id == cid).values(customer_id=-cid)
+    )
+    session.exec(
+        _update(QualityLensExample)
+        .where(QualityLensExample.customer_id == cid)
+        .values(customer_id=-cid)
+    )
+
+
 def delete_customer(
     session: Session, cid: int, *, actor: str = "system", ip: str = "", org_id=None
 ) -> dict | None:
@@ -257,6 +312,12 @@ def delete_customer(
         raise CustomerDeleteBlocked(cid, refs)
     name = cust.name
     cust_org = getattr(cust, "org_id", None)  # captured for the DX-207 staged-artifact purge
+    # Customer-scoped notification routes (bare-string scope_ref, no FK) go with the customer,
+    # so a new customer that takes this id on SQLite inherits no channel or mute.
+    from app.services import notify as _notify
+
+    _notify.purge_scope(session, "customer", cid)
+    _retire_customer_lenses(session, cid)
     session.delete(cust)
     session.commit()
     invalidate_duplicate_labels()
@@ -430,9 +491,14 @@ def set_customer_defaults(
     if provider is not None:
         # A quality-judge engine (jev / jev_local) can never be a translate default;
         # EngineRoleError is a ValueError, which every caller already surfaces cleanly.
-        from app.services import engines
+        from app.services import access, engines
 
-        engines.assert_ref_role(provider, "translate")
+        # #829 sibling: under multi-org the customer's own org rings the engine (a foreign
+        # or missing engine:<id> gets the same refusal); a no-op with the gate off.
+        if access.multi_org_active():
+            engines.assert_ref_role(provider, "translate", getattr(cust, "org_id", None))
+        else:
+            engines.assert_ref_role(provider, "translate")
         # #577: newly choosing Mock as a customer default is admin-only (an already-Mock
         # default keeps saving).
         from app.services import pair_providers
@@ -465,9 +531,11 @@ def set_customer_defaults(
             # against is how the original defect survived). A row can be scope=GLOBAL and
             # still belong to another customer, so ownership comes first and scope narrows.
             if not workflow_offered_to_customer(wf, cid):
+                # #1111: worded exactly like the missing-id refusal above, so a bound caller
+                # cannot tell another customer's private workflow from no workflow.
                 raise ValueError(
-                    f"workflow {wid} belongs to another customer — a default workflow "
-                    "must be global or scoped to this customer."
+                    f"workflow {wid} does not exist — a default workflow must be an "
+                    "existing global workflow or one scoped to this customer."
                 )
             # #488 item 3: under multi-org a GLOBAL workflow is org-owned (leak vector 12),
             # and workflow_offered_to_customer is true for any global row. The workflow must

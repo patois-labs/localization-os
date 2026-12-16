@@ -569,7 +569,9 @@ def get_lens_by_id(session: Session, lens_id, *, org_id=None, customer_id=None):
     lens = session.get(QualityLens, lid)
     if lens is None:
         return None
-    if lens.org_id not in (None, org_id) or lens.customer_id not in (None, customer_id):
+    from app.services.quality_lens import lens_org_visible
+
+    if not lens_org_visible(lens, org_id) or lens.customer_id not in (None, customer_id):
         return None
     return lens
 

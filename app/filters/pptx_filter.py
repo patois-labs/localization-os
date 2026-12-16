@@ -220,16 +220,14 @@ def check_markup_budget(data: bytes) -> None:
     already bounded the inflated sizes."""
     from app import config
 
-    runs = elements = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        for info in zf.infolist():
-            name = info.filename
-            if not (name.startswith("ppt/") and name.endswith(".xml")):
-                continue
-            xml = zf.read(info)
-            runs += xml.count(b"<a:r>") + xml.count(b"<a:r ")
-            elements += xml.count(b"<")
-    if runs > 2 * config.MAX_DOCUMENT_SEGMENTS or elements > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    # #1035: every part that reads as XML, whatever its name (the presentation and its
+    # slides are found through relationships), and every run start tag (#928: `<a:r/>`).
+    runs, elements, attributes = zip_guard.markup_counts(data)
+    if (
+        runs > 2 * config.MAX_DOCUMENT_SEGMENTS
+        or elements > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or attributes > zip_guard.attribute_budget()  # #1374
+    ):
         raise InputLimitError(
             "This PowerPoint file has far more formatting runs or markup than "
             f"MAX_DOCUMENT_SEGMENTS allows ({config.MAX_DOCUMENT_SEGMENTS} segments). "

@@ -79,6 +79,41 @@ REGISTRY = {
 }
 
 
+def _note_admin_only_fields() -> None:
+    """Say on the form which settings only an admin may change (store_common tables, the
+    rule scope_admin_error enforces), so the web form, the CLI field list and the spec
+    descriptors name it without each connector restating it."""
+    import dataclasses
+
+    from app.services.connectors import store_common as _sc
+
+    notes = (
+        (
+            _sc.SCOPE_ADMIN_FIELDS,
+            "Only an admin can change it once the connection holds a saved credential.",
+        ),
+        (_sc.LIVE_EDIT_ADMIN_FIELDS, "Only an admin can turn it on."),
+        (_sc.LIVE_EDIT_OFF_ADMIN_FIELDS, "Only an admin can turn it off."),
+        (
+            {k: tuple(v) for k, v in _sc.LIVE_EDIT_ADMIN_VALUES.items()},
+            "Only an admin can switch it to the live (published) state.",
+        ),
+    )
+    for table, note in notes:
+        for kind, keys in table.items():
+            cls = REGISTRY.get(kind)
+            if cls is None:
+                continue
+            fields = list(cls.spec.config_fields)
+            for i, f in enumerate(fields):
+                if f.name in keys and "Only an admin" not in (f.help or ""):
+                    fields[i] = dataclasses.replace(f, help=f"{f.help} {note}".strip())
+            cls.spec.config_fields = fields
+
+
+_note_admin_only_fields()
+
+
 def connector_class(kind: str):
     return REGISTRY.get(kind)
 

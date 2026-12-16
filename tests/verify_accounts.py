@@ -1440,6 +1440,10 @@ def credential_hardening_regressions():
         # Expiration restores access, and a successful check starts a fresh budget.
         key = security._lockout_key(rotating.email, "reauth-account")
         security._locked_until[key] = time.time() - 1
+        # #1140: the account budget is also kept in the shared store; its window ends too.
+        from app.services import shared_state
+
+        shared_state.take(f"reauth:{rotating.id}")
         assert security.change_password(rotating.id, original, replacement, ip="fresh")[0]
         print("  #225: shared form budget, session revocation, locked correct guess refused")
     except AssertionError as exc:

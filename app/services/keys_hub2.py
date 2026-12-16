@@ -41,6 +41,7 @@ from app.services.keys_hub import (
     _log,
     _project,
     changelog_floor,
+    is_internal_key_document,
     key_views,
     parse_modified_after,
     plural_categories_for,
@@ -108,6 +109,9 @@ def gettext_categories_for(locale: str, plural_expr: str = "", num_plurals: int 
             expr, num = expr or fallback.plural_expr, num or fallback.num_plurals
         except Exception:
             expr, num = expr or "(n != 1)", num or 2
+    from app.filters.plurals import MAX_GETTEXT_PLURALS
+
+    num = min(num, MAX_GETTEXT_PLURALS)  # #888: the file's nplurals sizes lists below
     cache_key = ((locale or "").strip().lower(), expr, num)
     hit = _gettext_cache.get(cache_key)
     if hit is not None:
@@ -168,6 +172,8 @@ def gettext_categories_for(locale: str, plural_expr: str = "", num_plurals: int 
     # falls back to CLDR order, then to "other" -- never to a crash or a silent drop.
     spare = [c for c in cats if c not in out]
     resolved = [o if o is not None else (spare.pop(0) if spare else "other") for o in out]
+    if len(_gettext_cache) >= 1024:  # #888: keyed on file-supplied expressions
+        _gettext_cache.clear()
     _gettext_cache[cache_key] = tuple(resolved)
     return resolved
 
@@ -182,6 +188,29 @@ def has_live_hidden_keys(session: Session, project_id: int) -> bool:
                 StringKey.deleted_at.is_(None),
                 StringKey.is_hidden.is_(True),
             )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def run_doc_hides_keys(session: Session, doc, *, sees_hidden: bool) -> bool:
+    """True when a run over `doc` must stay out of reach of a caller who may not see keys
+    hidden from translators (#907).
+
+    A run over a key project's internal namespace document shows and edits its keys' text
+    (review text, step output, resume), so the run doors apply the same rule
+    `launch_translation` applies below manager: a project that holds a live hidden key is
+    manager-and-up. Callers answer this like a missing run.
+
+    #1455: a soft-deleted hidden key counts too (its text stays in the run's review text,
+    step output and memory evidence, and a delete is restorable), as for TM in #1312."""
+    if sees_hidden or not is_internal_key_document(doc):
+        return False
+    return (
+        session.exec(
+            select(StringKey.id)
+            .where(StringKey.project_id == doc.project_id, StringKey.is_hidden.is_(True))
             .limit(1)
         ).first()
         is not None

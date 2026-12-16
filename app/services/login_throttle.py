@@ -140,11 +140,32 @@ def _admit(key, limit):
     return _change(key, change)
 
 
+# Unknown names refused by the creation quotas share a fixed set of hashed rows. They
+# keep counting and locking like a per-name row (a collision can only lock too much),
+# so a spent quota never makes an unknown name answer differently from a real account
+# (#957), and the table still cannot grow past this bound.
+OVERFLOW_BUCKETS = 65536
+
+
+def _overflow_key(name):
+    # Security run 4 (#1295): the bucket is keyed with the install's secret. A plain hash
+    # let anyone compute names that collide with a target's bucket offline, lock that
+    # shared row with 20 of them, and then tell a real account (own row: 401) from an
+    # unknown name (locked bucket: 429) in one probe. Without the secret, colliding names
+    # can only be found by spraying the whole bucket space, which the per-address budget
+    # stops long before a bucket fills.
+    digest = hmac.new(
+        str(config.SESSION_SECRET).encode(), _key(name).encode(), hashlib.sha256
+    ).hexdigest()
+    return f"overflow:{int(digest[:8], 16) % OVERFLOW_BUCKETS:05d}"
+
+
 def _ensure(name, ip):
+    """Return the row key that counts this name's attempts."""
     key = _key(name)
     with Session(security._engine()) as s:
         if s.get(LoginThrottle, key):
-            return True
+            return key
         canonical = s.exec(
             select(LoginThrottle.key)
             .where(LoginThrottle.canonical_name == security.normalize_email(name))
@@ -152,17 +173,18 @@ def _ensure(name, ip):
         ).first()
     if canonical or security.get_by_email(name) is not None:
         _insert(key)
-        return True
+        return key
     _insert("creation:global")
-    if not _admit("creation:global", 10000):
-        return False
-    address = security._lockout_key("", ip)
-    bucket = "creation:" + hashlib.sha256(address.encode()).hexdigest()
-    _insert(bucket)
-    if not _admit(bucket, 100):
-        return False
+    if _admit("creation:global", 10000):
+        address = security._lockout_key("", ip)
+        bucket = "creation:" + hashlib.sha256(address.encode()).hexdigest()
+        _insert(bucket)
+        if _admit(bucket, 100):
+            _insert(key)
+            return key
+    key = _overflow_key(name)
     _insert(key)
-    return True
+    return key
 
 
 def locked_seconds(name):
@@ -172,10 +194,8 @@ def locked_seconds(name):
 
 
 def reserve(name, ip):
-    """None means locked; () means untracked unknown, which still pays verification."""
-    key = _key(name)
-    if not _ensure(name, ip):
-        return ()
+    """None means locked; otherwise a reservation to settle after the password check."""
+    key = _ensure(name, ip)
     nonce = secrets.token_hex(16)
     address = hashlib.sha256(security._lockout_key("", ip).encode()).hexdigest()
 

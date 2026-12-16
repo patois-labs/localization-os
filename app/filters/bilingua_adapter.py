@@ -860,34 +860,56 @@ def a11y_images(doc, locos: list[dict]) -> dict | None:
         segs = entry["segments"] or []
         anchor = seg_p.get(segs[0]) if segs else None
         images += n
-        found = _a11y_findings(extra.get(_A11Y_MISSING_ALT))
+        room = a11y.MAX_MISSING_ALT - len(missing)  # #865: the image count stays exact
+        if room <= 0:
+            continue
+        found = _a11y_findings(extra.get(_A11Y_MISSING_ALT), room)
         if found is not None:
             missing.extend(a11y.missing_alt(kind, anchor, where) for kind, where in found)
             continue
         empty = extra.get(_A11Y_EMPTY_ALT)
         if isinstance(empty, str):
-            missing.extend(a11y.missing_alt("empty", anchor, w) for w in empty.split("\n"))
+            names = empty.split("\n", room)[:room]
+            missing.extend(a11y.missing_alt("empty", anchor, w) for w in names)
     return {"images": images, "missing_alt": missing} if images else None
 
 
-def _a11y_findings(raw) -> list[tuple[str, str]] | None:
-    """The (kind, where) pairs of a `locos.a11y_missing_alt` value, or None when the unit has
-    none or it is not the wheel's JSON list (the empty-alt names are read instead). An entry
-    of an unknown kind is skipped: the prompt text exists for `missing` and `empty` only."""
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _a11y_findings(raw, limit: int) -> list[tuple[str, str]] | None:
+    """The first `limit` (kind, where) pairs of a `locos.a11y_missing_alt` value, or None
+    when the unit has none or it is not the wheel's JSON list (the empty-alt names are read
+    instead). An entry of an unknown kind is skipped: the prompt text exists for `missing`
+    and `empty` only. #865: the list is decoded one entry at a time and only as far as
+    `limit` needs (json.loads of the whole value built one dict per image of the file)."""
     if not isinstance(raw, str):
         return None
-    try:
-        items = json.loads(raw)
-    except ValueError:
+    dec = json.JSONDecoder()
+    i = _JSON_WS.match(raw).end()
+    if not raw.startswith("[", i):
         return None
-    if not isinstance(items, list):
-        return None
+    i = _JSON_WS.match(raw, i + 1).end()
     out: list[tuple[str, str]] = []
-    for item in items:
-        if not isinstance(item, dict) or item.get("kind") not in _A11Y_KINDS:
-            continue
-        where = item.get("where")
-        out.append((item["kind"], where if isinstance(where, str) else ""))
+    if raw.startswith("]", i):
+        return out
+    seen = 0
+    while len(out) < limit and seen < 4 * limit:
+        try:
+            item, i = dec.raw_decode(raw, i)
+        except ValueError:
+            return None
+        seen += 1
+        if isinstance(item, dict) and item.get("kind") in _A11Y_KINDS:
+            where = item.get("where")
+            out.append((item["kind"], where if isinstance(where, str) else ""))
+        i = _JSON_WS.match(raw, i).end()
+        if raw.startswith(",", i):
+            i = _JSON_WS.match(raw, i + 1).end()
+        elif raw.startswith("]", i):
+            break
+        else:
+            return None
     return out
 
 
@@ -1132,7 +1154,11 @@ def _gate_text(sig: bool, declared: bool = False):
 
 def _gate_resource(fmt: str):
     def gate(data: bytes) -> str:
-        return _python_filter(fmt)._decode(data)[1].label
+        filt = _python_filter(fmt)
+        text, enc = filt._decode(data)
+        if fmt == "strings":
+            filt._budget(text)
+        return enc.label
 
     return gate
 
@@ -1265,6 +1291,7 @@ def _gate_vsdx(data: bytes) -> str:
     import zipfile
 
     from app.filters import vsdx_filter as vf
+    from app.filters import zip_guard
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
@@ -1274,21 +1301,30 @@ def _gate_vsdx(data: bytes) -> str:
         names = set(zf.namelist())
         if vf._PAGES not in names and not any(vf._PAGE_PART_RE.match(n) for n in names):
             raise InputLimitError("This Visio file has no drawing pages (visio/pages/).")
-        vf._check_markup_budget(
-            zf, [n for n in zf.namelist() if n.startswith("visio/pages/") and n.endswith(".xml")]
-        )
+        vf._check_markup_budget(zf, vf.budget_parts(zf))
+        zip_guard.check_package_markup(data, "Visio file")
+    return "utf-8"
+
+
+def _gate_idml(data: bytes) -> str:
+    from app.filters import zip_guard
+
+    zip_guard.check_package_markup(data, "IDML package")
     return "utf-8"
 
 
 def _gate_icml(data: bytes) -> str:
-    from app.filters import icml_filter
+    from app.filters import icml_filter, zip_guard
     from app.filters.xml_guard import check_tag_budget
 
     if icml_filter._DOCTYPE_RE.search(data):
         raise icml_filter.IcmlError(
             "This InCopy file declares a DOCTYPE or entity; ICML never needs one."
         )
-    if data.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    if (
+        data.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or zip_guard.attribute_count(data) > zip_guard.attribute_budget()
+    ):
         raise InputLimitError(
             "This InCopy file has far more markup than MAX_DOCUMENT_SEGMENTS allows "
             f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split the document."
@@ -1398,6 +1434,7 @@ def _gate_epub(data: bytes) -> str:
     from app.filters.base import read_text_upload
 
     pkg = epub_filter._Package(bytes(data))
+    pkg.check_tag_budget()
     for path in pkg.xhtml + ([pkg.nav] if pkg.nav else []):
         text, _enc = read_text_upload(pkg._read(path), declared=True, rare=True)
         _html_budget(text)
@@ -1425,13 +1462,13 @@ def _gate_flare(data: bytes) -> str:
             if kind is None:
                 continue
             text, _bom = ff._decode(zf.read(info), info.filename)
-            ff._check_xml(text, info.filename, structured=kind != "topic")
-            markup += text.count("<")
+            markup += text.count("<")  # #1361: counted before lxml builds a tree
             if markup > 10 * config.MAX_DOCUMENT_SEGMENTS:
                 raise InputLimitError(
                     "This Flare project has far more markup than MAX_DOCUMENT_SEGMENTS allows "
                     f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split it into smaller ones."
                 )
+            ff._check_xml(text, info.filename, structured=kind != "topic")
     return "utf-8"
 
 
@@ -1682,7 +1719,7 @@ def _gate_plist(fmt: str):
             "utf-16be",
         ):
             raise af.PlistError("property list declares an encoding other than UTF-8/UTF-16")
-        if "<!ENTITY" in text or re.search(r"<!DOCTYPE[^>]*\[", text):
+        if af.declares_dtd(text):  # #864: linear
             raise af.PlistError("property list declares an internal DTD or entities; refused")
         return codec
 
@@ -1744,7 +1781,10 @@ _CHARSET_LABEL = re.compile(
 
 
 def _neutral_charset(text: str) -> str:
-    return _CHARSET_LABEL.sub(lambda m: m.group(1) + "-", text)
+    from app.filters.xml_guard import check_declared_encoding
+
+    check_declared_encoding(text)  # #1561: never hide an unsafe label before the guard
+    return _CHARSET_LABEL.sub(lambda m: m.group(1) + "utf-8", text)
 
 
 def _unsafe(msg: str) -> Exception:
@@ -1973,6 +2013,141 @@ def _guard_xml_with(allowed: set):
 _guard_xml = _guard_xml_with(set())
 
 
+def _xslt_code_bodies(raw: bytes) -> list[bytes] | None:
+    """The content of every element of an XSLT stylesheet that writes code into the output
+    (a literal script / style, an xsl:element that may be named script or style), in file
+    order; None when the file does not parse."""
+    from lxml import etree
+
+    from app.filters import xslt_filter as xf
+    from app.filters.xml_guard import make_hardened_parser
+
+    try:
+        root = etree.fromstring(bytes(raw), parser=make_hardened_parser())
+    except (etree.XMLSyntaxError, ValueError):
+        return None
+    out = []
+    for node in root.iter():
+        if not isinstance(node.tag, str):
+            continue
+        q = etree.QName(node)
+        if q.namespace == xf.XSL_NS:
+            # #1264: an XSLT 3.0 shadow _name is computed (it could be script)
+            code = q.localname == "element" and (
+                node.get("_name") is not None or xf._may_name_code(node.get("name"))
+            )
+        else:
+            code = (
+                q.localname.lower() in xf._CODE_RESULT_ELEMENTS
+                and q.namespace in xf._CODE_RESULT_NAMESPACES
+            )
+        if code:
+            body = (node.text or "").encode() + b"".join(etree.tostring(c) for c in node)
+            out.append(body)
+    return out
+
+
+def _quote_csv_targets(before: bytes, after: bytes, fmt: str, encoding: str | None = None) -> bytes:
+    """#1554: apply #1421 (quoted) and #1629 (split guard) after merge without changing the
+    engine's unit mapping. The engine already guards a cell's start, so only the split guard is
+    added here (a second start guard would show as a literal apostrophe). `encoding` is the
+    skeleton's source_encoding: a legacy code page file (a Windows-1250 CSV in a Czech
+    project) is re-read with the code page its import used, not the #509 Western default."""
+    import contextlib
+
+    from app.filters import csv_filter as cf
+    from app.filters.base import _HINT_CODECS, _codec_name, source_code_page
+    from app.output_safety import csv_guard_splits, csv_needs_quotes
+
+    codec = _codec_name(encoding) if isinstance(encoding, str) and encoding else None
+    pinned = (
+        source_code_page(codec=codec, forced=True)
+        if codec and codec != "cp1252" and codec in _HINT_CODECS
+        else contextlib.nullcontext()
+    )
+    with pinned:
+        source, _ = cf._decode(before)
+        text, how = cf._decode(after)
+    delim = cf._sniff_delimiter(source, "\t" if fmt == "tsv" else ",")
+    old = iter(cf._records(source, delim))
+    out = []
+    for row, raw in cf._records(text, delim):
+        prior, _ = next(old, ([], ""))
+        writes = {
+            i: csv_guard_splits(value)
+            for i, value in enumerate(row)
+            if csv_needs_quotes(value) and (i >= len(prior) or value != prior[i])
+        }
+        out.append(cf._rewrite(raw, row, delim, writes) if writes else raw)
+    return cf._encode("".join(out), how)
+
+
+def _guard_xslt(before: bytes, after: bytes, locale: str | None = None) -> None:
+    """_guard_xml, and (#870) every script or style the stylesheet writes keeps its code:
+    the engine offers the content of `<xsl:element name="script">` as text, and a
+    translation there would be JavaScript or CSS in every page the stylesheet renders."""
+    _guard_xml(before, after, locale)
+    from app.filters.xslt_filter import check_output_chars
+
+    check_output_chars(before, after)  # #1090 #1092
+    code_b = _xslt_code_bodies(before)
+    if code_b is not None and _xslt_code_bodies(after) != code_b:
+        raise _unsafe(
+            "This XSLT file cannot be exported safely: the translation changes the content of "
+            "a script or style element the stylesheet writes (that content is code, never "
+            "text to translate). Restore the source text of those segments."
+        )
+
+
+def _guard_adoc(before: bytes, after: bytes, locale: str | None = None) -> None:
+    """#863: no raw passthrough or script-capable link the untranslated build lacks."""
+    from app.filters.asciidoc_filter import check_live
+    from app.filters.base import decode_text_lossless
+
+    check_live(
+        decode_text_lossless(bytes(before), sig=True), decode_text_lossless(bytes(after), sig=True)
+    )
+
+
+def _guard_rst(before: bytes, after: bytes, locale: str | None = None) -> None:
+    """#1089: no standalone javascript:/data: address the untranslated build lacks."""
+    from app.filters.base import decode_text_lossless
+    from app.filters.rst_filter import check_script_uris
+
+    check_script_uris(
+        decode_text_lossless(bytes(before), sig=True), decode_text_lossless(bytes(after), sig=True)
+    )
+
+
+def _guard_dtd(before: bytes, after: bytes, locale: str | None = None) -> None:
+    """#1256: no entity value gains markup or an entity reference its source value lacks."""
+    from app.filters.dtd_filter import check_build
+
+    check_build(before, after)
+
+
+def _guard_markdown(html_too: bool):
+    def guard(before: bytes, after: bytes, locale: str | None = None) -> None:
+        """#930 #931: no raw HTML (Markdown) or script link the untranslated build lacks."""
+        from app.filters.base import decode_text_lossless
+        from app.filters.md_safety import check_build
+
+        check_build(
+            decode_text_lossless(bytes(before), sig=True),
+            decode_text_lossless(bytes(after), sig=True),
+            html_too,
+        )
+        if not html_too:
+            from app.filters.mdx_filter import check_mdx_build
+
+            check_mdx_build(
+                decode_text_lossless(bytes(before), sig=True),
+                decode_text_lossless(bytes(after), sig=True),
+            )
+
+    return guard
+
+
 _BUILD_GUARDS = {
     "html": _guard_html,
     "aspx": _guard_server("aspx"),
@@ -1989,10 +2164,15 @@ _BUILD_GUARDS = {
     "xml": _guard_xml,
     "dita": _guard_xml,
     "docbook": _guard_xml,
-    "xslt": _guard_xml,
+    "xslt": _guard_xslt,
+    "dtd": _guard_dtd,
     "xmb": _guard_xml_with(_XTB_VOCABULARY),
     "xtb": _guard_xml,
     "ttml": _guard_xml,
+    "adoc": _guard_adoc,
+    "rst": _guard_rst,
+    "md": _guard_markdown(True),
+    "mdx": _guard_markdown(False),
 }
 
 
@@ -2102,7 +2282,7 @@ _DECODE_GATES = {
     "odp": _gate_odf,
     "odg": _gate_odf,
     "vsdx": _gate_vsdx,
-    "idml": _gate_none,
+    "idml": _gate_idml,
     "icml": _gate_icml,
     "mif": _gate_mif,
     # wave 5: the Python filter's upload refusals and its source_encoding label
@@ -2440,6 +2620,7 @@ class BilinguaFilter(Filter):
 
     def __init__(self, fmt: str, skeleton: dict | None = None, *, modules: bool = True):
         self.stored = skeleton.get(SKELETON_KEY) if skeleton else None
+        self._source_encoding = skeleton.get("source_encoding") if skeleton else None
         if fmt == "js" and (self.stored or {}).get("format") == _QT_TS:
             fmt = _QT_TS  # a Qt Linguist document (LocOS stores .ts uploads as js)
         self.fmt = fmt
@@ -3128,6 +3309,19 @@ class BilinguaFilter(Filter):
                 from app.filters.xml_text import xml_target_text
 
                 val = xml_target_text(val)  # as the Python filter, before it tokenizes
+            elif self.fmt == "adoc":
+                from app.filters.asciidoc_filter import inert_live_target
+
+                val = inert_live_target(val, u["text"])  # #863: as the Python _text_part
+            elif self.fmt in ("md", "mdx") and val != u["text"]:
+                from app.filters.md_safety import inert_added
+
+                # #930 #931: as the Python writers, no raw HTML or script link added
+                val = inert_added(u["text"], val, html_too=self.fmt == "md")
+                if self.fmt == "mdx":
+                    from app.filters.mdx_filter import inert_unmatched_ticks
+
+                    val = inert_unmatched_ticks(val)
             targets[u["segment_id"]] = val
         self.last_problems = {}
         self.last_qa_flags = {}
@@ -3169,6 +3363,8 @@ class BilinguaFilter(Filter):
             if self.fmt in _WRITE_REFUSAL_BY_PYTHON and exc.code == "unwritable":
                 self._python_write_refusal(original, paragraph_texts, target_locale, kwargs, exc)
             raise
+        if self.fmt in ("csv", "tsv") and targets and out != original:
+            out = _quote_csv_targets(original, out, self.fmt, self._source_encoding)
         guard = _BUILD_GUARDS.get(self.fmt)
         if guard is not None and targets and out != original:
             # wave 5: the Python writers' export checks on what Bilingua wrote, against the

@@ -1,5 +1,6 @@
 """Output boundaries for untrusted text; no database or network dependencies."""
 
+import re
 from urllib.parse import urlsplit
 
 
@@ -15,19 +16,77 @@ def csv_safe_cell(value):
     """Keep spreadsheet applications from interpreting exported text as a formula."""
     if isinstance(value, _GuardedCSVText):
         return value
-    if isinstance(value, str) and (
-        value.startswith(("'", "\t", "\r", "\n"))
-        or value.lstrip().startswith(("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20"))
-    ):
+    if not isinstance(value, str):
+        return value
+    # #1629: quoting a later column is not enough when a reader uses another
+    # delimiter. Protect the potential new cell's formula trigger too.
+    value = _split_guard(value, add=True)
+    if _lead_guarded(value):
         return _GuardedCSVText("'" + value)
-    return value
+    return _GuardedCSVText(value)
+
+
+def csv_guard_splits(value):
+    """#1554: only the #1629 guard after internal list separators (for a writer that already
+    guards the cell's start, as the Bilingua engine does)."""
+    if isinstance(value, _GuardedCSVText) or not isinstance(value, str):
+        return value
+    return _GuardedCSVText(_split_guard(value, add=True))
+
+
+def _lead_guarded(value: str) -> bool:
+    return value.startswith(("'", "\t", "\r", "\n")) or value.lstrip().startswith(
+        ("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20")
+    )
+
+
+# #1421: a spreadsheet whose regional list separator is not the file's delimiter splits an
+# unquoted field at it, and the piece after it starts a formula
+_SPLIT_FORMULA = re.compile(r"[;,\t|][ \t]*")
+_FORMULA_TRIGGERS = frozenset("=+-@\uff1d\uff0b\uff0d\uff20")
+
+
+def _split_points(value: str):
+    """(start, apostrophes) after each list separator run whose next text is a formula
+    trigger, after any apostrophes. Linear: separator runs are consumed whole."""
+    n = len(value)
+    for m in _SPLIT_FORMULA.finditer(value):
+        e = k = m.end()
+        while k < n and value[k] == "'":
+            k += 1
+        if k < n and value[k] in _FORMULA_TRIGGERS:
+            yield e, k - e
+
+
+def _split_guard(value: str, add: bool) -> str:
+    """#1629: one apostrophe more (``add``) or less at each split point, so a literal
+    apostrophe there survives csv_original_cell, as at the start of a cell."""
+    out, pos = [], 0
+    for at, quotes in _split_points(value):
+        if add:
+            out += [value[pos:at], "'"]
+            pos = at
+        elif quotes:
+            out.append(value[pos:at])
+            pos = at + 1
+    return "".join(out) + value[pos:] if out else value
+
+
+def csv_needs_quotes(value) -> bool:
+    """#1421: a field to write quoted whatever the delimiter: it holds a list separator
+    (``;`` ``,`` tab ``|``) followed by a formula trigger (``Hallo;=1+1``), also behind the
+    #1629 apostrophe guard."""
+    return isinstance(value, str) and next(_split_points(value), None) is not None
 
 
 def csv_original_cell(value):
-    """Strip exactly one export guard, including the guard on a literal apostrophe."""
-    if isinstance(value, str) and value.startswith("'") and csv_safe_cell(value[1:]) != value[1:]:
-        return value[1:]
-    return value
+    """Strip exactly one export guard at the start and at each #1629 split point, including
+    the guard on a literal apostrophe."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith("'") and _lead_guarded(value[1:]):
+        value = value[1:]
+    return _split_guard(value, add=False)
 
 
 def xlsx_text_cell(cell, value):

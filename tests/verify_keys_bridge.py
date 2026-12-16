@@ -641,6 +641,24 @@ def test_k_template_lifecycle():
         assert bridge.load_template(s.get(Project, pid), "empty", "properties") is None
     print("  [K2] a key-less base import stores no template")
 
+    # the namespace's template goes when its last key moves out (else no delete ever finds it)
+    pid = _project()
+    rep = _import(pid, "messages.properties", PROPS)
+    assert rep["created"] >= 2 and not rep["errors"], rep
+    with Session(engine) as s:
+        proj = s.get(Project, pid)
+        born = SimpleNamespace(id=proj.id, created_at=proj.created_at)
+        moving = keys.list_keys(s, pid)
+        keys.move_namespace(s, moving[0], "elsewhere")
+        assert bridge.load_template(born, "messages", "properties") == PROPS, (
+            "template purged while keys still use its namespace"
+        )
+        for k in moving[1:]:
+            keys.move_namespace(s, s.get(type(k), k.id), "elsewhere")
+    if bridge.load_template(born, "messages", "properties") is not None:
+        _fail("the template of an emptied namespace was left behind")
+    print("  [K3] the template of a namespace goes when its last key moves out")
+
 
 def test_k_apple_plurals():
     canon = bridge.resolve("stringsdict")

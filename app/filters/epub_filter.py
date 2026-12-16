@@ -96,7 +96,14 @@ def _refuse(msg: str) -> InputLimitError:
 def _check_xml_budget(raw: bytes, what: str) -> None:
     """Pre-parse budget for one package XML part (OPF, NCX, container, encryption):
     forty markup characters per allowed segment bounds the lxml tree before it exists."""
-    if raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    from app.filters.xml_guard import unsafe_declared_encoding
+
+    if unsafe_declared_encoding(raw):  # #1213: UTF-7 hides '<' from the count
+        raise _refuse(f"declares an unsupported encoding in {what}; save it as UTF-8")
+    if (
+        raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or zip_guard.attribute_count(raw) > zip_guard.attribute_budget()  # #1374
+    ):
         raise _refuse(f"has far more markup in {what} than MAX_DOCUMENT_SEGMENTS allows")
 
 
@@ -167,6 +174,7 @@ class _Package:
 
     def __init__(self, data: bytes):
         zip_guard.check(data, "EPUB file")  # bomb / ratio / members / real stream sizes
+        zip_guard.check_package_markup(data, "EPUB file")
         try:
             self.zf = zipfile.ZipFile(BytesIO(data))
         except (zipfile.BadZipFile, ValueError, OSError) as exc:
@@ -226,6 +234,23 @@ class _Package:
                 raise _refuse(f"is missing {name}")
             return b""
         return self.zf.read(info)
+
+    def check_tag_budget(self) -> None:
+        """#1085: the HTML tag cap (#571, ten tags per allowed segment) for the whole book.
+        Each chapter and the nav document is parsed by html_filter, which applies the cap per
+        file, so a book of many chapters each just under it cost minutes of tokenizing. The
+        count is over the raw bytes, one member at a time, before any chapter is parsed."""
+        limit = 10 * config.MAX_DOCUMENT_SEGMENTS
+        total = attributes = 0
+        for path in self.xhtml + ([self.nav] if self.nav else []):
+            raw = self._read(path)
+            total += raw.count(b"<")
+            attributes += zip_guard.attribute_count(raw)  # #1374
+            if total > limit or attributes > zip_guard.attribute_budget():
+                raise _refuse(
+                    "has far more tags across its chapters than MAX_DOCUMENT_SEGMENTS allows "
+                    f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split the book into smaller files"
+                )
 
     def _rootfile(self) -> str:
         tree = _parse_xml(self._read(_CONTAINER, required=True), "META-INF/container.xml")
@@ -395,6 +420,7 @@ class EpubFilter(Filter):
         parts.append({"path": pkg.opf_path, "kind": "opf", "count": len(units) - start})
 
         html = _html()
+        pkg.check_tag_budget()
         for path, kind in [(p, "xhtml") for p in pkg.xhtml] + (
             [(pkg.nav, "nav")] if pkg.nav else []
         ):

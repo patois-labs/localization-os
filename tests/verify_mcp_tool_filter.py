@@ -163,7 +163,9 @@ def check_account_scopes(docs_key, full_key, keys_key) -> None:
 def check_registry_toolsets() -> None:
     ts = registry.toolsets()
     for fam in registry.FAMILIES:
-        assert ts[fam] == tuple(_names(lambda t, f=fam: t.family == f)), fam
+        assert ts[fam] == tuple(
+            _names(lambda t, f=fam: t.family == f and t.name not in registry._ADMIN_TOOLS)
+        ), fam
     assert set(ts["connectors"]) == {
         "list_connectors",
         "connector_status",

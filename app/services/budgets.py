@@ -122,7 +122,11 @@ def _job_in_org(job: Job, org_id: int, user_org: dict) -> bool:
     """Does this job belong to `org_id`? A Job has no org column: a real user's job is that
     user's org (authoritative, even when the user's org is NULL, which is then never `org_id`);
     a pseudo-actor's job (webhook, scheduler) resolves from the content it references, exactly
-    as jobs.job_org_id does. Unresolvable means foreign (fail closed)."""
+    as jobs.job_org_id does. Unresolvable means foreign (fail closed). The org stamped on the
+    row at submit wins over both, so a moved creator's past spend stays with the org it was
+    made in (security, #1104)."""
+    if getattr(job, "org_id", None) is not None:
+        return job.org_id == org_id
     actor = (job.created_by or "").strip().lower()
     if actor in user_org:
         return user_org[actor] == org_id
@@ -161,10 +165,11 @@ def spend_this_month(
             if u.email
         }
     since = _month_start(now)
-    # Bounded scan: this month's translate_document jobs (see module caveat).
+    # Bounded scan: this month's translate_document jobs (see module caveat), and (#1424) the
+    # connector runs, whose finished rows carry the tokens the run used.
     jobs = session.exec(
         select(Job).where(
-            Job.kind == "translate_document",
+            Job.kind.in_(["translate_document", "connector_translate"]),
             Job.created_at >= since,
             Job.status.in_(
                 [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.QUEUED, JobStatus.RUNNING]
@@ -182,8 +187,84 @@ def spend_this_month(
             continue
         if j.status in (JobStatus.COMPLETED, JobStatus.FAILED):
             total += _job_tokens(j)
-        else:  # QUEUED / RUNNING -> estimate
+        elif j.status == JobStatus.RUNNING:
+            # #1567/#1625: a running upload or connector run writes what it has used so far
+            # onto its row; count that when it passes the stamped estimate.
+            total += max(_job_est_tokens(j), _job_tokens(j))
+        else:  # QUEUED -> estimate
             total += _job_est_tokens(j)
+    return total + _run_tokens(session, emails, since, scope, user_org)
+
+
+def _run_tokens(session: Session, emails: set[str], since, scope, user_org: dict) -> int:
+    """#1268: tokens this month's classic workflow runs launched by a member of the
+    department really spent (their step token counts). A run writes no translate_document
+    Job, so the department meter never saw them. Attributed by the launcher's current
+    membership, like an unstamped job."""
+    from app.models import StepRun, WorkflowRun
+
+    if not emails:
+        return 0
+
+    def _mine(actor, row_org=None) -> bool:
+        actor = (actor or "").strip().lower()
+        if actor not in emails:
+            return False
+        if scope is None:
+            return True
+        if row_org is not None:
+            return row_org == scope
+        return user_org.get(actor) == scope
+
+    total = 0
+    for created_by, tin, tout in session.exec(
+        select(WorkflowRun.created_by, StepRun.tokens_in, StepRun.tokens_out)
+        .join(StepRun, StepRun.workflow_run_id == WorkflowRun.id)
+        .where(WorkflowRun.started_at >= since)
+    ).all():
+        if _mine(created_by):
+            total += int(tin or 0) + int(tout or 0)
+    total += _open_run_tokens(session, _mine)
+    return total
+
+
+def _open_run_tokens(session: Session, mine) -> int:
+    """#1512: an open classic workflow run of a member (PENDING, QUEUED, RUNNING or PAUSED)
+    counts its paid steps not yet visited at one pass of its source tokens each, plus the
+    pre-flight output estimate, the department-token twin of project_budgets._open_run_usd. A
+    fan-out admitted one run at a time then sees the runs queued before it."""
+    from app.models import RunStatus, StepRun, WorkflowRun, WorkflowStep
+    from app.services.project_budgets import _PAID_STEP_TYPES, _run_source_tokens
+    from app.services.providers import est_output_tokens
+
+    total = 0
+    for run in session.exec(
+        select(WorkflowRun).where(
+            WorkflowRun.status.in_(
+                [RunStatus.PENDING, RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.PAUSED]
+            )
+        )
+    ).all():
+        if not mine(run.created_by):
+            continue
+        est_in = _run_source_tokens(session, run)
+        if est_in <= 0:
+            continue
+        visited = set(
+            session.exec(
+                select(StepRun.step_id).where(
+                    StepRun.workflow_run_id == run.id, StepRun.cost_usd.is_not(None)
+                )
+            ).all()
+        )
+        steps = session.exec(
+            select(WorkflowStep.id, WorkflowStep.step_type).where(
+                WorkflowStep.workflow_id == run.workflow_id
+            )
+        ).all()
+        paid = [sid for sid, st in steps if (st or "llm_agent") in _PAID_STEP_TYPES]
+        left = len([sid for sid in paid if sid not in visited]) if paid else int(not visited)
+        total += left * (est_in + est_output_tokens(est_in))
     return total
 
 
@@ -337,6 +418,18 @@ def department_for_actor(session: Session, email: str) -> str:
 
 # The message a caller shows when a department's monthly budget is used up.
 EXHAUSTED_MESSAGE = "Your department's translation budget for this month is used up."
+
+
+def refusal_for_actor(actor: str, org_id=None) -> str:
+    """#1268: the refusal message when `actor`'s department has used up its monthly token
+    budget, else "". For launch doors that carry only the launcher's email (workflow
+    runs)."""
+    with Session(engine) as session:
+        dept = department_for_actor(session, actor)
+    if not dept:
+        return ""
+    allowed, _remaining, msg = check(dept, org_id=org_id)
+    return "" if allowed else (msg or EXHAUSTED_MESSAGE)
 
 
 def check(department: str, now: datetime | None = None, org_id=None) -> tuple[bool, int, str]:

@@ -63,6 +63,7 @@ from app.filters.base import (
     check_unit_texts,
     decode_text_lossless,
     encode_text_lossless,
+    fold_breaks,
     note_source_encoding,
     read_text_upload,
     register,
@@ -830,7 +831,7 @@ def _escape(s: str, tabular: bool) -> str:
 
 
 def _render(translation: str, imap: dict, tabular: bool) -> str:
-    t = re.sub(r"[ \t]*(?:(?:\r\n|\r|\n)[ \t]*)+", " ", translation.strip())
+    t = fold_breaks(translation.strip(), " ", "blank")  # #927: linear
     out: list[str] = []
     pos = 0
     opened: list[str] = []  # pair ids whose opening markup was written, innermost last

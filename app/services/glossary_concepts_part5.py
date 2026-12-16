@@ -21,8 +21,8 @@ from app.services.glossary_concepts_common import (
     ConceptError,
     _concepts_share_a_term,
     _configured_pairs,
-    _pick_target_term,
     _sanitize,
+    _target_picker,
     _usable_source_terms,
     _utcnow,
     _valid_status,
@@ -34,11 +34,146 @@ from app.services.glossary_concepts_part2 import (
     _match_doc_concept_by_content,
     _refuse_doc_source_surface_collisions,
     _sanitize_counted,
+    content_match_index,
 )
 from app.services.glossary_concepts_part3 import create_entry_bindings
 from app.services.glossary_concepts_part4 import project
 
 log = logging.getLogger("loc_tms.glossary_concepts")
+
+#: #1380: the most terms one concept of a .glossary.json document may carry (a real concept has
+#: a few terms per language); past it the import is refused before any work.
+MAX_CONCEPT_TERMS = 1000
+
+
+def _doc_key(value, strip: bool = False):
+    """A (locale or surface) value of a document term or binding, as the import keys it."""
+    if isinstance(value, str):
+        return value.strip() if strip else value
+    return "" if value is None else repr(value)
+
+
+def _check_import_budget(session: Session, glossary_id: int, concepts: list) -> None:
+    """Refuse, before any write, a document whose import would exceed a budget:
+
+    * #1380/#1534: a concept may hold MAX_CONCEPT_TERMS distinct terms, counting the terms an
+      explicit ``bindings`` block creates, and the file MAX_DOCUMENT_ROWS terms in all;
+    * #1536: a homonym group may have MAX_SENSES_PER_ENTRY siblings, and the senses the
+      projector derives (base entries x group members) count toward MAX_DOCUMENT_ROWS;
+    * #1535: the sibling target selection (group terms x locale pairs) is bounded the same way.
+
+    Group figures include the group's members already stored in the glossary, so they are an
+    upper bound (a re-imported member counts twice)."""
+    from sqlalchemy import func
+
+    from app import config as _config
+    from app.services.glossary_concepts_part4 import MAX_SENSES_PER_ENTRY
+
+    limit = _config.MAX_DOCUMENT_ROWS
+    configured = _configured_pairs(session, glossary_id)
+    n_pairs = max(1, len(configured))
+    total_terms = 0
+    groups: dict[str, dict] = {}
+    for cdoc in concepts:
+        if not isinstance(cdoc, dict):
+            continue
+        tlist = cdoc.get("terms") if isinstance(cdoc.get("terms"), list) else []
+        blist = cdoc.get("bindings") if isinstance(cdoc.get("bindings"), list) else []
+        known = {
+            (_doc_key(t.get("locale") or ""), _doc_key(t.get("term")))
+            for t in tlist
+            if isinstance(t, dict)
+        }
+        from_bindings, binding_pairs = set(), set()
+        for b in blist:
+            if not isinstance(b, dict):
+                continue
+            sl, tl = _doc_key(b.get("source_locale") or ""), _doc_key(b.get("target_locale") or "")
+            from_bindings.add((sl, _doc_key(b.get("source_term") or "", strip=True)))
+            tt = _doc_key(b.get("target_term") or "", strip=True)
+            if tt:
+                from_bindings.add((tl, tt))
+            binding_pairs.add((sl, tl))
+        n = len(tlist) + len(from_bindings - known)
+        if n > MAX_CONCEPT_TERMS:
+            raise ConceptError(
+                f"A concept in this glossary file has more than {MAX_CONCEPT_TERMS} terms. "
+                "Nothing was imported."
+            )
+        total_terms += n
+        group = _sanitize(cdoc.get("homonym_group", ""))
+        if group:
+            g = groups.setdefault(
+                group, {"members": 0, "entries": 0, "terms": 0, "pairs": set(configured)}
+            )
+            g["members"] += 1
+            # whichever member is the base enforces its bindings, or each term per pair
+            g["entries"] = max(g["entries"], len(blist) if blist else n * n_pairs)
+            g["terms"] += n
+            g["pairs"] |= binding_pairs | {("", tl) for _, tl in configured}
+    if total_terms > limit:
+        raise ConceptError(
+            f"This glossary file has more than {limit} terms "
+            "(MAX_DOCUMENT_ROWS). Nothing was imported. Split it into smaller files."
+        )
+    if not groups:
+        return
+    # Members of these groups already stored, their entries and term counts: three queries.
+    stored_group: dict[int, str] = {
+        cid: hg
+        for cid, hg in session.exec(
+            select(GlossaryConcept.id, GlossaryConcept.homonym_group).where(
+                GlossaryConcept.glossary_id == glossary_id,
+                GlossaryConcept.homonym_group != "",
+            )
+        ).all()
+        if hg in groups
+    }
+    for hg in stored_group.values():
+        groups[hg]["members"] += 1
+    if stored_group:
+        for cid, sl, tl in session.exec(
+            select(
+                GlossaryEntry.concept_id, GlossaryEntry.source_locale, GlossaryEntry.target_locale
+            )
+            .join(GlossaryConcept, GlossaryConcept.id == GlossaryEntry.concept_id)
+            .where(
+                GlossaryEntry.glossary_id == glossary_id,
+                GlossaryConcept.glossary_id == glossary_id,
+                GlossaryConcept.homonym_group != "",
+            )
+        ).all():
+            if cid in stored_group:
+                g = groups[stored_group[cid]]
+                g["entries"] += 1
+                g["pairs"].add((sl or "", tl or ""))
+        for cid, count in session.exec(
+            select(GlossaryTerm.concept_id, func.count(GlossaryTerm.id))
+            .join(GlossaryConcept, GlossaryConcept.id == GlossaryTerm.concept_id)
+            .where(
+                GlossaryConcept.glossary_id == glossary_id,
+                GlossaryConcept.homonym_group != "",
+            )
+            .group_by(GlossaryTerm.concept_id)
+        ).all():
+            if cid in stored_group:
+                groups[stored_group[cid]]["terms"] += count
+    senses = pick_work = 0
+    for g in groups.values():
+        if g["members"] - 1 > MAX_SENSES_PER_ENTRY:
+            raise ConceptError(
+                f"A homonym group in this glossary file has more than {MAX_SENSES_PER_ENTRY} "
+                "sibling concepts. Nothing was imported."
+            )
+        senses += g["entries"] * g["members"]
+        # the projector's memoised picker scans each sibling once per locale pair (two picks)
+        pick_work += 2 * g["terms"] * len(g["pairs"])
+    if total_terms + senses > limit or pick_work > limit:
+        raise ConceptError(
+            f"Importing this glossary file would derive more than {limit} senses and terms "
+            "(MAX_DOCUMENT_ROWS) from its homonym groups. Nothing was imported. "
+            "Split the groups or the file."
+        )
 
 
 def from_v1(
@@ -75,6 +210,9 @@ def from_v1(
             f"This glossary file has more than {_config.MAX_DOCUMENT_ROWS} concepts "
             "(MAX_DOCUMENT_ROWS). Nothing was imported. Split it into smaller files."
         )
+    # #1380 #1534 #1535 #1536: every per-concept, per-document and per-group budget is
+    # checked before any write (see _check_import_budget).
+    _check_import_budget(session, glossary_id, (doc or {}).get("concepts") or [])
     # A.6/A.7: the concept-preserving import is UNGATED on every install (the inversion makes it
     # safe — it upserts only the NAMED concepts and derives the compat rows by projection, so it
     # can never rewrite an untouched pre-existing row, the round-7 write-through/prune class).
@@ -120,6 +258,7 @@ def from_v1(
     # content-identity reconcile excludes it so homonym siblings never collapse onto one concept
     # and a fresh import never re-matches a concept it just created in its own first pass.
     touched_concept_ids: set[int] = set()
+    match_index: dict | None = None  # #1226: built on first use, one query per import
     for cdoc in doc.get("concepts", []) or []:
         ext = _sanitize((cdoc.get("external_id") or "").strip())
         concept = None
@@ -154,8 +293,10 @@ def from_v1(
             # the import (a claimed stored concept is never reused, so homonym siblings do not
             # collapse, H-4). When nothing matches, mint below rather than steal.
             hg_doc = _sanitize(cdoc.get("homonym_group", ""))
+            if match_index is None:
+                match_index = content_match_index(session, glossary_id)
             concept = _match_doc_concept_by_content(
-                session, glossary_id, cdoc, hg_doc, touched_concept_ids
+                session, glossary_id, cdoc, hg_doc, touched_concept_ids, match_index
             )
         if concept is None:
             concept = GlossaryConcept(glossary_id=glossary_id, external_id=ext)
@@ -293,10 +434,8 @@ def from_v1(
                 srcs = _usable_source_terms(cterms, sl)
                 if not srcs:
                     continue
-                if any(
-                    _pick_target_term(cterms, tl, exclude_id=s.id, source_locale=sl) is not None
-                    for s in srcs
-                ):
+                pick = _target_picker(cterms, tl, source_locale=sl)  # #1380
+                if any(pick(s.id) is not None for s in srcs):
                     skipped += 1
                     log.warning(
                         "glossary %s: concept %s carries an explicit bindings block and is NOT "
@@ -349,6 +488,7 @@ def from_v1(
         for cid in touched_concept_ids:
             cterms = t_terms.get(cid, [])
             for sl, tl in cfg_pairs:
+                pick = _target_picker(cterms, tl, source_locale=sl)  # #1380
                 for src in _usable_source_terms(cterms, sl):
                     # round-4 M1: mirror _project_pair's GUARD, not just its key. _project_pair
                     # emits an entry for a pair ONLY when the concept has a usable TARGET for it
@@ -358,7 +498,7 @@ def from_v1(
                     # satisfy the fail-closed guard for a NEW import that projects nothing (gate
                     # round-4 M1, case A). A key only belongs here when this concept would
                     # actually project for the pair.
-                    tgt = _pick_target_term(cterms, tl, exclude_id=src.id, source_locale=sl)
+                    tgt = pick(src.id)
                     if tgt is None and not src.dnt:
                         continue
                     # mirror _project_pair's key: an exact/wildcard source keeps its own

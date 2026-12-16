@@ -1,11 +1,77 @@
 # Localization OS
 
+Connector access: credentialed Drupal API prefixes and enabling Jira comment translation
+require an admin. Restricted Jira comments and Service Management internal notes are skipped.
+Changing a Zendesk email requires a replacement API token. Non-admin scope lists must be text,
+preserve field exclusions, and cannot replace a configured category with another section or
+folder. Airtable webhook source overrides follow the connection-edit admin rule even when
+the saved source is blank. Pull, push, test, browse and rotation use per-user and per-org
+long-work limits (429); exhausted processing capacity returns 503. Salesforce field
+rediscovery hides resolver details. Schedules charge the enabling member's department;
+webhooks charge the connection creator's department and obey its token budget.
+A member who is gone or now in another org is not charged; the run proceeds unattributed.
+Org moves revoke the owner's SCIM tokens and report the count. Replace the IdP token to
+resume sync. SCIM cannot adopt or reactivate disabled unmanaged LDAP/OIDC/SAML accounts;
+passwordless adoption is limited to local/SCIM accounts that have never signed in.
+Remote admin unlock requires remote_admin_enabled. Inactive or other-customer project
+membership targets answer like unknown emails. Re-created accounts do not own older jobs
+or exports, and moving them does not claim older orphan jobs.
+Connector safety: OAuth links expire after 10 minutes and complete once; busy authorization
+requests may return 429. Client metadata fetches share one limit per IPv4 /24 or IPv6 /48.
+JSON limits apply after decoding and inside MCP tool text. Targeted Zendesk and Confluence
+batches fetch every named id (up to 100, or the fetch limit when higher) and refuse longer lists. A full Confluence webhook
+backlog returns 429 for retry without discarding queued ids. Invalid Confluence page ids
+and unknown Jira keys do not block valid ids in the same batch. Failed connector runs count
+booked tokens across retries. Server boot fails interrupted synchronous
+connector jobs so new runs can start. Queued jobs use the same blocked-or-unreachable message.
+Image uploads and translations, bulk key writes and translation launches, and judge Try
+requests use bounded concurrent work. When your
+account or organization is at its limit, the API returns 429; web forms show a busy
+message. Wait for existing work to finish before retrying. Vendor returns share these limits; a
+concurrent duplicate return is refused with 409 before admission.
+
+Bulk key upserts are limited to MAX_DOCUMENT_ROWS entries times active target languages (413
+above the limit). JSON uploads over REQUEST_MAX_JSON_BODY_BYTES (4 MiB by default) must be flat
+objects of scalar fields; text beyond Latin-1 may appear only in short fields (64 KiB, such
+as a file name), otherwise they return 413. Base64 fields must be strings. Use multipart for large files. TMX multipart accepts one file, at most eight
+fields and at most 64 KiB per field. PDF OCR has a 120-second phase budget; split a refused
+scanned document into smaller files. The local engine Test uses the same 20-second total budget
+as other engine probes.
+
+Anonymous pending bodies have a separate allowance so signed-in writes retain capacity; complete
+small sign-in bodies can still proceed when that allowance is full. A session awaiting a
+password change or newly required MFA gets the anonymous body limit. Ending a session for
+missing required MFA revokes its session generation. Closing a translation stream cancels queued
+engine calls and saves results of calls already running. Unsupported vendor response encodings
+count as failed delivery attempts with retry backoff and dead-letter escalation on exhaustion.
+Security boundaries: query mail quotes subjects and attributes and quotes posts; human
+and vendor senders have the same hourly per-recipient mail limit. Notification names have
+links and formatting neutralized. Email channels accept at most 20 recipient entries of
+254 characters each and 5120 characters of recipient text. Delivery and test sends reserve
+capacity across organizations. My work and counts hide hidden-key threads below manager
+rank; export lists recheck current access. Prompt-tap pages read only the current org's
+action files and retain a bounded page. Vendor polls and retries rotate across orgs off
+the scheduler thread. Vendor Studio allows one concurrent QA advice request per account.
+With login enabled, anonymous API requests receive 401 before path or method validation.
+Database backup and conversion refuse unsafe POSIX ancestors. MCP local uploads validate
+the opened handle; output paths, imported label metadata and inline remote IDs are external
+content. Admin tools require the admin or all toolset, not ops or workflows alone.
+
 Custom project fields: managers (for one customer; they change only their own) and admins (any, including org-wide) define typed fields for projects (text, long text, number, date,
 select, URL, and a link to an external ticket such as a Jira issue with a key and label). Values are
 set per project on the project page, the CLI (`project create --field`, `project set-field`), the
 API (`PATCH /api/projects/{pid}/fields`, `custom_fields` on project create and every project
 response, filter `?field.<key>=`, sort `?sort=field.<key>`) and MCP (`manage_custom_fields`,
 `set_project_fields`). Only https URLs are accepted; a field with values is archived, never deleted.
+
+Export safety: added AsciiDoc attribute quotes are encoded or refused. Markdown checks
+respect paragraph, heading and list boundaries; changed MDX lines escape unmatched backticks.
+MDX exports also refuse newly exposed expressions or JSX across lines.
+XSLT refuses changes to text referenced by scripts/styles, and markup changes in stylesheet
+literals when values are written without escaping. CSV/TSV exports, including Bilingua,
+quote potential formula fragments and insert an apostrophe before formula triggers after
+internal separators. Airtable write-back makes added HTML and unsafe rich-text links inert;
+a new script address keeps the source value.
 
 Document and project deletion responses include `cascade.file_pending`. A nonzero
 count means records were deleted but upload erasure is pending. Failed storage
@@ -179,10 +245,13 @@ and re-locks them; approved or edited segments keep their text and only show the
 
 Customer names (#617): a create or rename that would give a customer the same name as another in its
 org (trimmed, case ignored) is refused: web 409 page, `/api` 409 with `existing_id`, CLI exit 2. Names that
-already collide show ` (#id)` after the name in every customer picker.
+already collide show ` (#id)` after the name in every customer picker. A customer-bound account may not rename
+its customer at all (web and `/api` 403, #1279).
 
 MCP tool list (#751): `GET /api/account` returns `scopes`, the calling key's own grants (sorted, `api`
-always present; never another key's), and `account show --remote` prints them. The MCP server's tool list
+always present; never another key's), and `account show --remote` prints them. It also returns
+`sees_all_projects` (#919): false for a customer-bound account or a project-scoped one (`project_scoping`),
+so a relying app with no ring of its own (Vendor Studio) refuses it. The MCP server's tool list
 hides every tool whose scope the key lacks, and `whoami` reports `scopes` and `toolsets`.
 `LOC_STUDIO_MCP_TOOLSETS` (for example `orientation,connectors`) loads a named subset: the tool families
 plus `connectors` and `admin`; a tool outside it is neither listed nor callable. Over HTTP an `X-Loc-Toolsets`
@@ -196,6 +265,17 @@ limits. XLSX worksheet structure is checked before loading, including sparse/mer
 hyperlinks, comments and tables. XLSX_MAX_CELLS now defaults to 500000 (was 250000), accepting
 a 20000 x 14 catalog while retaining rectangle bounds because empty cells consume memory.
 DOCX_MAX_PARAGRAPHS defaults to 50000, including empty and table paragraphs.
+Filter safety: IDML, ICML, XLIFF, TTX and Trados manifests enforce total XML attribute
+limits. OpenDocument, EPUB and Visio enforce markup totals across package parts; XLSX
+export bounds metadata and root relationships. Apple .strings entries are capped with
+or without quotes. Fluent label paths are limited to 1024 characters; YAML paths to 64
+parts, counting all stored scalars. ITS selectors refuse unions and search the tree
+once, from the root or root element. SRX profiles allow 200 language maps, repeat
+bounds up to 1000, pattern expansion up to 20000 and 200000 repeat units per profile;
+locale resolution shares the paragraph deadline. Simplify refused profiles or split files.
+XHTML exports refuse unknown XML encodings. Under DOCX ship policy, repeated run tokens
+receive source formatting once. Trados return packages refuse duplicate Windows paths,
+including Unicode case and trailing-dot or trailing-space aliases.
 OpenDocument (odt, ott, ods, ots, odp, otp, odg, otg) uploads go through the same zip checks plus
 a markup budget; a DOCTYPE or a password-protected package is refused with a plain message.
 EPUB 2/3 (.epub) goes through the same ZIP checks; OPF title/description, spine XHTML, nav and NCX labels are translated, CSS/fonts/images kept, DRM-encrypted EPUBs refused.
@@ -219,6 +299,13 @@ MAX_DOCUMENT_ROWS (default 500000 segment rows, segments x target languages); ov
 is a 413 with a plain reason and nothing is stored. The same limits apply to connector pulls,
 adding a target language to a document, key-file imports (JSON, PO),
 vendor XLIFF returns and, as MAX_DOCUMENT_ROWS entries per import, TMX, TBX and glossary imports.
+A .glossary.json concept may carry at most 1000 terms, counting the terms its bindings add.
+The senses a homonym group derives count toward MAX_DOCUMENT_ROWS (counting group members
+already in the glossary), and a homonym group allows at most 2000 siblings. TMX and TBX files
+that declare XML entities or DTD attribute defaults are refused before parsing; a DOCTYPE that
+only names an external DTD is accepted. Strict TBX refusals never quote text from the file. LQA re-score
+requires the exact document locale spelling and keeps earlier findings if no segments
+were scored.
 Sentence splitting (segmented mode): the built-in splitter does not break after common
 abbreviations (e.g., i.e., incl., ext., approx., vs., Mr., Dr., single-letter initials; Max., No.,
 p. before a number; per source language z. B., bzw., p. ex., Sra., Sig., bijv.); "etc." at a real
@@ -292,6 +379,8 @@ Send sdl_new_project=1 with customer_id (and optional name) and no project_id to
 project from the package instead: its languages come from the package's .sdlproj.
 GET /api/projects/{id}/export?sdl_return_package=1 returns one .sdlrpx return package: the
 package's .sdlproj (PackageType set to ReturnPackage) plus the translated SDLXLIFF files.
+It refuses when two documents claim the same file of the package (imported twice); a stored
+package part uploaded as a document is refused (upload the original .sdlppx).
 Zipped XLIFF packages (memoQ .mqxlz, WorldServer .xlz and .wsxz) are one document each: every
 XLIFF inside is translated under the same rules (WorldServer lock_status="locked" and
 translation_status="finished" are protected too) and every other member comes back unchanged.
@@ -336,6 +425,8 @@ XML, DITA (.dita/.ditamap/.bookmap) and DocBook 4.5/5 (.dbk or .xml) translate i
 W3C ITS 2.0 rules (its:translate, its:withinText, its:locNote, xml:space, in-file <its:rules>);
 DITA and DocBook use bundled rule sets (code, draft-comment, remark and conref stay
 untranslated). DOCTYPEs are never resolved; a DTD internal subset is refused (HTTP 422).
+An ITS rule selector or locNotePointer must be a path to elements or attributes; one that
+computes a value (concat(), a comparison) is refused.
 Mozilla formats: .dtd entity files and Fluent .ftl files (UTF-8 only). DTD entity values and
 Fluent message values, attributes and select-expression variants are the units; placeables
 ({ $name }, { -brand }) are kept as written; Fluent terms are never translated unless the
@@ -457,7 +548,8 @@ ZIP batch upload (.zip on web upload, POST /api/documents, `doc upload`): one do
 supported file inside, named by its folder path (intro.md in folder guide becomes guide__intro.md); the
 response lists created `documents`, `skipped` members (unsupported, nested .zip, symlink,
 system file, duplicate) and `failed` ones, never dropping a file silently. An absolute,
-drive or ".." path, a compression bomb, or more than ZIP_BATCH_MAX_DOCUMENTS (500) files
+drive or ".." path, a compression bomb, or more than ZIP_BATCH_MAX_DOCUMENTS (500) documents
+(a Trados package counts one per target file)
 refuses the whole archive (413). Download it back with GET /api/projects/{id}/export?batch=ID
 (or `project export ID --batch ID`, or the project page's ZIP uploads list): a ZIP with one
 folder per language holding the original folder structure. Batch ids: `zip_batches` in
@@ -544,7 +636,8 @@ document upload) takes two optional headers. `Prefer: respond-async` answers 202
 once and runs the route in the background; `GET /api/jobs/{id}` then reports `running`, and when finished
 `result = {http_status, response}` (the route's own answer; `completed` below HTTP 400, else `failed`). A
 second identical background call from the same caller while the first runs gets the same job
-(`existing: true`). `Idempotency-Key: <1-255 visible ASCII>` keeps the first answer for 24 hours per caller
+(`existing: true`). At most 3 background calls per account (6 per org) run at once; more get 429
+`background_share_full` with Retry-After (8 in all, then 503 `background_busy`). `Idempotency-Key: <1-255 visible ASCII>` keeps the first answer for 24 hours per caller
 and route: a repeat replays it (`Idempotent-Replayed: true`), a repeat while it runs gets the job (202) or
 409 `idempotency_in_progress`, the same key on another request is 422 `idempotency_key_reused`; 408, 409,
 429 and 5xx answers are not kept. MCP: connector_sync/translate/push/pull,
@@ -591,8 +684,16 @@ segments are collapsed by default.
   - LDAP transport: certificate and hostname validation is mandatory. Bare hosts use LDAPS;
     ldap:// requires StartTLS before binding. ldap_ca_cert is a non-secret PEM CA bundle
     path (blank: system roots), available on the Security page, admin ldap config --ca-cert,
-    config set, GET/POST /api/admin/ldap, and MCP manage_install get_config/set_config. MCP set_config
+    config set and GET /api/admin/ldap. Every LDAP key, and the OIDC trust anchor (sso_enabled,
+    sso_issuer, sso_client_id, sso_client_secret, sso_trust_unverified_email, sso_default_role),
+    is host-only: /api and MCP set_config refuse it with LOCAL-ONLY. So are the SMTP relay
+    (smtp_host, smtp_port, smtp_tls, smtp_user, smtp_password) and app_base_url. MCP set_config
     forwards values as given (null, list and object are refused); MCP connector_translate needs item_ids.
+    Spend caps over MCP only go down: manage_install set_config may lower spend_cap_usd (a
+    positive value no higher than the current one, any positive value where none is set) and
+    refuses spend_period outright; manage_admin_ops set_budget may set
+    or lower a department budget but never raise or remove it. A person raises caps on the web, the
+    CLI or /api. Editor AI alternatives and tag repair are booked to the project's spend meter.
     CLI: every admin ldap/oidc/retention config write changes a security-sensitive setting, so off a
     terminal it needs --yes (nothing is written without it). CLI verbs that spend on a provider
     (context ab, style-guide ab, lqa qe-compare, lqa jev-refine, tagging repair) print an estimate
@@ -636,12 +737,17 @@ segments are collapsed by default.
     translation memory, the tm_match fill-and-lock step, and the approved glossary/termbase.
   - [quality-lqa-evaluations](docs/architecture/quality-lqa-evaluations.md): MQM LQA scoring
     and its safety guards, the QE routing gate with its opt-in Jev auto-fix loop (an LLM
-    post-editor re-scored by the Jev judge). LQA gate rule:
+    post-editor re-scored by the Jev judge).
+    POST /documents/{id}/lqa/run with a paid judge engine reserves on the department and project
+    budgets first and is refused when either is used up. LQA gate rule:
     an "identical to source" finding on a numbers-or-punctuation-only segment that matches
     its source is advisory (neutral, per segment in segmented LQA; full-text documents keep the finding); Locale
     convention and Accuracy/Number findings are never downgraded.
   - [connectors](docs/architecture/connectors.md): the connector framework and registry, the
     shared translate flow with its egress guard and write ceiling, budgets, and the Prompt Tap.
+    Webhook intake (POST /webhooks/connectors/{id}): at most 5 webhook translate jobs wait per
+    connection; a delivery past that is answered 429 and left unsettled, so the sender's retry is
+    processed once the backlog drains.
     HubSpot connections authenticate with a HubSpot Service Key (Bearer token, 'content' scope);
     Service Keys replace Private Apps for new HubSpot accounts. There are 28 connector kinds and none
     is archived (Confluence, Zendesk, Document360, Freshdesk, Zoho Desk, Intercom, Salesforce
@@ -672,12 +778,21 @@ segments are collapsed by default.
     Scope fields are admin only once a connection holds a saved credential (web form and /api answer
     403 to anyone else): Jira jql, Confluence space_key and cql, ServiceNow knowledge_base and kb_category,
     Notion parent_page_id; Airtable base_id and table follow the same rule.
+    On such a connection a non-admin may only narrow the content scope settings (types, fields, paths,
+    views, caps); widening, clearing or raising them is admin only (403).
+    Jira pending list: POST /api/connectors/{cid}/jira/clear-pending (admin) empties it without
+    translating; CLI connector jira-clear-pending. Not an MCP tool (NEVER_COVER, like translate-pending).
   - [surfaces-and-parity](docs/architecture/surfaces-and-parity.md): the web/CLI/api/MCP
     surfaces, the web+CLI parity doctrine, the mirror guards, and the MCP NEVER_COVER set.
     The MCP server sends agent instructions, a title and permission annotations per tool
     (readOnlyHint, destructiveHint, idempotentHint, openWorldHint), structuredContent with an
     outputSchema, and a JSON last line on every tool error (code, http_status, retryable,
     retry_after_s, required_scope); see integrations/mcp-server/README.md.
+  - [tools](docs/architecture/tools.md): how a tool is declared once, with @locos_tool on
+    its handler (shaped like LangChain's @tool) or as an app/tools/<name>.tool.json file that
+    makes one /api request, and the two files generated from those declarations: the
+    catalog app/tools/manifest.json and the MCP registry's TOOLS block that the parity
+    checks read.
   - [terminology](docs/architecture/terminology.md): the concept/term store beneath the compat
     termbase, TBX interchange and conformance, and term extraction.
   - [data-export](docs/architecture/data-export.md): the full-object-graph export, over the ExportStore port.
@@ -721,6 +836,9 @@ segments are collapsed by default.
     setup authoring, project templates, and the onboarding checklist.
   - [context-and-adaptation](docs/architecture/context-and-adaptation.md): the Context Package,
     in-run adaptive feedback, and the context A/B harness.
+    Context and style A/B (web, /api, CLI, MCP) reserve their estimated tokens on the caller's
+    department and the project budget before any engine call; a used-up budget is refused
+    (/api 429, a CLI error, a web error banner).
   - [inline-tags](docs/architecture/inline-tags.md): the inline-tag mask/restore, deterministic and
     LLM tag repair, and batch re-verification.
   - [style-guides](docs/architecture/style-guides.md): the approvable customer-scoped style guide
@@ -747,6 +865,8 @@ segments are collapsed by default.
   SemIf on a GPU box, on the same PC or over Tailscale, Kev notes, auto-fix, troubleshooting.
 - [Deployment](docs/DEPLOY.md); the generic hosted-instance kit is in
   [deploy/aws-hosted](deploy/aws-hosted/README.md).
+- [Upgrading to 1.4](docs/releases/1.4.0.md): the tool registry (one declaration per MCP tool, JSON tool files),
+  a style guide budget per engine, broad security hardening, base image updates and four additive migrations.
 - [Upgrading to 1.3.1](docs/releases/1.3.1.md): opentelemetry-api 1.45.2 (security update); no migration.
 - [Upgrading to 1.3](docs/releases/1.3.0.md): Bilingua 0.10.0, base image and dependency security updates, one
   small additive migration.
@@ -901,6 +1021,10 @@ hits per group (1 to 25, offset pages one group). It does not search inside docu
 search dialog with live results, Enter opens /search. CLI: search <text> (--remote capable). MCP:
 search_workspace. See docs/architecture/surfaces-and-parity.md.
 
+Queries (POST /api/queries, web /queries, CLI query): one account may hold at most 50 open queries per project (closing one frees a slot; over the limit the open is refused with a 409). Query mail is limited to 30 mails per author per recipient per hour; past it the post still lands in the app and only the mail is skipped. Opening and replying on the web and over /api share one per-user rate budget (429 with Retry-After past it). Query mail goes only to people who can still open the thread, and a vendor's text is quoted and labelled as coming from the vendor.
+
+Data export (GET /api/exports/{run_uuid}/artifact, web /exports, CLI export download): An artifact built for a manager (hidden keys, spend columns) is a 404 to its creator after a demotion below manager; so are its status and its job result, which also follow project access.
+
 MT formality (#617 item 7): formality is set per TARGET LANGUAGE at three levels and resolved most
 specific first: document override, then project setting, then customer default, then none (no
 instruction, today's prompts). Values: formal, informal, auto (no instruction; at a level it stops the
@@ -945,3 +1069,5 @@ CMS via MCP (#754): the mcp_cms connector speaks MCP 2026-07-28 (stateless: serv
 _meta, Mcp-Method / Mcp-Name / Mcp-Param-* headers, no session) and falls back to the initialize
 handshake for older servers. Connection settings mcp_protocol (auto, legacy, 2026-07-28) and
 call_timeout_s (5 to 300, default 30) are on the web form, the CLI config and the API.
+
+Paid OCR and image vision uploads count toward project USD and department token budgets while running and after failures. Billed retry attempts count too. AI setup authoring, Ask/Draft and glossary suggestions respect department budgets; document glossary suggestions also respect the project budget and use its engine. Busy AI helpers or exhausted budgets can return 429. Image recognition escalates at most 10 regions, with crops bounded to 1024 pixels per edge; outside test mode an embedded mock region sidecar cannot ask for escalation. Exports below manager refuse stale or legacy templates in projects with hidden keys; a manager can re-import the source file to refresh template provenance. Tenant engine checks use the same refusal for private and unresolved targets.

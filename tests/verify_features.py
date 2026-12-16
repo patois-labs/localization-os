@@ -55,6 +55,7 @@ from fastapi.testclient import TestClient
 
 from app import editions
 from app import features as F
+from app import main as main_app
 from app.cli.__main__ import build_parser
 from app.cli.__main__ import main as cli_main
 from app.db import init_db
@@ -485,9 +486,26 @@ def _sweep_removed(f):
             c = TestClient(app)
             for url in routes:
                 r = c.get(url, follow_redirects=False)
-                assert r.status_code == 404, (
-                    "feature %r OFF (auth=%s): %s returned %d, not 404 (non-enumerable "  # noqa: UP031
-                    "even before auth)" % (f.slug, auth, url, r.status_code)
+                # security run 4 (#1349): with the wall on, an anonymous caller gets the
+                # wall's 303 for a walled page whether the feature is on or off, so the
+                # switch cannot be mapped (a 404 here, against 303 for every other page,
+                # was the tell). Other wall-exempt paths (/utcp, ...) keep the 404.
+                walled = (
+                    auth == "1"
+                    and r.status_code == 303
+                    and r.headers.get("location", "").startswith("/auth/login")
+                    and not url.startswith(main_app._ALLOW_PREFIX)
+                    and url not in main_app._ALLOW_EXACT
+                )
+                # security run 5 (#1514): an anonymous /api probe gets the key gate's 401
+                # whether the feature is on or off.
+                walled = walled or (auth == "1" and url.startswith("/api") and r.status_code == 401)
+                # ... and a signed webhook answers as the live route does (it checks the
+                # signature before its switch): 405 to a GET, 403 to an unsigned POST.
+                walled = walled or (url.startswith("/webhooks/") and r.status_code in (403, 405))
+                assert r.status_code == 404 or walled, (
+                    "feature %r OFF (auth=%s): %s returned %d, not 404 or the wall's "  # noqa: UP031
+                    "303" % (f.slug, auth, url, r.status_code)
                 )
             if auth == "0":
                 assert c.get("/").status_code == 200, (
@@ -716,7 +734,9 @@ def check_gate_audit_parity():
         anon = TestClient(app)
         before = _count()
         r = anon.post("/images/upload", data={}, follow_redirects=False)
-        assert r.status_code == 404, ("anon POST disabled feature", r.status_code)
+        # security run 4 (#1349): the wall (or CSRF) answers an anonymous probe of a walled
+        # page before the feature gate, so a switched-off feature looks like any other page.
+        assert r.status_code in (303, 403, 404), ("anon POST disabled feature", r.status_code)
         assert _count() == before, "an anonymous probe wrote an audit row (must not)"
 
         # authenticated probe -> 404, exactly ONE row
@@ -777,7 +797,17 @@ def check_noncanonical_value_fails_off():
         c = TestClient(app)
         for url in routes:
             r = c.get(url, follow_redirects=False)
-            assert r.status_code == 404, (
+            # security run 4 (#1349): an ANONYMOUS probe of a walled web page gets the
+            # login wall's 303 whether the feature is on or off (not served either way).
+            walled = r.status_code == 303 and r.headers.get("location", "").startswith(
+                "/auth/login"
+            )
+            # security run 5 (#1514): an anonymous /api probe gets the key gate's 401 whether
+            # the feature is on or off (not served either way).
+            unauthorized = url.startswith("/api") and r.status_code == 401
+            assert (
+                r.status_code == 404 or (walled and not url.startswith("/api")) or unauthorized
+            ), (
                 "non-canonical 'true': %s returned %d, not 404 (must fail toward OFF)"  # noqa: UP031
                 % (url, r.status_code)
             )
@@ -1284,7 +1314,7 @@ def check_refusal_text_truth():
             if not f.cards:
                 continue
             _set(f.setting_key, "0")
-            expected = {"ok": False, "error": "Not found."}
+            expected = {"ok": False, "error": F.REMOVED_REFUSAL}  # "Not Found" (#1514)
             if f.semantics == "removed":
                 route = next(p for p in _feature_routes(f) if p.startswith("/api/"))
                 middleware = c.get(route, headers=headers)
@@ -1347,7 +1377,10 @@ def check_refusal_text_truth():
                 if method == "GET" or not any(F._matches(p, path) for p in child.api):
                     continue
                 r = c.request(method, _concretize(path), headers=headers, json={})
-                assert r.status_code == 404 and r.json() == {"ok": False, "error": "Not found."}
+                assert r.status_code == 404 and r.json() == {
+                    "ok": False,
+                    "error": F.REMOVED_REFUSAL,
+                }
             for args in (["add", "1", "missing.png"], ["rm", "1", "1"], ["set-primary", "1", "1"]):
                 rc, output = _run_cli(["--json", "keys", "image", *args])
                 assert rc != 0 and f"(setting {off.setting_key}=0)." in json.loads(output)["error"]

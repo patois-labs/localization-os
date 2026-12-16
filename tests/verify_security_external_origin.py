@@ -46,6 +46,14 @@ def request(path="/auth/saml/acs", root="", host="attacker.example", scheme="htt
     )
 
 
+def _saml_or_error(fn):
+    """#827: with no fixed SAML identity the SP values refuse instead of using the Host."""
+    try:
+        return fn()
+    except saml.SamlError:
+        return "SamlError"
+
+
 def outputs(client, raw):
     req = request()
     inv = SimpleNamespace(
@@ -75,14 +83,16 @@ def outputs(client, raw):
     assert user.status_code == 200, user.text
     manual = client.get("/utcp")
     assert manual.status_code == 200, manual.text
-    prepared = saml._prepare(req, routed_path=routing.route_path(req.scope))
+    prepared = _saml_or_error(lambda: saml._prepare(req, routed_path=routing.route_path(req.scope)))
     out = {
         "invitation": body,
         "scim_config": sp.json()["meta"]["location"],
         "scim_users": [u["meta"]["location"] for u in user.json()["Resources"]],
-        "saml_entity": saml._sp_entity_id(req),
-        "saml_acs": saml._acs_url(req),
-        "saml_prepare": {k: prepared[k] for k in ("https", "http_host", "server_port")},
+        "saml_entity": _saml_or_error(lambda: saml._sp_entity_id(req)),
+        "saml_acs": _saml_or_error(lambda: saml._acs_url(req)),
+        "saml_prepare": prepared
+        if prepared == "SamlError"
+        else {k: prepared[k] for k in ("https", "http_host", "server_port")},
         "utcp": [t["tool_call_template"]["url"] for t in manual.json()["tools"]],
         "oidc": oidc.redirect_uri(req),
         "connector_oauth": oauth.redirect_uri(req),
@@ -134,6 +144,10 @@ def main():
         )
         if name == "saml_prepare":
             expected = {"https": "on", "http_host": "tms.example.com", "server_port": "443"}
+        if name == "saml_entity":
+            expected = "https://tms.example.com/auth/saml/metadata"
+        if name == "saml_acs":
+            expected = "https://tms.example.com/auth/saml/acs"
         check(name, lambda name=name, expected=expected: equal(configured[name], expected))
 
     def precedence():
@@ -163,16 +177,36 @@ def main():
         settings.set_many({"app_base_url": ""})
         equal(settings.external_base_url(), "")
         equal(settings.external_base_url(request("/login", "/tms")), "http://attacker.example/tms")
-        # Exact historical fallback strings, including explicit default ports and IPv6.
-        for host, scheme, expected in (
-            ("attacker.example:80", "http", ("off", "attacker.example:80", "80")),
-            ("attacker.example:443", "https", ("on", "attacker.example:443", "443")),
-            ("attacker.example:8080", "http", ("off", "attacker.example:8080", "8080")),
-            ("[::1]:8443", "https", ("on", "::1:8443", "8443")),
-        ):
+        # #827: no app_base_url and no explicit SAML identity -> SAML refuses for every Host.
+        hosts = (
+            ("attacker.example:80", "http"),
+            ("attacker.example:443", "https"),
+            ("attacker.example:8080", "http"),
+            ("[::1]:8443", "https"),
+        )
+        for host, scheme in hosts:
+            req = request(host=host, scheme=scheme)
+            for fn in (
+                lambda req=req: saml._prepare(req, routed_path=routing.route_path(req.scope)),
+                lambda req=req: saml._sp_entity_id(req),
+                lambda req=req: saml._acs_url(req),
+            ):
+                equal(_saml_or_error(fn), "SamlError")
+        # An explicit ACS URL pins scheme, host, port and the ACS path, whatever the Host.
+        settings.set_many(
+            {
+                "saml_sp_entity_id": "https://sp.example.test/auth/saml/metadata",
+                "saml_sp_acs_url": "https://sp.example.test:8443/tms/auth/saml/acs",
+            }
+        )
+        for host, scheme in hosts:
             req = request(host=host, scheme=scheme)
             prepared = saml._prepare(req, routed_path=routing.route_path(req.scope))
-            equal(tuple(prepared[k] for k in ("https", "http_host", "server_port")), expected)
+            equal(
+                tuple(prepared[k] for k in ("https", "http_host", "server_port", "script_name")),
+                ("on", "sp.example.test:8443", "8443", "/tms/auth/saml/acs"),
+            )
+        settings.set_many({"saml_sp_entity_id": "", "saml_sp_acs_url": ""})
         settings.set_many({"app_base_url": "https://tms.example.com"})
         built = saml.build_settings(request(), require_idp=False)["sp"]
         equal(built["entityId"], "https://tms.example.com/auth/saml/metadata")
@@ -311,6 +345,9 @@ def main():
             for root in ("", "/tms"):
                 for path in ("/auth/saml/acs", root + "/auth/saml/acs"):
                     req = request(path, root)
+                    if not base:
+                        equal(_saml_or_error(lambda req=req: saml._acs_url(req)), "SamlError")
+                        continue
                     equal(
                         OneLogin_Saml2_Utils.get_self_url_no_query(
                             saml._prepare(req, routed_path=routing.route_path(req.scope))
@@ -460,9 +497,10 @@ PINNED = {
     ),
     "scim_config": "http://attacker.example/scim/v2/ServiceProviderConfig",
     "scim_users": ["http://attacker.example/scim/v2/Users/1"],
-    "saml_entity": "http://attacker.example/auth/saml/metadata",
-    "saml_acs": "http://attacker.example/auth/saml/acs",
-    "saml_prepare": {"https": "off", "http_host": "attacker.example", "server_port": "80"},
+    # #827: SAML never derives its SP identity from the Host; unset it refuses.
+    "saml_entity": "SamlError",
+    "saml_acs": "SamlError",
+    "saml_prepare": "SamlError",
     "utcp": [
         "http://attacker.example/api/batches/{batch_id}",
         "http://attacker.example/api/capabilities/{slug}",

@@ -563,6 +563,45 @@ def _resolve_fast(sc: _Scope) -> tuple:
     return ()
 
 
+def scope_project_orgs() -> list:
+    """#818: the org of every enclosing AI scope (its project's, or its eval dataset's), in
+    order; None for a scope that names a row that is gone or has no org. Empty when no scope
+    is set. The engine ring (providers_hub._engine_org_refused) compares these with an
+    org-owned engine's org at run time, so an engine reference inherited from an install-wide
+    default can never carry one org's content to another org's engine."""
+    scopes = _SCOPES.get()
+    if not scopes:
+        return []
+    from sqlmodel import Session
+
+    from app.db import engine
+    from app.models import Document, EvalDataset, Project, Segment, WorkflowRun
+
+    out: list = []
+    with Session(engine) as s:
+        for sc in scopes:
+            doc_id = sc.document_id
+            if doc_id is None and sc.run_id is not None:
+                run = s.get(WorkflowRun, sc.run_id)
+                doc_id = run.document_id if run is not None else None
+            if doc_id is None and sc.segment_id is not None:
+                seg = s.get(Segment, sc.segment_id)
+                doc_id = seg.document_id if seg is not None else None
+            pid = sc.project_id
+            if pid is None and doc_id is not None:
+                doc = s.get(Document, doc_id)
+                pid = doc.project_id if doc is not None else None
+            if pid is not None:
+                proj = s.get(Project, pid)
+                out.append(getattr(proj, "org_id", None))
+            elif sc.eval_dataset_id is not None:
+                ds = s.get(EvalDataset, sc.eval_dataset_id)
+                out.append(getattr(ds, "org_id", None))
+            else:
+                out.append(None)  # ids that resolve to nothing: fail closed
+    return out
+
+
 def _resolve(sc: _Scope) -> tuple:
     if sc.resolved is not None:
         return sc.resolved

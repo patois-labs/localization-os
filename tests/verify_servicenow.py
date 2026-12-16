@@ -1072,6 +1072,8 @@ def main() -> None:
             "target_locales": "fr",
             "kb_category": CAT,
             "update_published": "0",
+            # the real form re-posts the stored cap (a blank one would widen it, #1221)
+            "max_articles": "7",
         }
         for k, v in (("update_published", "1"), ("knowledge_base", KB2)):
             r = web.post(

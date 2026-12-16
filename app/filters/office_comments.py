@@ -35,7 +35,6 @@ Documented in: docs/architecture/translation-pipeline.md
 from __future__ import annotations
 
 import io
-import posixpath
 import re
 import zipfile
 
@@ -107,21 +106,6 @@ def repack(data: bytes, changed: dict) -> bytes:
     return out.getvalue()
 
 
-def rels_name(part: str) -> str:
-    d, f = posixpath.split(part)
-    return posixpath.join(d, "_rels", f + ".rels")
-
-
-def resolve(part: str, target: str) -> str | None:
-    if target.startswith("/"):
-        path = posixpath.normpath(target.lstrip("/"))
-    else:
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
-    if path.startswith("..") or path.startswith("/") or path == ".":
-        return None
-    return path
-
-
 class _Pkg:
     """Read-only, lazily parsed view of an OPC package (names, rels, XML parts)."""
 
@@ -135,48 +119,57 @@ class _Pkg:
         self.roots: dict = {}
 
     def xml(self, name: str):
+        from app.filters import xlsx_guard
+
         if name not in self.names:
             return None
         if name not in self.roots:
-            self.roots[name] = parse_part(self.zf.read(name), self.label)
+            raw = self.zf.read(name)
+            # #1368: never more markup than xlsx_guard allows a whole workbook, even if a
+            # reader and the guard ever disagree again about which parts are read.
+            if raw.count(b"<") > xlsx_guard._Markup(self.label).ceiling:
+                raise xlsx_guard._Markup(self.label).refuse()
+            self.roots[name] = parse_part(raw, self.label)
         return self.roots[name]
 
     def rels(self, part: str) -> list[tuple[str, str, str]]:
-        """[(rId, type suffix, resolved path)] of the internal relationships of `part`."""
-        root = self.xml(rels_name(part))
-        out = []
-        if root is None:
-            return out
-        for rel in root:
-            if local(rel) != "Relationship":
-                continue
-            if (rel.get("TargetMode") or "").lower() == "external":
-                continue
-            path = resolve(part, rel.get("Target") or "")
-            if path is not None:
-                kind = (rel.get("Type") or "").rsplit("/", 1)[-1]
-                out.append((rel.get("Id") or "", kind, path))
-        return out
+        """[(rId, type suffix, resolved path)] of the internal relationships of `part`.
+
+        #1367, #1368: read by xlsx_guard's own helper (every direct child whatever its
+        tag, the last record of an Id winning, exact "External", absolute targets without
+        dot-segment normalising), so a comments part read here is one the guard counted."""
+        from app.filters import xlsx_guard
+
+        return [
+            (rid or "", (rel.get("Type") or "").rsplit("/", 1)[-1], rel["Target"])
+            for rid, rel in xlsx_guard.relationship_map(self.zf, part, self.label).items()
+            if xlsx_guard.internal(rel)
+        ]
 
 
 # ------------------------------------------------------------------------- Excel
 
 
 def _xlsx_sheets(pkg: _Pkg) -> list[tuple[str, str]]:
-    """[(sheet name, worksheet part)] in workbook order (chartsheets have no cells)."""
-    wb_part = next((p for _r, k, p in pkg.rels("") if k == "officeDocument"), None)
-    wb = pkg.xml(wb_part) if wb_part else None
-    if wb is None:
+    """[(sheet name, worksheet part)] in workbook order (chartsheets have no cells).
+
+    #1208, #1367, #1368: chosen by xlsx_guard's own helpers, so every comments part read
+    here is one the guard has already bounded: the workbook named in [Content_Types].xml,
+    and the sheets the guard scans (direct children of the workbook's <sheets> with an
+    r:id, resolved through the same relationship records)."""
+    from app.filters import xlsx_guard
+
+    if "[Content_Types].xml" not in pkg.names:
         return []
-    by_id = {rid: (kind, path) for rid, kind, path in pkg.rels(wb_part)}
+    wb_part = xlsx_guard.manifest_parts(pkg.zf, pkg.label)[0]
+    if wb_part not in pkg.names:
+        return []
+    by_id = xlsx_guard.relationship_map(pkg.zf, wb_part, pkg.label)
     out = []
-    for el in wb.iter():
-        if local(el) != "sheet":
-            continue
-        rid = next((v for k, v in el.attrib.items() if k.endswith("}id")), None)
-        kind, path = by_id.get(rid, ("", ""))
-        if kind == "worksheet" and path in pkg.names:
-            out.append((el.get("name") or "", path))
+    for sheet, rel in xlsx_guard.workbook_sheets(pkg.zf, wb_part, by_id, pkg.label)[1]:
+        kind = (rel.get("Type") or "").rsplit("/", 1)[-1]
+        if xlsx_guard.internal(rel) and kind == "worksheet":
+            out.append((sheet.get("name") or "", rel["Target"]))
     return out
 
 

@@ -37,13 +37,17 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import zipfile
 from dataclasses import dataclass, field
 
 from lxml import etree
 
+from app import config
 from app.filters.base import Filter, InputLimitError, ParseResult, register
+
+_logger = logging.getLogger("loc_tms.sdl_package")
 
 MARKER = b"LOCOS-SDLPKG/1 "
 PACKAGE_EXTS = ("sdlppx", "sdlrpx")
@@ -56,6 +60,10 @@ MAX_TARGET_FILES = 500
 # Listing cap for skipped members (the count is always exact).
 MAX_LISTED = 200
 
+#: Security run 4 (#1333): a language code read from the .sdlproj must look like a language
+#: tag before it is used or named in a refusal; refusals reach the web page as the product's
+#: own error text, so free text from the file must never ride along.
+_LANG_TAG_RE = re.compile(r"[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8}){0,5}")
 _PKG_TYPE_RE = re.compile(rb"""(\bPackageType\s*=\s*)(["'])ProjectPackage\2""")
 
 
@@ -72,6 +80,7 @@ class PackageInfo:
     targets: list[dict] = field(default_factory=list)  # {path, locale, index}
     skipped: list[dict] = field(default_factory=list)  # {path, reason}
     skipped_total: int = 0
+    project_size: int = 0  # the .sdlproj's uncompressed size (one copy per document)
 
     def as_dict(self) -> dict:
         return {
@@ -115,10 +124,13 @@ def _parse_sdlproj(raw: bytes):
     if len(raw) > MAX_SDLPROJ_BYTES:
         raise InputLimitError("This Trados package's .sdlproj file is too large to read.")
     try:
-        return _parse_xml(raw)
+        return _parse_xml(raw, capped=True)  # #1559: manifests share the XML budget
     except ValueError as exc:
+        # #1333: the parser's detail can quote names from the file; it is logged, not shown.
+        _logger.info("sdl package: .sdlproj not readable: %s", str(exc)[:300])
         raise InputLimitError(
-            f"This Trados package's .sdlproj file could not be read: {exc}"
+            "This Trados package's .sdlproj file could not be read (it is not well-formed "
+            "XML, or it declares a DTD)."
         ) from exc
 
 
@@ -168,7 +180,7 @@ def inspect(data: bytes, filename: str = "") -> PackageInfo:
         if _local(root) not in ("PackageProject", "Project"):
             raise InputLimitError(
                 "This Trados package's .sdlproj is not a Trados project file "
-                f"(root element {_local(root)!r})."
+                "(its root element is not a Trados project)."
             )
         pairs = []
         for el in root.iter():
@@ -176,6 +188,16 @@ def inspect(data: bytes, filename: str = "") -> PackageInfo:
                 src = (el.get("SourceLanguageCode") or "").strip()
                 tgt = (el.get("TargetLanguageCode") or "").strip()
                 if src and tgt:
+                    if not (
+                        len(src) <= 35
+                        and len(tgt) <= 35
+                        and _LANG_TAG_RE.fullmatch(src)
+                        and _LANG_TAG_RE.fullmatch(tgt)
+                    ):
+                        raise InputLimitError(
+                            "This Trados package's .sdlproj names a language code that is "
+                            "not a language tag (SourceLanguageCode / TargetLanguageCode)."
+                        )
                     pairs.append((src, tgt))
         if not pairs:
             raise InputLimitError(
@@ -202,6 +224,7 @@ def inspect(data: bytes, filename: str = "") -> PackageInfo:
             project_name=(root.get("Name") or p_info.filename.rsplit(".", 1)[0]).strip()[:200],
             source_locale=source,
             target_locales=targets,
+            project_size=p_info.file_size,
         )
         for i, m in enumerate(infos):
             if i == p_index or m.is_dir():
@@ -229,7 +252,21 @@ def inspect(data: bytes, filename: str = "") -> PackageInfo:
             f"This Trados package has {len(info.targets)} target files; the limit is "
             f"{MAX_TARGET_FILES}. Ask the sender to split the package."
         )
+    if manifest_copy_bytes(info) > config.ZIP_MAX_UNCOMPRESSED_BYTES:
+        raise InputLimitError(
+            f"This Trados package's .sdlproj ({info.project_size} bytes) would be stored once "
+            f"for each of its {len(info.targets)} target files, over "
+            f"{config.ZIP_MAX_UNCOMPRESSED_BYTES} bytes in all. Ask the sender to split the "
+            "package."
+        )
     return info
+
+
+def manifest_copy_bytes(info: PackageInfo) -> int:
+    """The bytes of .sdlproj copies an import stores: every target file's document keeps the
+    whole manifest beside its SDLXLIFF (member_blob). #871: bounded like one archive's
+    inflated size, so a padded manifest cannot multiply into gigabytes of stored originals."""
+    return info.project_size * len(info.targets)
 
 
 def member_blob(data: bytes, info: PackageInfo, target: dict, zf=None) -> bytes:

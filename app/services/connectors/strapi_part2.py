@@ -534,6 +534,12 @@ class StrapiConnector(Connector, ConnectorPlugin):
                             for n, a in attrs.items()
                             if isinstance(a, dict)
                         },
+                        # #938: a richtext value is markdown the frontend renders
+                        "markdown": [
+                            str(n)
+                            for n, a in attrs.items()
+                            if isinstance(a, dict) and a.get("type") == "richtext"
+                        ],
                     }
                 self._schema_state = "read"
             except Exception as e:  # any failure means "cannot check", never a crash

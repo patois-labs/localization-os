@@ -421,6 +421,27 @@ def _dispatch(
             if _active_run_elsewhere(s, workflow_id, doc_id, locale, batch_id):
                 skipped.append((locale, "already-running"))
                 continue
+            # #1047: each member needs room in the project budget, checked under the
+            # run-create lock after the members before it were committed (in-flight spend).
+            _pb_msg = orch._project_budget_refusal(s, doc_id, created_by)
+            if _pb_msg:
+                s.add(
+                    WorkflowRun(
+                        workflow_id=workflow_id,
+                        document_id=doc_id,
+                        target_locale=locale,
+                        created_by=created_by,
+                        batch_id=batch_id,
+                        queue_group=f"batch-retry:{batch_id}"
+                        if ignore_fail_fast
+                        else f"batch:{batch_id}",
+                        status=RunStatus.FAILED,
+                        finished_at=datetime.utcnow(),
+                        notes=f"Not started: {_pb_msg}",
+                    )
+                )
+                db.commit_launch(s, keep_loaded=True, what="record budget-refused batch member")
+                continue
             try:
                 _create_member(
                     s,
@@ -868,11 +889,8 @@ def _notes(
     ]
     reason = stop.get("reason")
     if reason == "spend":
-        parts.append(
-            "Spend cap reached (${:.2f} of ${:.2f}) — stopped launching further locales.".format(
-                stop.get("spent", 0.0), stop.get("cap", 0.0)
-            )
-        )
+        # #1131: no figures; the batch notes are readable below manager.
+        parts.append("Spend cap reached. Stopped launching further locales.")
     elif reason == "fail_fast":
         parts.append(
             "Fail-fast: a member failed, so no further locales were launched "

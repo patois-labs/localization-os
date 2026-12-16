@@ -10,6 +10,7 @@ import json
 import os
 import time
 
+import anyio
 import httpx
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import (
@@ -21,6 +22,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from vstudio import advisor, delivery, editor, intake, qa, qa_engine, security, xliff
 from vstudio import contract as C
@@ -124,7 +126,8 @@ def _set_session(resp: Response, data: dict) -> None:
 # health (unauthenticated, no DB work)
 # ---------------------------------------------------------------------------
 @app.get("/health")
-def health() -> JSONResponse:
+async def health() -> JSONResponse:
+    # #1513: async, so the health check never waits for a worker thread.
     return JSONResponse({"ok": True, "app": "vendor-studio"})
 
 
@@ -188,10 +191,26 @@ def _apikey_rate_ok(ip: str) -> bool:
     return True
 
 
+def _fetch_account(api_key: str):
+    with httpx.Client(timeout=15.0) as client:
+        return client.get(f"{settings.locstudio_url}/api/account", headers={"X-Loc-Token": api_key})
+
+
 @app.post("/login/apikey")
 async def login_apikey(request: Request, api_key: str = Form("")):
     """Fallback login: verify a Localization OS API key by calling /api over the wire. The key
     is NEVER logged (not to WireLog, not to the app log). Rate-limited per IP."""
+    # Login-CSRF gate: the form lives on this Studio's own /login page, so a browser POST
+    # must come from this origin (a cross-site page must not sign the victim into the
+    # attacker's key). Same rule as /sso without the Localization OS origin.
+    own = f"{request.url.scheme}://{request.headers.get('host', '')}"
+    if not security.login_origin_ok(
+        request.headers.get("origin"), request.headers.get("sec-fetch-site"), own
+    ):
+        return HTMLResponse(
+            _render_login(request, error="Could not verify that Localization OS API key."),
+            status_code=403,
+        )
     ip = request.client.host if request.client else "?"
     if not _apikey_rate_ok(ip):
         return HTMLResponse(
@@ -201,15 +220,13 @@ async def login_apikey(request: Request, api_key: str = Form("")):
     studio_role = None
     if api_key and settings.locstudio_url:
         try:
-            with httpx.Client(timeout=15.0) as client:
-                # Localization OS's /api authenticates ONLY via the X-Loc-Token header
-                # (app/web/deps.py) — a Bearer Authorization header is ignored, so the
-                # fallback could never succeed. The key is still NEVER logged.
-                # /api/account returns the key owner's REAL role (#516): the Studio role
-                # is bound to it, never self-assigned.
-                r = client.get(
-                    f"{settings.locstudio_url}/api/account", headers={"X-Loc-Token": api_key}
-                )
+            # Localization OS's /api authenticates ONLY via the X-Loc-Token header
+            # (app/web/deps.py) — a Bearer Authorization header is ignored, so the
+            # fallback could never succeed. The key is still NEVER logged.
+            # /api/account returns the key owner's REAL role (#516): the Studio role
+            # is bound to it, never self-assigned.
+            # #1348: the blocking call runs on a worker thread, never the event loop.
+            r = await run_in_threadpool(_fetch_account, api_key)
             if 200 <= r.status_code < 300:
                 body = r.json()
                 if isinstance(body, dict) and body.get("ok") is not False:
@@ -218,8 +235,14 @@ async def login_apikey(request: Request, api_key: str = Form("")):
                     # install is multi-org. A pinned VSTUDIO_ORG_ID must match; a multi-org
                     # install with no pin is refused; a build that omits org_id cannot satisfy
                     # a pin.
-                    if isinstance(role, str) and security.org_scope_ok(
-                        body.get("org_id"), bool(body.get("multi_org"))
+                    # Customer and project ring (#919): Studio lists and edits every
+                    # vendor project with no ring of its own, so only an account that
+                    # sees every project of its org may use it. An older Localization OS
+                    # that does not send the flag is refused (fail closed).
+                    if (
+                        isinstance(role, str)
+                        and body.get("sees_all_projects") is True
+                        and security.org_scope_ok(body.get("org_id"), bool(body.get("multi_org")))
                     ):
                         studio_role = _LOC_ROLE_TO_STUDIO.get(role)
         except (httpx.HTTPError, ValueError):
@@ -232,7 +255,12 @@ async def login_apikey(request: Request, api_key: str = Form("")):
     resp = RedirectResponse(url="/", status_code=303)
     _set_session(
         resp,
-        {"authed": True, "user": "api-key user", "name": "api-key user", "role": studio_role},
+        {
+            "authed": True,
+            "user": body.get("email") or "api-key user",
+            "name": "api-key user",
+            "role": studio_role,
+        },
     )
     return resp
 
@@ -987,13 +1015,43 @@ async def qa_ignore(request: Request, pid: int):
 _ADVICE_BATCH_CAP = 25
 _ADVICE_PER_CALL_TIMEOUT = 5.0
 _ADVICE_WALLCLOCK_BUDGET = 60.0
+# #1513: live advice holds a worker thread for up to about 65 s. It runs on its OWN small
+# limiter (not the shared threadpool every def route and /health use), at most one request
+# per session at a time; a request that finds no free slot gets 429 at once.
+_ADVICE_MAX_CONCURRENT = 2
+_ADVICE_LIMITER = anyio.CapacityLimiter(_ADVICE_MAX_CONCURRENT)
+_ADVICE_IN_FLIGHT: set[str] = set()
 
 
 @app.post("/projects/{pid}/qa/advice")
 async def qa_advice(request: Request, pid: int):
-    require_session(request)
+    session = require_session(request)
     data = await _json_body(request)
     sid = data.get("segment_id")
+    key = str(session.get("user") or "unknown").strip().casefold()  # #1626: stable across cookies
+    # Checked and claimed with no await in between, so concurrent requests cannot all pass.
+    if key in _ADVICE_IN_FLIGHT or len(_ADVICE_IN_FLIGHT) >= _ADVICE_MAX_CONCURRENT:
+        return JSONResponse(
+            {"error": "QA advice is busy; try again in a minute."},
+            status_code=429,
+            headers={"Retry-After": "30"},
+        )
+    _ADVICE_IN_FLIGHT.add(key)
+    try:
+        # #1348: live advice makes up to _ADVICE_BATCH_CAP blocking HTTP calls; they run on a
+        # worker thread so the event loop keeps serving other users, intake and /health.
+        out, eligible, done = await anyio.to_thread.run_sync(
+            _qa_advice_work, pid, sid, limiter=_ADVICE_LIMITER
+        )
+    finally:
+        _ADVICE_IN_FLIGHT.discard(key)
+    remaining = eligible - done
+    return JSONResponse(
+        {"suggestions": out, "remaining": max(0, remaining), "capped": eligible > _ADVICE_BATCH_CAP}
+    )
+
+
+def _qa_advice_work(pid: int, sid):
     with get_session() as s:
         proj = _get_project(s, pid)
         segs = [x for x in delivery.project_segments(s, proj) if not x.locked]
@@ -1021,10 +1079,7 @@ async def qa_advice(request: Request, pid: int):
                 )
             )
             done += 1
-    remaining = eligible - done
-    return JSONResponse(
-        {"suggestions": out, "remaining": max(0, remaining), "capped": eligible > _ADVICE_BATCH_CAP}
-    )
+    return out, eligible, done
 
 
 @app.post("/projects/{pid}/segments/{sid}/advice/accept")
@@ -1105,6 +1160,11 @@ async def deliver_full(request: Request, pid: int):
     require_role(request, "PM")
     data = await _json_body(request, allow_empty=True)
     cost = _num_or_none(data.get("cost"))
+    # #1348: delivery POSTs the return to Localization OS (blocking, up to 20 s): off the loop.
+    return JSONResponse(await run_in_threadpool(_deliver_full_work, pid, cost, data))
+
+
+def _deliver_full_work(pid: int, cost, data):
     with get_session() as s:
         proj = _get_project(s, pid)
         # QA is advisory-only: delivery NEVER refuses on findings (decided 2026-08-08). The
@@ -1115,7 +1175,7 @@ async def deliver_full(request: Request, pid: int):
             out = delivery.deliver(s, proj, mode="full", cost=cost, currency=data.get("currency"))
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return JSONResponse(out)
+    return out
 
 
 @app.post("/projects/{pid}/deliver-partial")
@@ -1123,6 +1183,10 @@ async def deliver_partial(request: Request, pid: int):
     require_role(request, "PM")
     data = await _json_body(request, allow_empty=True)
     cost = _num_or_none(data.get("cost"))
+    return JSONResponse(await run_in_threadpool(_deliver_partial_work, pid, cost, data))
+
+
+def _deliver_partial_work(pid: int, cost, data):
     with get_session() as s:
         proj = _get_project(s, pid)
         # Partial delivery ships ONLY the server-computed CONFIRMED/APPROVED subset (a
@@ -1134,7 +1198,7 @@ async def deliver_partial(request: Request, pid: int):
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return JSONResponse(out)
+    return out
 
 
 @app.post("/projects/{pid}/complete")

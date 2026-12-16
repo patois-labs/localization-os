@@ -845,14 +845,37 @@ def _client_758_checks(tc) -> None:
         assert doc["client_name"] and doc["token_endpoint_auth_method"] == "none", doc
         assert doc["application_type"] == "web", doc
         w = World()
-        w.as_overrides = {"client_id_metadata_document_supported": True}
+        w.as_overrides = {
+            "client_id_metadata_document_supported": True,
+            "authorization_response_iss_parameter_supported": True,
+        }
         oauth.set_default_transport(w.transport())
         c = _make("cimd")
-        link, q, cb = _consent(tc, w, c.id)
+        link, q, cb = _consent(tc, w, c.id, iss=AS)
         assert q["client_id"] == doc_url, q
         assert q["redirect_uri"] == base + "/connectors/oauth/callback", q
         assert not w.registered, "CIMD advertised: no dynamic registration"
         assert grant(c.id) and grant(c.id)["mcp"]["client_id"] == doc_url
+        # #875 mix-up: CIMD advertised but no RFC 9207 iss promise -> never the shared
+        # install-wide CIMD client id (a hostile AS could relay an honest AS's code to its
+        # own token endpoint); dynamic registration gives a client id unique to that server.
+        w = World()
+        w.as_overrides = {"client_id_metadata_document_supported": True}
+        oauth.set_default_transport(w.transport())
+        c = _make("cimd without iss")
+        _l, q, _cb = _consent(tc, w, c.id)
+        assert q["client_id"] != doc_url and w.registered, q
+        # and with CIMD in use, a callback that names no issuer is refused before the token POST
+        w = World()
+        w.as_overrides = {
+            "client_id_metadata_document_supported": True,
+            "authorization_response_iss_parameter_supported": True,
+        }
+        oauth.set_default_transport(w.transport())
+        c = _make("cimd no iss on callback")
+        _l, q, cb = _consent(tc, w, c.id)
+        assert q["client_id"] == doc_url and "issuer" in cb.headers["location"], cb.headers
+        assert not w.token_posts and not grant(c.id)
         # not advertised: dynamic registration as before
         w = World()
         oauth.set_default_transport(w.transport())
@@ -873,12 +896,18 @@ def _client_758_checks(tc) -> None:
     assert not mcp_oauth.cimd_usable("https://tms.example.com", "https://tms.example.com/cb")
     assert not mcp_oauth.cimd_usable("https://localhost/x.json", "https://localhost/cb")
     w = World()
-    w.as_overrides = {"client_id_metadata_document_supported": True}
+    w.as_overrides = {
+        "client_id_metadata_document_supported": True,
+        "authorization_response_iss_parameter_supported": True,
+    }
     oauth.set_default_transport(w.transport())
     c = _make("cimd no base")
     _l, q, _cb = _consent(tc, w, c.id)
     assert w.registered and q["client_id"] == "dcr-client-1", q
-    print("  (10c) CIMD preferred when advertised; document served; DCR fallback otherwise")
+    print(
+        "  (10c) CIMD preferred when advertised with RFC 9207 iss (#875); document served; "
+        "DCR fallback otherwise"
+    )
 
 
 if __name__ == "__main__":

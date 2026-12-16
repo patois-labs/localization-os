@@ -81,6 +81,7 @@ _ORG_SCOPED_VERBS = frozenset(
         "connector helpscout-translate",
         "connector hubspot-translate",
         "connector intercom-translate",
+        "connector jira-clear-pending",
         "connector jira-count",
         "connector jira-translate",
         "connector jira-translate-pending",

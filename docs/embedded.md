@@ -325,6 +325,20 @@ it can only ever turn a would-be-trusted request into a 401 - never the reverse.
 leave it unset while trust is armed, a boot **warning** reminds you the port is open to
 every peer that can reach it.
 
+Loopback is **not** a boundary for this mode: any program on the host, and a web page in
+a browser that can reach the port (a DNS-rebinding page, or a cross-site form POST), is a
+caller. So while no secret is set, a tokenless request that carries browser headers
+(`Sec-Fetch-Site` other than `none`, `Origin` or `Referer`) is refused with **401**, and
+the principal's `LOC_TMS_TRUST_ROLE` holds even with the login wall setting off: while
+trust is armed every role gate stays on (#859, #872, #1164). A
+rebound page can also send none of those headers, so without the secret a tokenless
+request is trusted only when its `Host` is `localhost`, a loopback address, or a name or
+address listed in `security_allowed_hosts` (a rebinding page always sends its own name;
+#1071). Another IP address is not trusted on its own, because the install's own connector
+egress can reach its private address (#1479): a host proxy that calls the install by a
+private IP lists that IP in `security_allowed_hosts` or sets the secret. If your
+host proxy forwards browser requests or a public host name, set the secret and inject it.
+
 The secret itself **must be ASCII printable** (use a long, random ASCII value). HTTP header values
 are transported as opaque bytes and the app decodes them latin-1, so a non-ASCII secret -
 or an ASCII value carrying an interior control character (`\n`, `\x0b`, DEL), which no HTTP

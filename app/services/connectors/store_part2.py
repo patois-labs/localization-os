@@ -47,6 +47,12 @@ from app.services.connectors.store_common import (
     effective_locales,
     enc_secret,
     get,
+    refuse_bad_config_locales,
+)
+from app.services.connectors.store_common_leaf import (
+    _TARGET_OUTCOME_RE,
+    TARGET_UNREACHABLE,
+    target_safe,
 )
 from app.services.connectors.tenant_host import TENANT_HOSTS, tenant_host
 from app.services.credential_origin import endpoint_origin
@@ -73,17 +79,23 @@ def is_oauth(conn) -> bool:
     return auth_mode(dec_secret(conn.secret_enc)) == "oauth"
 
 
-def set_oauth_secret(cid: int, oauth: dict, *, expected_scope=None, user=None) -> bool:
+def set_oauth_secret(
+    cid: int, oauth: dict, *, expected_scope=None, user=None, expected_prior: str | None = None
+) -> bool:
     """Persist an OAuth (v2) secret for a connection under SECRET_LOCK.
 
     Used by the callback (chunk 3) and reused by refresh persistence: re-reads the
     row inside the lock and REPLACES secret_enc wholesale with the v2 shape.
     Callbacks supply expected_scope: authorization and CONNECTED status then
     share the credential transaction, serialized with connection scope edits.
-    Trusted internal/API credential writers retain their existing contract."""
+    Trusted internal/API credential writers retain their existing contract.
+    expected_prior (a refresh, #1431): save only if the stored secret is still the one the
+    refresh started from, so a reconnect that landed meanwhile is never reverted."""
     with SECRET_LOCK, Session(engine) as s:
         row = _locked_connection(s, cid)
         if not row:
+            return False
+        if expected_prior is not None and row.secret_enc != expected_prior:
             return False
         if expected_scope is not None:
             from app.services import security
@@ -140,8 +152,19 @@ def content_type_attachable(ct_id, org_id, customer_id) -> bool:
 def _drop_server_owned(cfg) -> dict:
     """Caller-supplied config minus the keys only a run may write. `*_branch_state` is the
     git core's record of the commit it last wrote (git_core._choose_branch): a forged one
-    would let a run build on a branch it never created."""
-    return {k: v for k, v in (cfg or {}).items() if not str(k).endswith("_branch_state")}
+    would let a run build on a branch it never created. The private-lane markers (`lane_of`,
+    `lane_project_id`, `lane_cred_sig`) are written only by project automation's bind seam,
+    never through create/update by any caller, admins included: a planted pair made another
+    org's next bind adopt the row as its lane (security, #1031)."""
+    return {
+        k: v
+        for k, v in (cfg or {}).items()
+        if not str(k).endswith("_branch_state") and str(k) not in LANE_MARKER_KEYS
+    }
+
+
+# Written only by project_automation.bind (directly on the row), never by a config writer.
+LANE_MARKER_KEYS = frozenset({"lane_of", "lane_project_id", "lane_cred_sig"})
 
 
 def _normalize_secret(kind: str, secret):
@@ -197,7 +220,9 @@ def create(
     out-of-scope id is dropped to None so it can never be planted cross-customer/-org."""
     cfg = _drop_server_owned(cfg)
     _validate_config_urls(cfg)
+    refuse_bad_config_locales(cfg)  # #1413
     _refuse_unreadable_destination(kind, cfg)
+    _refuse_foreign_language_set(cfg, org_id)
     secret = _normalize_secret(kind, secret)
     if kind == "helpscout":
         # MED-3: reject an invalid collection_map partition at the store seam, so web +
@@ -358,6 +383,23 @@ def _credential_raw(kind: str, cfg: dict) -> str:
     return raw
 
 
+def _refuse_foreign_language_set(cfg: dict | None, org_id) -> None:
+    """A language_set_id a write supplies must name a set of the connection's own org
+    (security run 2): config_locales resolves it with no org filter, so another org's set
+    would leak its locales, fan this connection out to whatever its owner puts in it, and
+    block its owner's delete. Unscoped connections (org None), sets with no org and blank
+    values pass."""
+    from app.services import access, languages
+
+    raw = (cfg or {}).get("language_set_id")
+    org = access.org_scope_value(org_id)
+    if org is None or raw in (None, "") or not str(raw).strip():
+        return
+    ls = languages.get(raw)
+    if ls is not None and getattr(ls, "org_id", None) not in (None, org):
+        raise ConnectorError("language set not found.")
+
+
 def _refuse_unreadable_destination(kind: str, cfg: dict | None) -> None:
     """Gate round 2 MEDIUM-1: refuse, at every config writer, a credential destination
     URL whose origin cannot be read (httpx reaches `https://h:+443`, urlsplit refuses its
@@ -389,6 +431,72 @@ def _credential_host(kind: str, cfg: dict) -> str:
     return endpoint_origin(raw)
 
 
+def _credential_path(kind: str, cfg: dict) -> str:
+    """The path of the destination a credential follows ('' for a bare origin), without
+    the trailing slash the connectors strip."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(_credential_raw(kind, cfg)).path.rstrip("/")
+    except ValueError:
+        return "\x00unreadable"
+
+
+def _credential_moved(kind: str, old_cfg: dict, new_cfg: dict) -> bool:
+    """Does a config change move what a stored credential reaches: its destination origin,
+    or a kind's scope pin (git repo, gdocs / msgraph scope, the mcp_cms tool mapping and
+    endpoint URL)? Shared by _pin_secret_to_host and rotate_secret's locked re-check (#1274),
+    so a scope edit made while a rotation is being tested can never keep the new credential."""
+    old_host = _credential_host(kind, old_cfg or {})
+    new_host = _credential_host(kind, new_cfg or {})
+    # Atlassian OAuth pins to the API gateway and never reads config base_url, so a
+    # base_url edit there moves nothing and must not destroy a working token.
+    # Gate round 2 MEDIUM-1: fail CLOSED. An unreadable destination ("") is never "the
+    # same server": when either side is "" and the raw value changed, it is a move.
+    moved = old_host != new_host or (
+        not (old_host and new_host)
+        and _credential_raw(kind, old_cfg or {}) != _credential_raw(kind, new_cfg or {})
+    )
+    if not moved and kind in _CREDENTIAL_HOST_KEYS and kind not in TENANT_HOSTS:
+        # Run 5 (#1516): the PATH of a base URL too, for every kind (#1353 did mcp_cms only).
+        # The connectors keep the path (WordPress root + /wp-json), so a same-origin path
+        # edit (another multisite subsite, another tenant on a path-routed gateway) sends
+        # the stored credential somewhere else as surely as a new host does.
+        moved = _credential_path(kind, old_cfg or {}) != _credential_path(kind, new_cfg or {})
+    if kind == "mcp_cms" and not moved:
+        # PROTOTYPE: remapping which MCP tools the stored token calls (or their argument
+        # templates) widens what it can do as surely as a new host, so it clears the token.
+        from app.services.connectors.mcp_cms import mapping_fingerprint
+
+        # Run 4 (#1353): the endpoint PATH too. A static bearer or basic secret is sent to
+        # whatever mcp_url says, so a same-origin path edit (another tenant on a path-routed
+        # gateway) moves it as surely as a new host does.
+        moved = mapping_fingerprint(old_cfg) != mapping_fingerprint(new_cfg) or (
+            _credential_raw(kind, old_cfg or {}).strip().rstrip("/")
+            != _credential_raw(kind, new_cfg or {}).strip().rstrip("/")
+        )
+    if kind == "gdocs" and not moved:
+        # Which folders (and which delegated user) the stored key reaches is its scope: editing
+        # any of them widens or moves what it can read and write as surely as a new host.
+        from app.services.connectors.gdocs import scope_fingerprint as _gdocs_scope
+
+        moved = _gdocs_scope(old_cfg) != _gdocs_scope(new_cfg)
+    if kind == "msgraph" and not moved:
+        # Which tenant, app, drive and folders the stored secret reaches is its scope: editing
+        # any of them widens or moves what it can read and write as surely as a new host.
+        from app.services.connectors.msgraph import scope_fingerprint
+
+        moved = scope_fingerprint(old_cfg) != scope_fingerprint(new_cfg)
+    if kind in ("github", "gitlab", "bitbucket") and not moved:
+        # Pointing the stored token at a different repository widens what it writes to just
+        # as surely as a new host does (a classic token reaches every repo its owner can).
+        moved = (
+            str((old_cfg or {}).get("repo") or "").strip().lower()
+            != str((new_cfg or {}).get("repo") or "").strip().lower()
+        )
+    return moved
+
+
 def _pin_secret_to_host(conn, old_cfg: dict, new_cfg: dict):
     """Drop a stored credential when a config write moves the connection's credential
     DESTINATION host. Returns (old_host, new_host, host_changed, dropped).
@@ -406,39 +514,7 @@ def _pin_secret_to_host(conn, old_cfg: dict, new_cfg: dict):
     new host."""
     old_host = _credential_host(conn.kind, old_cfg or {})
     new_host = _credential_host(conn.kind, new_cfg or {})
-    # Atlassian OAuth pins to the API gateway and never reads config base_url, so a
-    # base_url edit there moves nothing and must not destroy a working token.
-    # Gate round 2 MEDIUM-1: fail CLOSED. An unreadable destination ("") is never "the
-    # same server": when either side is "" and the raw value changed, it is a move.
-    moved = old_host != new_host or (
-        not (old_host and new_host)
-        and _credential_raw(conn.kind, old_cfg or {}) != _credential_raw(conn.kind, new_cfg or {})
-    )
-    if conn.kind == "mcp_cms" and not moved:
-        # PROTOTYPE: remapping which MCP tools the stored token calls (or their argument
-        # templates) widens what it can do as surely as a new host, so it clears the token.
-        from app.services.connectors.mcp_cms import mapping_fingerprint
-
-        moved = mapping_fingerprint(old_cfg) != mapping_fingerprint(new_cfg)
-    if conn.kind == "gdocs" and not moved:
-        # Which folders (and which delegated user) the stored key reaches is its scope: editing
-        # any of them widens or moves what it can read and write as surely as a new host.
-        from app.services.connectors.gdocs import scope_fingerprint as _gdocs_scope
-
-        moved = _gdocs_scope(old_cfg) != _gdocs_scope(new_cfg)
-    if conn.kind == "msgraph" and not moved:
-        # Which tenant, app, drive and folders the stored secret reaches is its scope: editing
-        # any of them widens or moves what it can read and write as surely as a new host.
-        from app.services.connectors.msgraph import scope_fingerprint
-
-        moved = scope_fingerprint(old_cfg) != scope_fingerprint(new_cfg)
-    if conn.kind in ("github", "gitlab", "bitbucket") and not moved:
-        # Pointing the stored token at a different repository widens what it writes to just
-        # as surely as a new host does (a classic token reaches every repo its owner can).
-        moved = (
-            str((old_cfg or {}).get("repo") or "").strip().lower()
-            != str((new_cfg or {}).get("repo") or "").strip().lower()
-        )
+    moved = _credential_moved(conn.kind, old_cfg, new_cfg)
     host_changed = moved and not (conn.kind in ("jira", "confluence") and is_oauth(conn))
     dropped = bool(host_changed and _has_credential(conn))
     if dropped:
@@ -552,7 +628,9 @@ def update(
             return
         conn.name = name or conn.name
         _refuse_unreadable_destination(conn.kind, cfg)
+        _refuse_foreign_language_set(cfg, conn.org_id)
         old_cfg = dict(conn.config or {})
+        refuse_bad_config_locales(cfg, old_cfg)  # #1413
         conn.config = {**old_cfg, **_drop_server_owned(cfg)}
         _validate_config_urls(conn.config)
         lang_plan = _language_plan(cid, old_cfg, conn.config, can_add_languages)
@@ -560,6 +638,17 @@ def update(
         # _has_credential, not bool(secret_enc): enc_secret({}) is a non-empty token and
         # create() always writes one, so bool(secret_enc) is true for EVERY row.
         old_secret_present = _has_credential(conn)
+        # #1533: never pair a new Zendesk identity with an inherited account token.
+        # Require a full replacement for identity changes on every surface, including CLI.
+        if conn.kind == "zendesk" and secret and old_secret_present:
+            previous = dec_secret(conn.secret_enc)
+            email = (secret.get("email") or "").strip()
+            if (
+                email
+                and email != (previous.get("email") or "").strip()
+                and not (secret.get("api_token") or "").strip()
+            ):
+                raise ConnectorError("Changing the Zendesk email requires a new API token.")
         old_status, old_message = conn.status, conn.last_message or ""
         old_host, new_host, host_changed, _dropped = _pin_secret_to_host(conn, old_cfg, conn.config)
         # _pin_secret_to_host cleared the stored credential above if the destination
@@ -682,13 +771,17 @@ def patch_config(
     lang_plan = None
     with CONFIG_LOCK, SECRET_LOCK, Session(engine) as s:
         conn = _locked_connection(s, cid)
-        if not conn:
+        from app.services.connectors import run_ctx
+
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1216 #1275: not a reused-id row
             return
         cfg = dict(conn.config or {})
         old_cfg = dict(cfg)
         for key in remove:
             cfg.pop(key, None)
         _refuse_unreadable_destination(conn.kind, updates)
+        _refuse_foreign_language_set(updates, conn.org_id)
+        refuse_bad_config_locales(updates, old_cfg)  # #1413
         cfg.update(updates or {})
         _validate_config_urls(cfg, old_cfg)
         lang_plan = _language_plan(cid, old_cfg, cfg, can_add_languages)
@@ -751,7 +844,9 @@ def patch_config_merge(
     persist commutative regardless of interleaving."""
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        from app.services.connectors import run_ctx
+
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1216 #1275: not a reused-id row
             return
         cfg = dict(conn.config or {})
         if hashes_delta or hashes_remove:
@@ -786,7 +881,9 @@ def patch_config_nested(cid: int, changes: dict | None = None) -> None:
     hash + block markers, or Shopify's registered-key set, must land together)."""
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        from app.services.connectors import run_ctx
+
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1434: not a reused-id row
             return
         cfg = dict(conn.config or {})
         for key, ch in (changes or {}).items():
@@ -993,6 +1090,8 @@ def _refuse_archived_sync(cid: int, *, actor: str = "", op: str = "translate"):
     twin-creation hazard, R3); this only stops the connector's own pull/translate/push."""
     name = connection_project_archived(cid)
     if name is None:
+        if op == "translate":
+            return _refuse_budget_exhausted_sync(cid, actor=actor)
         return None
     label = {"pull": "Pull", "push": "Push"}.get(op, "Sync")
     msg = (
@@ -1001,6 +1100,44 @@ def _refuse_archived_sync(cid: int, *, actor: str = "", op: str = "translate"):
     try:
         _set_status(cid, ConnStatus.CONNECTED, msg, synced=False)
         _log(cid, op, True, 0, msg, actor)
+    except Exception:  # noqa: S110 -- status/history write only; the skip message is returned
+        pass
+    return msg
+
+
+def _refuse_budget_exhausted_sync(cid: int, *, actor: str = ""):
+    """Project spend budget gate for connector translate runs (security,
+    #823). Rides on _refuse_archived_sync (op="translate"), so every
+    connector translate seam -- scheduled sync, webhook, retry, the sync/translate API doors,
+    the CLI and the web Translate now button -- refuses BEFORE any provider call once the
+    connection's project has used up its monthly budget. Clean skip (status + SyncLog), same
+    shape as the archived skip; returns the message, else None. Either way the project's
+    80/100 percent threshold alerts are evaluated here (the refusal is the 100 percent
+    crossing, as at every other launch door)."""
+    pid = None
+    try:
+        with Session(engine) as s:
+            conn = s.get(Connection, cid)
+            pid = conn.project_id if conn is not None else None
+        if not pid:
+            return None
+        from app.services import project_budgets
+
+        allowed, _rem, bmsg = project_budgets.project_check(pid)
+    except Exception:
+        log.warning("project budget unreadable for connection %s; skipping", cid, exc_info=True)
+        allowed, bmsg = False, "the project's spend budget could not be read."
+    if pid:
+        try:
+            project_budgets.evaluate_thresholds(pid, actor=actor or "system")
+        except Exception:
+            log.warning("budget threshold alert failed for connection %s", cid, exc_info=True)
+    if allowed:
+        return None
+    msg = f"Sync skipped: {bmsg} No content was sent to any engine."
+    try:
+        _set_status(cid, ConnStatus.CONNECTED, msg, synced=False)
+        _log(cid, "translate", True, 0, msg, actor)
     except Exception:  # noqa: S110 -- status/history write only; the skip message is returned
         pass
     return msg
@@ -1094,6 +1231,7 @@ def ensure_fresh_token(cid: int, transport=None, force: bool = False) -> dict:
             return secret
 
         prior_status = conn.status
+        prior_enc = conn.secret_enc
         new_oauth, err = oauth.refresh(conn.kind, oauth_dict, transport=transport)
         if err or not new_oauth:
             _set_status(
@@ -1115,7 +1253,12 @@ def ensure_fresh_token(cid: int, transport=None, force: bool = False) -> dict:
                 cid,
             )
             return {"auth_mode": "oauth", "oauth": new_oauth}
-        set_oauth_secret(cid, new_oauth)
+        if not set_oauth_secret(cid, new_oauth, expected_prior=prior_enc):
+            # #1431: a reconnect (or another credential write) replaced the grant while this
+            # refresh was in flight: keep it, and hand back what is stored now
+            log.warning("Skipping OAuth refresh persist for connection %s: grant replaced.", cid)
+            current = get(cid)
+            return dec_secret(current.secret_enc) if current else {}
         # A successful refresh proves the connection can talk to the provider again,
         # so self-heal a prior REAUTH: clear it back to CONNECTED. (Only touch
         # status when it WAS reauth — don't disturb an ordinary CONNECTED/ERROR.)
@@ -1167,7 +1310,12 @@ def _with_oauth_retry(cid, op, transport=None):
 
 
 # --- operations ---
-def test_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, str]:
+def test_connection(
+    cid: int, actor: str = "", transport=None, *, show_detail: bool = True
+) -> tuple[bool, str]:
+    """Test a connection. A blocked or unresolvable target is stored (and, unless
+    show_detail, returned) as one generic message; the detail goes to the server log.
+    The host CLI keeps show_detail; web and /api pass it for admins only (#1117)."""
     conn = get(cid)
     if not conn:
         return False, "No such connection."
@@ -1177,9 +1325,13 @@ def test_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
     ok, msg = _with_oauth_retry(
         cid, lambda: build_fresh(cid, transport).test(), transport=transport
     )
-    _set_status(cid, ConnStatus.CONNECTED if ok else ConnStatus.ERROR, msg, tested=True)
-    _log(cid, "test", ok, 0, msg, actor)
-    return ok, msg
+    shown = msg
+    if not ok and _TARGET_OUTCOME_RE.search(str(msg or "")):
+        log.warning("connector %s test: target blocked or unreachable: %s", cid, msg)
+        shown = TARGET_UNREACHABLE
+    _set_status(cid, ConnStatus.CONNECTED if ok else ConnStatus.ERROR, shown, tested=True)
+    _log(cid, "test", ok, 0, shown, actor)
+    return ok, (msg if show_detail else shown)
 
 
 def rotate_secret(cid: int, new_secret: dict, actor: str = "", transport=None) -> tuple[bool, str]:
@@ -1223,9 +1375,11 @@ def rotate_secret(cid: int, new_secret: dict, actor: str = "", transport=None) -
     except ConnectorError as exc:
         return False, str(exc)
     tested_host = _credential_host(conn.kind, conn.config or {})
+    tested_cfg = dict(conn.config or {})
     candidate = cls(conn.config or {}, new_secret or {}, transport=transport)
     ok, msg = candidate.test()
     if not ok:
+        msg = target_safe(msg, cid)  # #1277
         _log(cid, "rotate", False, 0, msg, actor)
         return False, msg
     with CONFIG_LOCK, SECRET_LOCK, Session(engine) as s:
@@ -1236,6 +1390,9 @@ def rotate_secret(cid: int, new_secret: dict, actor: str = "", transport=None) -
             row.kind != conn.kind
             or is_oauth(row)
             or _credential_host(row.kind, row.config or {}) != tested_host
+            # #1274: the full scope pin, not just the origin: a repo, Workspace scope or
+            # MCP mapping edit made during test() cleared the old credential on purpose.
+            or _credential_moved(row.kind, tested_cfg, row.config or {})
         ):
             return False, (
                 "The connection's destination changed while the credential was being tested; "
@@ -1299,6 +1456,16 @@ def primary_locale(conn) -> str:
 
 def _ensure_project(s: Session, conn: Connection) -> Project:
     """The Localization OS project this connection syncs into (created on first pull)."""
+    # #1216: `conn` may be a detached row a long run read earlier. Write through the row
+    # that holds the id NOW, and only when it is still that same connection (SQLite reuses
+    # a deleted connection's id for the next one, another org's too).
+    row = s.get(Connection, conn.id) if conn.id is not None else conn
+    if row is None or (row.org_id, row.created_at, row.kind) != (
+        conn.org_id,
+        conn.created_at,
+        conn.kind,
+    ):
+        raise ValueError(f"No such connection: {conn.id}")
     if conn.project_id:
         proj = s.get(Project, conn.project_id)
         if proj:
@@ -1343,9 +1510,11 @@ def _ensure_project(s: Session, conn: Connection) -> Project:
     from app.services import comment_option as _comment_option
 
     _comment_option.stamp_new_project(proj, s)
-    conn.project_id = proj.id
-    s.add(conn)
+    row.project_id = proj.id
+    s.add(row)
     s.commit()
+    if row is not conn:
+        conn.project_id = proj.id
     # multilingual: every locale in the set. A connector's target_locales config is its
     # provider wire format (Zendesk 'pt-br', Akeneo 'fr_FR'): canonicalize ONLY the
     # TargetLocale row (catalog spelling when the catalog knows the code), never the value
@@ -1419,6 +1588,9 @@ def _new_connector_doc(
     return doc
 
 
+_JIRA_PENDING_MAX = 500
+
+
 def jira_record_pending(cid: int, issue_keys) -> list[str]:
     """Merge issue key(s) a verified push named into the connection's PENDING set
     (config `jira_pending`, a de-duplicated list preserving first-seen order). Used
@@ -1426,7 +1598,10 @@ def jira_record_pending(cid: int, issue_keys) -> list[str]:
     "Translate pending now" action rather than billed immediately. Returns the full
     pending list after the merge. Concurrency-safe under CONFIG_LOCK (read-merge-
     write of the whole list — patch_config would clobber a concurrent push)."""
-    keys = [str(k).strip() for k in (issue_keys or []) if str(k).strip()]
+    from app.services.connectors.jira_part1 import _ISSUE_KEY_RE
+
+    # #1108: only well-formed, bounded issue keys are ever stored.
+    keys = [str(k).strip() for k in (issue_keys or []) if _ISSUE_KEY_RE.fullmatch(str(k).strip())]
     if not keys:
         conn = get(cid)
         return list((conn.config or {}).get("jira_pending") or []) if conn else []
@@ -1437,19 +1612,70 @@ def jira_record_pending(cid: int, issue_keys) -> list[str]:
         cfg = dict(conn.config or {})
         pending = list(cfg.get("jira_pending") or [])
         seen = set(pending)
+        dropped = 0
         for k in keys:
             if k not in seen:
+                # Cap the pending list so a chatty (but signed) sender can't grow it
+                # unbounded. #1108: when full, NEW keys are refused (logged) rather than
+                # evicting older ones, so forged keys can never push real edits out.
+                if len(pending) >= _JIRA_PENDING_MAX:
+                    dropped += 1
+                    continue
                 pending.append(k)
                 seen.add(k)
-        # Cap the pending list so a chatty (but signed) sender can't grow it
-        # unbounded; the newest keys win (a human clears them anyway).
-        if len(pending) > 500:
-            pending = pending[-500:]
+        if dropped:
+            log.warning(
+                "jira connection %s: pending list full (%d keys); %d new key(s) not recorded",
+                cid,
+                _JIRA_PENDING_MAX,
+                dropped,
+            )
+            # #1273: count what was refused so the connection page can say so
+            try:
+                prev = int(cfg.get("jira_pending_dropped") or 0)
+            except (TypeError, ValueError):
+                prev = 0
+            cfg["jira_pending_dropped"] = prev + dropped
         cfg["jira_pending"] = pending
         conn.config = cfg
         s.add(conn)
         s.commit()
         return list(pending)
+
+
+def jira_pending_dropped(cid: int) -> int:
+    """How many pushed issue keys were refused because the pending list was full (#1273)."""
+    conn = get(cid)
+    try:
+        return int(((conn.config or {}) if conn else {}).get("jira_pending_dropped") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def jira_clear_pending(cid: int, actor: str = "") -> int:
+    """Admin action (#1273): empty the connection's pending issue keys and the refused
+    count, for a list filled with forged or stale keys. Returns how many keys were
+    cleared. Nothing is translated."""
+    with CONFIG_LOCK, Session(engine) as s:
+        conn = s.get(Connection, cid)
+        if not conn or conn.kind != "jira":
+            return 0
+        cfg = dict(conn.config or {})
+        n = len(cfg.get("jira_pending") or [])
+        cfg["jira_pending"] = []
+        cfg.pop("jira_pending_dropped", None)
+        conn.config = cfg
+        s.add(conn)
+        s.commit()
+        cust = conn.customer_id
+    audit.log(
+        actor=actor or "system",
+        action="connector.jira_pending_cleared",
+        target=f"connection:{cid}",
+        detail=f"{n} pending key(s) cleared",
+        customer_id=cust,
+    )
+    return n
 
 
 def jira_pending(cid: int) -> list[str]:

@@ -60,6 +60,7 @@ from app.filters.base import (
     InputLimitError,
     ParseResult,
     TextUnit,
+    check_key_path,
     check_segment_cap,
     check_unit_texts,
     note_source_encoding,
@@ -452,6 +453,7 @@ class _Parser:
             path.append(self._name())
         if prefix_required and not path:
             _refuse(self.text, self._peek().start if self._peek() else 0, "expected exports.name")
+        check_key_path([*path, ""])  # #1037: before the prefix is copied into every unit
         self._expect("punct", "=", "'='")
         ref = self._value(path, 0, root="")
         if ref and not path:
@@ -607,6 +609,7 @@ class _Parser:
         _refuse(self.text, t.start, f"{t.raw[:20]!r} is not a literal key")
 
     def _object(self, path: list, depth: int, root: str):
+        check_key_path([*path, ""])  # #1037: in parse(), before a copy per member
         while True:
             if self._is(self._peek(), "punct", "}"):
                 self.i += 1
@@ -633,6 +636,7 @@ class _Parser:
                 _refuse(self.text, t.start, f"expected ',' or '}}', found {t.raw[:20]!r}")
 
     def _array(self, path: list, depth: int, root: str):
+        check_key_path([*path, ""])  # #1037: in parse(), before a copy per item
         idx = 0
         while True:
             t = self._peek()
@@ -659,14 +663,18 @@ def _icu_split(s: str):
     """Split an ICU MessageFormat string into [(kind, text)]: the plural / select
     structure and simple arguments are tokens, the variant messages are text. Returns
     None when the string is not well-formed ICU (the caller falls back to the regex)."""
-    out: list = []
+    out: list = []  # [kind, text]; merged text is a list of pieces until the end (#1259)
     n = len(s)
 
     def emit(tok, t: str):
         if not t:
             return
         if out and out[-1][0] == tok and tok != "#":
-            out[-1][1] += t
+            last = out[-1]  # #1259: += on the list's string copied it on every merge
+            if isinstance(last[1], str):
+                last[1] = [last[1], t]
+            else:
+                last[1].append(t)
         else:
             out.append([tok, t])
 
@@ -739,6 +747,9 @@ def _icu_split(s: str):
             return None
     except (ValueError, RecursionError):
         return None
+    for item in out:
+        if not isinstance(item[1], str):
+            item[1] = "".join(item[1])
     return out
 
 
@@ -857,6 +868,7 @@ def _key_of(u: dict, default_ref: str | None) -> str:
     path = u["path"]
     if default_ref and u["root"] == default_ref and path and path[0] == default_ref:
         path = path[1:]
+    check_key_path(path)  # #887: no huge parent copied per value
     return ".".join(path)
 
 

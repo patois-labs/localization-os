@@ -69,7 +69,7 @@ from . import (
     cmd_work,
     cmd_workflow,
 )
-from ._common import EXIT_FAIL, EXIT_OK, EXIT_USAGE, CliError, Emitter
+from ._common import EXIT_FAIL, EXIT_OK, EXIT_USAGE, CliError, Emitter, _write_ascii_safe
 
 
 def _register_optional(subparsers, name: str) -> None:
@@ -517,7 +517,7 @@ def _main(argv=None) -> int:
                 obj = {**extra, **obj}
             emit.json(obj)
         else:
-            sys.stderr.write(f"error: {exc}\n")
+            _write_ascii_safe(sys.stderr, f"error: {exc}\n")
         return exc.code
     except KeyboardInterrupt:
         sys.stderr.write("\naborted.\n")
@@ -530,7 +530,7 @@ def _main(argv=None) -> int:
             if emit.as_json:
                 emit.json({"ok": False, "error": str(exc)})
             else:
-                sys.stderr.write(f"error: {exc}\n")
+                _write_ascii_safe(sys.stderr, f"error: {exc}\n")
             return EXIT_USAGE
         # AI opt-out (DPAI-08): a refusal from any service is a designed outcome, not a
         # crash -- report it plainly as a usage error, never with a traceback.
@@ -538,7 +538,7 @@ def _main(argv=None) -> int:
             if emit.as_json:
                 emit.json({"ok": False, "error": str(exc), "reason": "ai_opt_out"})
             else:
-                sys.stderr.write(f"error: {exc}\n")
+                _write_ascii_safe(sys.stderr, f"error: {exc}\n")
             return EXIT_USAGE
         if (
             type(exc).__module__ == "app.services.orchestrator"
@@ -557,7 +557,7 @@ def _main(argv=None) -> int:
                     }
                 )
             else:
-                sys.stderr.write(f"error: {exc}\n")
+                _write_ascii_safe(sys.stderr, f"error: {exc}\n")
             return EXIT_FAIL
         # GitHub #213 part 2: a launch refused because ANOTHER workflow's run is in
         # flight on this (document, locale). Designed refusal, not a crash: the same
@@ -580,7 +580,7 @@ def _main(argv=None) -> int:
                     }
                 )
             else:
-                sys.stderr.write(f"error: {exc}\n")
+                _write_ascii_safe(sys.stderr, f"error: {exc}\n")
             return EXIT_FAIL
 
         try:
@@ -591,14 +591,14 @@ def _main(argv=None) -> int:
             if emit.as_json:
                 emit.json({"ok": False, "error": str(exc), "retry_after": exc.retry_after})
             else:
-                sys.stderr.write(f"error: {exc}\n")
+                _write_ascii_safe(sys.stderr, f"error: {exc}\n")
             return EXIT_FAIL
         if db.is_pool_timeout_error(exc):
             message = "db_pool_exhausted: " + db.POOL_EXHAUSTED_NOTE
             if emit.as_json:
                 emit.json({"ok": False, "error": message, "reason": "db_pool_exhausted"})
             else:
-                sys.stderr.write(f"error: {message}\n")
+                _write_ascii_safe(sys.stderr, f"error: {message}\n")
             return EXIT_FAIL
         hint = _stale_schema_hint(exc)
         if hint is None:
@@ -606,7 +606,7 @@ def _main(argv=None) -> int:
         if emit.as_json:
             emit.json({"ok": False, "error": hint, "schema_stale": True})
         else:
-            sys.stderr.write(f"error: {hint}\n")
+            _write_ascii_safe(sys.stderr, f"error: {hint}\n")
         # The raw SQLAlchemy traceback is still available under -v/--verbose.
         if emit.verbose:
             import traceback

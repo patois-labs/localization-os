@@ -43,6 +43,7 @@ from app.kernel import (
 from app.kernel import (
     customers as customer_service,
 )
+from app.kernel import keys as keys_svc
 from app.kernel import workflows as wf_service
 from app.kernel.providers import (
     DeadEngineError,
@@ -215,6 +216,8 @@ def run_step_output(
     doc = session.get(Document, run.document_id)
     if doc is None or _visibility_block(request, session, doc.project_id):
         return not_found
+    if _hidden_key_run(request, session, doc):
+        return not_found
     text = sr.output_text or ""
     if format == "text":
         return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
@@ -259,6 +262,8 @@ def run_step_diff(
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_block(request, session)
     steps = orchestrator.get_steps(session, run.workflow_id)
     step_runs = session.exec(
         select(StepRun).where(StepRun.workflow_run_id == run_id).order_by(StepRun.id)
@@ -479,7 +484,7 @@ workflows_part3_router = _srp_piece_router
 
 
 def _step_prompt_or_default_block(request, predicate):
-    """The role gate of the two doors owner opened to managers on 2026-10-08 (a step's prompt,
+    """The role gate of the two doors opened to managers on 2026-10-08 (a step's prompt,
     a group's default). Same refusal page as _ai_block; a no-op with the login wall off."""
     me = security.session_user(request)
     if security.auth_required() and not predicate(me):
@@ -1428,7 +1433,7 @@ def _workflow_builder_page(
             # (None on the author fallback POST — no such query param there).
             "notice": request.query_params.get("notice"),
             **_wf_copy_targets_ctx(request, session, wf),
-            **_shape_ctx(session, wf, steps),
+            **_shape_ctx(session, wf, steps, request),
             **_wsp_ctx(request, session, workflow_id, wsp_draft),
             "err": err,
         },
@@ -2448,7 +2453,7 @@ def _render_builder_with_draft(request, session, wf, draft):
             # (None on the author fallback POST — no such query param there).
             "notice": request.query_params.get("notice"),
             **_wf_copy_targets_ctx(request, session, wf),
-            **_shape_ctx(session, wf, steps),
+            **_shape_ctx(session, wf, steps, request),
             **_wsp_ctx(request, session, wf.id),
         },
     )
@@ -3007,12 +3012,107 @@ def runs_stream(run_id: int, request: Request, session: Session = Depends(get_se
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_block(request, session)
+
+    sees_cost = _can_see_run_cost(request)
+    # #1078: a few open run streams per person, each giving its worker back soon after the
+    # client leaves (keep-alives), and all observers together hold at most half the stream
+    # workers (observer=True), so no one can starve uploads, engine calls or sign-in.
+    viewer = security.session_user(request)
+    holder = f"user:{viewer.id}" if viewer is not None else f"ip:{_ip(request)}"
+    if not _run_streams.take(holder):
+        return JSONResponse(
+            {
+                "ok": False,
+                "code": "too_many_streams",
+                "error": "Too many open run streams for this account. Close a tab and retry.",
+            },
+            status_code=429,
+            headers={"Retry-After": "30"},
+        )
 
     def gen():
-        for _run, ev in orchestrator.observe_run(run_id):
-            yield f"data: {json.dumps(ev)}\n\n"
+        from app.web.api_cli_common import _scrub_spend
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+        # #1013: token and cost figures in the events are manager data, as on the page.
+        for _run, ev in orchestrator.observe_run(run_id, heartbeat_s=RUN_STREAM_HEARTBEAT_S):
+            if ev is None:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(ev if sees_cost else _scrub_spend({}, ev))}\n\n"
+
+    return StreamingResponse(
+        _ReleasingStream(gen(), lambda: _run_streams.give(holder)),
+        media_type="text/event-stream",
+        observer=True,
+    )
+
+
+#: #1078: open /runs/stream responses one person may hold, and how often a silent stream
+#: writes a keep-alive (about the longest a stream keeps its worker after the client left).
+RUN_STREAMS_PER_PRINCIPAL = 4
+RUN_STREAM_HEARTBEAT_S = 10.0
+
+
+class _StreamCounter:
+    """Open run streams per holder. An entry also expires after the observer's longest
+    window, so a stream whose body never started cannot hold a place for ever."""
+
+    _TTL_S = 960.0
+
+    def __init__(self):
+        import threading
+
+        self._lock = threading.Lock()
+        self._open: dict[str, list[float]] = {}
+
+    def take(self, holder: str) -> bool:
+        import time
+
+        now = time.monotonic()
+        with self._lock:
+            live = [t for t in self._open.get(holder, []) if now - t < self._TTL_S]
+            if len(live) >= RUN_STREAMS_PER_PRINCIPAL:
+                self._open[holder] = live
+                return False
+            live.append(now)
+            self._open[holder] = live
+            return True
+
+    def give(self, holder: str) -> None:
+        with self._lock:
+            live = self._open.get(holder)
+            if live:
+                live.pop(0)
+            if not live:
+                self._open.pop(holder, None)
+
+
+_run_streams = _StreamCounter()
+
+
+class _ReleasingStream:
+    """The run stream's body: gives the holder's place back exactly once, whether the
+    generator ran to its end, was closed after starting, or was refused unstarted."""
+
+    def __init__(self, gen, release):
+        self._gen, self._release, self._done = gen, release, False
+
+    def _give(self):
+        if not self._done:
+            self._done = True
+            self._release()
+
+    def __iter__(self):
+        try:
+            yield from self._gen
+        finally:
+            self._give()
+
+    def close(self):
+        self._gen.close()
+        self._give()
 
 
 @router.get("/runs/{run_id}/status.json")
@@ -3027,7 +3127,18 @@ def run_status_json(run_id: int, request: Request, session: Session = Depends(ge
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     return JSONResponse({"ok": True, "run_id": run.id, "status": run.status})
+
+
+def _hidden_key_run(request, session, doc) -> bool:
+    """True when the run over `doc` is a key-project run this session may not see: a key
+    project holding a key hidden from translators is manager-and-up on every run door (#907)."""
+    sees_hidden = (not security.auth_required()) or security.can_manage(
+        security.session_user(request)
+    )
+    return keys_svc.run_doc_hides_keys(session, doc, sees_hidden=sees_hidden)
 
 
 def _can_see_run_cost(request) -> bool:
@@ -3059,6 +3170,8 @@ def run_graph_fragment(run_id: int, request: Request, session: Session = Depends
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_block(request, session)
     steps = orchestrator.get_steps(session, run.workflow_id)
     step_runs = session.exec(
         select(StepRun).where(StepRun.workflow_run_id == run_id).order_by(StepRun.id)
@@ -3083,6 +3196,8 @@ def run_detail(
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_block(request, session)
     wf = session.get(Workflow, run.workflow_id)
     step_runs = session.exec(
         select(StepRun).where(StepRun.workflow_run_id == run_id).order_by(StepRun.id)
@@ -3296,6 +3411,8 @@ def resume_run(
     blocked = _visibility_block(request, session, doc.project_id if doc else None)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_or(request, session, RedirectResponse("/", status_code=303))
     me = security.session_user(request)
     if security.auth_required() and not security.can_write(me):
         return _error_page(request, 403, "Your role does not allow this action.")
@@ -3354,6 +3471,8 @@ def cancel_run(
     blocked = _visibility_block(request, session, doc.project_id if doc else None)
     if blocked:
         return blocked
+    if _hidden_key_run(request, session, doc):
+        return _missing_or(request, session, RedirectResponse("/", status_code=303))
     me = security.session_user(request)
     if security.auth_required() and not security.can_write(me):
         return _error_page(request, 403, "Your role does not allow this action.")

@@ -317,41 +317,61 @@ async def api_vendor_return(request: Request):
             },
             status_code=413,
         )
-    if vendor_xliff._looks_like_xliff(raw):
-        # XLIFF transport: no JSON envelope, so the leg-binding token + pin ride the query.
-        inner = raw
-        claim_token = str(request.query_params.get("claim_token") or "")
-        dispatch_id = request.query_params.get("dispatch_id")
-    else:
-        import json as _json_mod
 
-        try:
-            body = _json_mod.loads(raw.decode("utf-8")) if raw else {}
-        except (ValueError, UnicodeDecodeError):
-            body = {}
-        if not isinstance(body, dict):
-            body = {}
-        inner = body.get("payload") if isinstance(body.get("payload"), dict) else body
-        claim_token = str(body.get("claim_token") or "")
-        dispatch_id = body.get("dispatch_id")
-    with Session(engine) as s:
-        try:
-            summary = vendor_return.admit_manual(
-                s,
-                inner,
-                claim_token=claim_token,
-                org_id=org_id,
-                actor=ident["actor"],
-                resume="sync",
-                dispatch_id=dispatch_id,
-            )
-        except vendor_return.ReturnAuthError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
-        except vendor_return.ReturnStateError as exc:
-            return JSONResponse({"ok": False, "error": str(exc), "applied": False}, status_code=409)
-        except vendor_return.ReturnContractError as exc:
-            return JSONResponse({"ok": False, "error": str(exc), "applied": False}, status_code=400)
-    return JSONResponse(summary)
+    def work():
+        # #1488: the body parse and the return admission (per-unit glossary matching and
+        # guard lanes) run in the worker pool, never on the event loop.
+        if vendor_xliff._looks_like_xliff(raw):
+            # XLIFF transport: no JSON envelope, so the leg-binding token + pin ride the query.
+            inner = raw
+            claim_token = str(request.query_params.get("claim_token") or "")
+            dispatch_id = request.query_params.get("dispatch_id")
+        else:
+            import json as _json_mod
+
+            try:
+                body = _json_mod.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            inner = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            claim_token = str(body.get("claim_token") or "")
+            dispatch_id = body.get("dispatch_id")
+        with Session(engine) as s:
+            try:
+                summary = vendor_return.admit_manual(
+                    s,
+                    inner,
+                    claim_token=claim_token,
+                    org_id=org_id,
+                    actor=ident["actor"],
+                    resume="sync",
+                    dispatch_id=dispatch_id,
+                )
+            except vendor_return.ReturnAuthError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+            except vendor_return.ReturnStateError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc), "applied": False}, status_code=409
+                )
+            except vendor_return.ReturnContractError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc), "applied": False}, status_code=400
+                )
+        return JSONResponse(summary)
+
+    return await _vendor_off_loop(request, work)
+
+
+async def _vendor_off_loop(request: Request, work):
+    """#1404: run a vendor route's work (vendor egress, return admission) as a capped long
+    holder in the worker pool, never on the event loop: a vendor that drips its answer
+    must not freeze every request. Over the caller's cap 429, no worker free 503."""
+    try:
+        return await deps.offload_long(request, work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 @router.post("/api/vendors/poll")
@@ -383,32 +403,36 @@ async def api_vendor_poll(request: Request):
         return JSONResponse(
             {"ok": False, "error": "dispatch_id / vendor_id must be integers."}, status_code=400
         )
-    with Session(engine) as s:
-        if did is not None:
-            leg = s.get(VendorDispatch, did)
-            if leg is None or (org_id is not None and leg.org_id != org_id):
-                return JSONResponse(_NOT_FOUND, status_code=404)
-            try:
-                res = vendor_return.poll_leg(s, leg, actor=ident["actor"], resume="sync")
-            except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "polled": 1,
-                    "admitted": 1 if res else 0,
-                    "results": [res] if res else [],
-                }
+
+    def work():
+        with Session(engine) as s:
+            if did is not None:
+                leg = s.get(VendorDispatch, did)
+                if leg is None or (org_id is not None and leg.org_id != org_id):
+                    return JSONResponse(_NOT_FOUND, status_code=404)
+                try:
+                    res = vendor_return.poll_leg(s, leg, actor=ident["actor"], resume="sync")
+                except Exception as exc:
+                    return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "polled": 1,
+                        "admitted": 1 if res else 0,
+                        "results": [res] if res else [],
+                    }
+                )
+            out = vendor_return.poll_due_legs(
+                s,
+                vendor_id=vid,
+                org_id=org_id,
+                throttle=not bool(body.get("force")),
+                actor=ident["actor"],
+                resume="sync",
             )
-        out = vendor_return.poll_due_legs(
-            s,
-            vendor_id=vid,
-            org_id=org_id,
-            throttle=not bool(body.get("force")),
-            actor=ident["actor"],
-            resume="sync",
-        )
-    return JSONResponse({"ok": True, **out})
+        return JSONResponse({"ok": True, **out})
+
+    return await _vendor_off_loop(request, work)
 
 
 # --- Wave E: quote-approval gate (R3) + reject/rework (R4) -------------------
@@ -481,25 +505,31 @@ async def api_vendor_quote_approve(did: int, request: Request):
     from app.kernel import vendor_quote
 
     body = await _json(request)
-    with Session(engine) as s:
-        leg, err = _leg_or_404(s, did, org_id)
-        if err:
-            return err
-        try:
-            out = vendor_quote.approve_quote(
-                s,
-                leg,
-                quoted_cost_usd=body.get("quoted_cost_usd"),
-                currency=str(body.get("currency") or ""),
-                note=str(body.get("note") or ""),
-                org_id=org_id,
-                actor=ident["actor"],
-            )
-        except vendor_quote.QuoteStateError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-        except vendor_quote.QuoteContractError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    return JSONResponse(out)
+
+    def work():
+        with Session(engine) as s:
+            leg, err = _leg_or_404(s, did, org_id)
+            if err:
+                return err
+            try:
+                out = vendor_quote.approve_quote(
+                    s,
+                    leg,
+                    quoted_cost_usd=body.get("quoted_cost_usd"),
+                    currency=str(body.get("currency") or ""),
+                    note=str(body.get("note") or ""),
+                    org_id=org_id,
+                    actor=ident["actor"],
+                    expected_quoted_cost_usd=body.get("expected_quoted_cost_usd"),
+                    expected_quote_currency=body.get("expected_quote_currency"),
+                )
+            except vendor_quote.QuoteStateError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            except vendor_quote.QuoteContractError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse(out)
+
+    return await _vendor_off_loop(request, work)
 
 
 @router.post("/api/vendors/dispatches/{did}/decline-quote")
@@ -519,17 +549,25 @@ async def api_vendor_quote_decline(did: int, request: Request):
     from app.kernel import vendor_quote
 
     body = await _json(request)
-    with Session(engine) as s:
-        leg, err = _leg_or_404(s, did, org_id)
-        if err:
-            return err
-        try:
-            out = vendor_quote.decline_quote(
-                s, leg, reason=str(body.get("reason") or ""), org_id=org_id, actor=ident["actor"]
-            )
-        except vendor_quote.QuoteStateError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-    return JSONResponse(out)
+
+    def work():
+        with Session(engine) as s:
+            leg, err = _leg_or_404(s, did, org_id)
+            if err:
+                return err
+            try:
+                out = vendor_quote.decline_quote(
+                    s,
+                    leg,
+                    reason=str(body.get("reason") or ""),
+                    org_id=org_id,
+                    actor=ident["actor"],
+                )
+            except vendor_quote.QuoteStateError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return JSONResponse(out)
+
+    return await _vendor_off_loop(request, work)
 
 
 @router.post("/api/vendors/dispatches/{did}/reject-rework")
@@ -553,22 +591,26 @@ async def api_vendor_reject_rework(did: int, request: Request):
 
     body = await _json(request)
     fb = body.get("feedback")
-    with Session(engine) as s:
-        leg, err = _leg_or_404(s, did, org_id)
-        if err:
-            return err
-        try:
-            out = vendor_rework.reject_and_rework(
-                s,
-                leg,
-                feedback=fb if isinstance(fb, list) else None,
-                note=str(body.get("note") or ""),
-                org_id=org_id,
-                actor=ident["actor"],
-            )
-        except vendor_rework.ReworkStateError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-    return JSONResponse(out)
+
+    def work():
+        with Session(engine) as s:
+            leg, err = _leg_or_404(s, did, org_id)
+            if err:
+                return err
+            try:
+                out = vendor_rework.reject_and_rework(
+                    s,
+                    leg,
+                    feedback=fb if isinstance(fb, list) else None,
+                    note=str(body.get("note") or ""),
+                    org_id=org_id,
+                    actor=ident["actor"],
+                )
+            except vendor_rework.ReworkStateError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return JSONResponse(out)
+
+    return await _vendor_off_loop(request, work)
 
 
 @router.get("/api/vendors/{vid}")

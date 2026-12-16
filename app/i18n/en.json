@@ -411,6 +411,9 @@
     "scope_needs_id": "This export scope needs an id. Enter the id of the customer or project to export, then try again.",
     "export_not_found": "That customer or project could not be found, or you cannot see it. Pick one from the list, then start the export again.",
     "vendor_name_required": "Enter a name for the vendor, then add it again.",
+    "vendor_poll_failed": "The vendor's answer to the poll could not be used, so nothing was imported. Try again later. An administrator can find the details in the server log.",
+    "sdl_return_pick_package": "This project holds documents from more than one Trados package, so the return package needs a package named. Use the Trados package section of this page to download the return package for one package.",
+    "sdl_return_nothing": "There is nothing to return yet: every document of this Trados package is held or quarantined. Check those documents, then download the return package again.",
     "delete_name_mismatch": "The name you typed does not match the project name. Type the project name exactly as shown, then delete again.",
     "locale_code_mismatch": "The code you typed does not match the locale. Type the locale code exactly as shown, then remove it again.",
     "a11y_contact": "The accessibility contact must be an email address (name@example.com) or a link that starts with https://. Nothing was saved. Correct it or leave it blank, then save again.",
@@ -434,7 +437,8 @@
     "mfa_disable_required": "Two-step sign-in cannot be turned off for this account: your organization requires it. An administrator can reset it if you lost your device.",
     "mfa_required_value": "Two-step sign-in must be Off, Required for administrators or Required for everyone. Nothing was saved. Choose one, then save again.",
     "login_networks": "Trusted sign-in networks must be IP addresses or networks separated by commas, each IPv4 /8 or narrower and IPv6 /32 or narrower (for example 203.0.113.0/24). Nothing was saved. Correct the list or leave it blank, then save again.",
-    "audit_locked": "Audit logging and its contention setting can only be changed by the server operator on this install, so they cannot be changed here. Nothing was saved. The server operator can change them from the command line on the server."
+    "audit_locked": "Audit logging and its contention setting can only be changed by the server operator on this install, so they cannot be changed here. Nothing was saved. The server operator can change them from the command line on the server.",
+    "base_url_locked": "The app base URL cannot be cleared here while sign-in is required on this published install. Nothing was saved. The server operator can change it from the command line on the server."
   },
   "js": {
     "session_title_idle": "Are you still there?",

@@ -127,11 +127,13 @@ def _a11y_alt_flags(skeleton: dict, first_seg: dict, n_segments: int) -> list[di
     order indices, as `{order_index, kind, where}`. FULL_TEXT (one body segment) and
     an image with no nearby unit both anchor on segment 0. [] when there is nothing to
     flag or no segment to hang it on."""
+    from app.filters import a11y
+
     info = skeleton.get("a11y_images") or {}
     out: list[dict] = []
     if not n_segments:
         return out
-    for f in info.get("missing_alt") or []:
+    for f in (info.get("missing_alt") or [])[: a11y.MAX_MISSING_ALT]:  # #865
         order = first_seg.get(f.get("unit"), 0) if first_seg else 0
         order = min(max(0, int(order)), n_segments - 1)
         out.append({"order_index": order, "kind": f.get("kind"), "where": f.get("where", "")})
@@ -269,6 +271,7 @@ def ingest_document(
     columns: str | None = None,
     skeleton_extra: dict | None = None,
     hhp: bytes | None = None,
+    sdl_member: bool = False,
 ) -> Document:
     # A-F4: a key project takes no documents. Checked BEFORE the parse, so a hostile
     # upload into one is refused without ever being decoded.
@@ -294,6 +297,13 @@ def ingest_document(
             return sdl_package.ingest_package(
                 session, project, filename, data, mode, created_by=created_by, context=context
             )
+        if not sdl_member:
+            # #1235: a stored package member blob is made only by ingest_package. An upload
+            # carrying its marker could name itself part of another import's package.
+            raise InputLimitError(
+                "This file is a stored part of an imported Trados package, not a package. "
+                "Upload the original .sdlppx package instead."
+            )
     filt = get_filter(fmt, new_import=True)  # the one first parse: Bilingua switch applies here
     if filt is None:
         raise UnsupportedFormat(fmt or "unknown")
@@ -304,9 +314,12 @@ def ingest_document(
     # page of the project's SOURCE language, with a warning when its letters look wrong.
     from app.filters.base import apply_code_page_hint, is_bilingua_skeleton, source_code_page
     from app.services import ai_optout
+    from app.services.jobs import paid_ingest_scope
 
     pid, src_locale = getattr(project, "id", None), getattr(project, "source_locale", "") or ""
-    with _engine_panic_refused(fmt):  # noqa: SIM117 (opt-out scan reads the scope line)
+    # #1415: scanned-page OCR answers to the uploader's department and the project's budget.
+    ocr_budget = paid_ingest_scope(pid, created_by, "ocr")
+    with _engine_panic_refused(fmt), ocr_budget:  # noqa: SIM117 (opt-out scan reads the scope line)
         with ai_optout.scope(project_id=pid), source_code_page(src_locale) as cp_hint:
             parsed = filt.parse(
                 data,

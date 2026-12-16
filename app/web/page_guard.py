@@ -62,19 +62,10 @@ _PROVIDER_CALLBACKS = frozenset({"/auth/oidc/callback", "/connectors/oauth/callb
 
 _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-#: Per-PAGE message parameters (security review 2026-10 web-02, the rest of #270). These
-#: names are plain flags or filters on other pages (?saved=1, /projects/{id}/keys?deleted=1),
-#: but on these pages the value itself is printed in a success banner, so free text there
-#: must be server-recorded exactly like ?err= / ?msg=. Every one is written by a POST
-#: redirect (recorded automatically), so nothing on the wire changes.
-_PAGE_MESSAGE_PARAMS = {
-    "/users": frozenset({"invited", "revoked", "deleted", "erased"}),
-    "/settings/enterprise": frozenset({"saved"}),
-}
-#: The same, for pages whose path carries an id. Gate i430: /projects/{id}/keys prints its
-#: ?ok= flash verbatim in a green banner (keys_common._back writes it after every key-grid
-#: POST, so it is always recorded).
-_PAGE_MESSAGE_PATTERNS = ((re.compile(r"/projects/[^/]+/keys"), frozenset({"ok"})),)
+#: Per-PAGE message parameters: defined in app.services.oidc (shared with the `next`
+#: sanitizer, #1105); re-bound here for this module's readers.
+_PAGE_MESSAGE_PARAMS = oidc.PAGE_MESSAGE_PARAMS
+_PAGE_MESSAGE_PATTERNS = oidc.PAGE_MESSAGE_PATTERNS
 
 
 def is_message_param(name: str) -> bool:
@@ -85,9 +76,7 @@ def is_message_param(name: str) -> bool:
 
 def _is_page_message(path: str, name: str) -> bool:
     """is_message_param plus the names that carry a message on ``path`` only."""
-    if is_message_param(name) or name in _PAGE_MESSAGE_PARAMS.get(path, ()):
-        return True
-    return any(name in names and rx.fullmatch(path) for rx, names in _PAGE_MESSAGE_PATTERNS)
+    return oidc.is_page_message(path, name)
 
 
 def _is_code(name: str, value: str) -> bool:

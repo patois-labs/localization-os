@@ -63,33 +63,42 @@ def author_project_json(
     author.json / add-step assistant); errors are the SAME clean messages the
     service produced, returned as JSON with the service's status hint (403 gate /
     400 bad ref / 502 provider-or-parse), never a 500/traceback."""
-    _me, blocked = _ai_block(request)
-    if blocked:
-        return JSONResponse(
-            {"ok": False, "error": "AI setup is limited to admins and linguists."}, status_code=403
-        )
-    from app.kernel import setup_author
+    from app.web import deps
 
+    slot = deps.editor_ai_admit(request)
+    if slot is None:
+        return deps.editor_ai_busy_response()
     try:
-        draft = setup_author.author_project_setup(
-            session,
-            description=description,
-            provider=(provider or None),
-            org_id=_my_org_id(request),
-            actor=_actor_email(request),
-            bound_customer_id=_my_customer_id(request),
-            model=(model or None),
+        _me, blocked = _ai_block(request)
+        if blocked:
+            return JSONResponse(
+                {"ok": False, "error": "AI setup is limited to admins and linguists."},
+                status_code=403,
+            )
+        from app.kernel import setup_author
+
+        try:
+            draft = setup_author.author_project_setup(
+                session,
+                description=description,
+                provider=(provider or None),
+                org_id=_my_org_id(request),
+                actor=_actor_email(request),
+                bound_customer_id=_my_customer_id(request),
+                model=(model or None),
+            )
+        except setup_author.SetupAuthorError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "draft": draft["fields"],
+                "warnings": draft["warnings"],
+                "model_notes": draft["model_notes"],
+            }
         )
-    except setup_author.SetupAuthorError as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
-    return JSONResponse(
-        {
-            "ok": True,
-            "draft": draft["fields"],
-            "warnings": draft["warnings"],
-            "model_notes": draft["model_notes"],
-        }
-    )
+    finally:
+        slot.release()
 
 
 @router.get("/projects/templates/{template_id}/prefill.json")
@@ -155,7 +164,8 @@ def project_apply_language_set(
         and connected_projects.is_bound(session, project_id)
     ):
         return _error_page(request, 403, connected_projects.LOCALE_ADD_MANAGER_ONLY)
-    ls = languages.get(language_set_id)
+    # Org-scoped (security run 2): another org's set is the same "not found" as a missing one.
+    ls = languages.get(language_set_id, org_id=access.org_scope_value(_my_org_id(request)))
     if not ls:
         return RedirectResponse(f"/projects/{project_id}?err=langset", status_code=303)
     added = content.apply_language_set_to_project(

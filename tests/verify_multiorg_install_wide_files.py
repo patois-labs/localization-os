@@ -255,7 +255,9 @@ def test_3_egress_targets_and_shared_credentials_are_host_only():
         r = api.post(
             "/api/admin/config", headers=hdr, json={"settings": {key: value}, "confirm": True}
         )
-        assert r.status_code == 403, (key, r.status_code, r.text[:200])
+        # #895: a REMOTE_IMMUTABLE key answers the host-only 400 before the multi-org 403.
+        want = 400 if key in settings.REMOTE_IMMUTABLE_KEYS else 403
+        assert r.status_code == want, (key, r.status_code, r.text[:200])
     assert {k: settings.get(k) for k in _EGRESS_KEYS} == before
     # The dedicated SMTP door writes through the same spine.
     smtp_body = {"smtp_user": "org-b-mailer"}
@@ -265,7 +267,8 @@ def test_3_egress_targets_and_shared_credentials_are_host_only():
     assert not settings.get("smtp_user") and not settings.get("smtp_password")
     c = _login(ADMIN_B)
     sec = c.get("/security")
-    assert sec.status_code == 200
+    # Security run 2: the page is install-wide host configuration, a host view under multi-org.
+    assert sec.status_code == 403, sec.status_code
     base = {
         "security_auth_required": settings.get("security_auth_required"),
         "audit_enabled": "1",
@@ -274,13 +277,14 @@ def test_3_egress_targets_and_shared_credentials_are_host_only():
     }
     if settings.get("smtp_tls") == "1":
         base["smtp_tls"] = "1"
-    # Control: the same form with nothing changed still saves, so each 403 below is the
-    # field under test and not some other key on the page.
+    # #830: the notification switches are install-wide too, so the control re-posts their
+    # stored values exactly as the rendered page does.
+    for key in ("notify_on_review_assigned", "notify_on_budget_threshold"):
+        base[key] = settings.get(key) or "0"
+    # Security run 5 (#1481): a save is refused before any stored value is read, so even the
+    # unchanged form gets the same 403 (a 303-or-403 answer told an org admin the posture).
     r = c.post("/security", data=base, follow_redirects=False)
-    assert r.status_code == 303 and "saved=1" in r.headers.get("location", ""), (
-        r.status_code,
-        r.headers.get("location"),
-    )
+    assert r.status_code == 403, (r.status_code, r.headers.get("location"))
     for field, value in (
         ("smtp_from", "no-reply@attacker.example.test"),
         ("smtp_user", "org-b-mailer"),
@@ -377,6 +381,10 @@ def test_6_gate_off_is_unchanged():
         r = api.post(
             "/api/admin/config", headers=hdr, json={"settings": {key: value}, "confirm": True}
         )
+        if key in settings.REMOTE_IMMUTABLE_KEYS:
+            # #895: host-only in every mode (the env-credential redirect surface).
+            assert r.status_code == 400, (key, r.status_code, r.text[:200])
+            continue
         assert r.status_code == 200, (key, r.status_code, r.text[:200])
         assert settings.get(key) == value, key
     print("  [6] gate off: every door behaves exactly as before")

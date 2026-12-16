@@ -47,6 +47,7 @@ from app.filters.base import (
     InputLimitError,
     ParseResult,
     TextUnit,
+    check_key_path,
     check_segment_cap,
     note_source_encoding,
     register,
@@ -62,10 +63,12 @@ from app.services.segment import ph_free
 # Apple format specifiers (String Format Specifiers, Foundation): optional positional
 # `n$`, flags, width, precision, length modifier, conversion including `@` (object); and
 # the stringsdict / String Catalog variable reference `%#@name@`. `%%` is a literal.
+# #862: the flags are possessive; '0' is both a flag and a width digit, and giving zeros
+# back to the width made '%' + '0' * n + 'y' quadratic. Every specifier still matches.
 APPLE_PH = re.compile(
     r"%(?:\d+\$)?#@[A-Za-z_][A-Za-z0-9_]*@"
     r"|%arg(?![A-Za-z0-9_])"  # String Catalog substitution argument
-    r"|%(?:\d+\$)?[-+ #0']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j)?"
+    r"|%(?:\d+\$)?[-+ #0']*+(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j)?"
     r"[@diouxXcCsSpaAeEfFgGD]"
 )
 _TOKEN = re.compile(r"⟦[xp](\d+)⟧")  # #693: ⟦pN⟧ = positional, may move
@@ -177,12 +180,15 @@ def check_plist_budget(raw: bytes, what: str = "This property list") -> None:
         )
 
 
+# #861: a start tag's lazy attrs run is followed by `/?>` only. The `\s*` that sat between
+# them rescanned the blanks at every lazy step ('<plist' + ' ' * n was quadratic); the attrs
+# run takes those blanks itself, so the same tags match.
 _XML_TOKEN = re.compile(
     r"<!--.*?-->"
     r"|<!\[CDATA\[(?P<cdata>.*?)\]\]>"
     r"|<\?.*?\?>"
     r"|<!DOCTYPE\s+plist\b[^<>\[\]]*>"
-    r"|<(?P<close>/)?(?P<name>[A-Za-z_][\w.:-]*)(?P<attrs>(?:\s[^<>]*?)?)\s*(?P<empty>/)?>",
+    r"|<(?P<close>/)?(?P<name>[A-Za-z_][\w.:-]*)(?P<attrs>(?:\s[^<>]*?)?)(?P<empty>/)?>",
     re.S,
 )
 _ENTITY = re.compile(r"&(?:#x([0-9A-Fa-f]{1,6})|#([0-9]{1,7})|(lt|gt|amp|quot|apos));")
@@ -222,9 +228,29 @@ def escape_xml(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def declares_dtd(text: str) -> bool:
+    """`<!ENTITY` anywhere, or a '[' after some `<!DOCTYPE` before the next '>': the answer of
+    the search `<!DOCTYPE[^>]*\\[` in linear time (#864). That search rescanned to the
+    next '>' (or the end of the file) from every `<!DOCTYPE`. All the starts before one '>'
+    end at that '>', so only the first of them needs a look."""
+    if "<!ENTITY" in text:
+        return True
+    pos = 0
+    while True:
+        start = text.find("<!DOCTYPE", pos)
+        if start < 0:
+            return False
+        end = text.find(">", start)
+        if end < 0:
+            end = len(text)
+        if text.find("[", start, end) >= 0:
+            return True
+        pos = end
+
+
 def _scan_xml(text: str) -> Node:
     """Strict scan of an XML plist into Nodes with spans (no DTD, no custom entities)."""
-    if "<!ENTITY" in text or re.search(r"<!DOCTYPE[^>]*\[", text):
+    if declares_dtd(text):
         raise PlistError("property list declares an internal DTD or entities; refused")
     stack: list[tuple[str, Node | None, int]] = []  # (element name, node, content start)
     pending_key: list[Node | None] = [None]
@@ -332,13 +358,21 @@ def _scan_xml(text: str) -> Node:
 
 
 def _tree_from_obj(obj, depth: int = 0, budget: list | None = None) -> Node:
-    budget = budget if budget is not None else [0]
+    # budget = [nodes so far, characters left, node cap]. A binary plist can
+    # reference one dict, list or string many times; plistlib hands back the same
+    # object, and every reference here becomes its own subtree (#1196), so keys and
+    # strings are charged per reference against a bound tied to the file size. Every
+    # node counts too (#1356): each reference costs at least one byte of the file,
+    # so a tree with many more nodes than bytes is a shared-reference expansion.
+    budget = budget if budget is not None else [0, float("inf"), float("inf")]
     budget[0] += 1
     if budget[0] > 40 * config.MAX_DOCUMENT_SEGMENTS:
         raise InputLimitError(
             "This property list has far more entries than MAX_DOCUMENT_SEGMENTS allows "
             f"({config.MAX_DOCUMENT_SEGMENTS}). Split it into smaller files."
         )
+    if budget[0] > budget[2]:
+        _charge_chars(budget, float("inf"))
     if depth > _MAX_DEPTH:  # also stops a reference cycle in a hostile binary plist
         raise InputLimitError("This property list is nested too deeply.")
     if isinstance(obj, dict):
@@ -346,14 +380,25 @@ def _tree_from_obj(obj, depth: int = 0, budget: list | None = None) -> Node:
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise PlistError("property list has a non-string dictionary key")
+            _charge_chars(budget, len(k))
             node.keys.append(k)
             node.children.append(_tree_from_obj(v, depth + 1, budget))
         return node
     if isinstance(obj, list):
         return Node(kind="array", children=[_tree_from_obj(v, depth + 1, budget) for v in obj])
     if isinstance(obj, str):
+        _charge_chars(budget, len(obj))
         return Node(kind="string", text=obj)
     return Node(kind="other", obj=obj)
+
+
+def _charge_chars(budget: list, n: int) -> None:
+    budget[1] -= n
+    if budget[1] < 0:
+        raise InputLimitError(
+            "This binary property list repeats the same values far more than its size "
+            "allows. Convert it with `plutil -convert xml1` and upload it again."
+        )
 
 
 def _same_shape(a: Node, b: Node) -> bool:
@@ -406,7 +451,9 @@ def read_plist(data: bytes) -> PlistDoc:
         ) as exc:
             raise PlistError(f"not a readable binary property list ({exc})") from exc
         try:
-            return PlistDoc(root=_tree_from_obj(obj), binary=True)
+            # #1196 / #1356: shared references, by characters and by nodes
+            budget = [0, 4 * len(raw) + 1_000_000, 8 * len(raw) + 10_000]
+            return PlistDoc(root=_tree_from_obj(obj, 0, budget), binary=True)
         except RecursionError as exc:
             raise InputLimitError("This property list is nested too deeply.") from exc
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
@@ -544,7 +591,7 @@ _NOT_PROSE = re.compile(
     r"|\$\{[^}]*\}[^\s]*"
     r"|[A-Za-z][\w-]*(?:\.[\w-]+)+"  # reverse-DNS ids, file names
     r"|[A-Za-z][A-Za-z0-9+.-]*://\S*"  # URLs
-    r"|[A-Za-z_]\w*_\w+"  # snake_case identifiers
+    r"|[A-Za-z_](?=\w*_\w)\w+"  # snake_case identifiers (#1197: no nested backtracking)
     r"|[a-z]+[A-Z]\w*"  # camelCase identifiers
     r"|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*){2,}"  # UIInterfaceOrientationPortrait
     r"|#[0-9A-Fa-f]{3,8}"  # colours
@@ -653,7 +700,10 @@ class _PlistFilterBase(Filter):
             if _wanted(self.fmt, mode, keys, node.text):
                 idx = k
                 k += 1
+            check_key_path(path)  # #1032: no huge parent key copied per value
             out.append(KeyValueRecord(key="/".join(path), value=node.text, unit_index=idx))
+            if len(out) > config.MAX_DOCUMENT_SEGMENTS:
+                check_segment_cap(len(out))  # #1032: skipped leaves are records too
         return out
 
 

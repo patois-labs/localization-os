@@ -24,6 +24,7 @@ from app.models import (
 from app.services import egress, vendor_cost, vendors
 from app.services.vendor_dispatch_common import (
     CONTRACT_VERSION,
+    VENDOR_TARGET_REFUSED,
     VendorDispatchError,
     VendorPolicyRefusal,
     _as_segment_int,
@@ -34,6 +35,7 @@ from app.services.vendor_dispatch_common import (
     _parse_retry_after,
     _placeholders,
     _safe_config_headers,
+    target_refusal_text,
 )
 
 log = logging.getLogger("loc_tms.vendor_dispatch")
@@ -687,6 +689,46 @@ def dispatch(
     return impl.send(vendor, contract, transport=transport, timeout=timeout)
 
 
+#: #1402: only the status and headers of a vendor's answer are used; its body is never read.
+#: Should anything read it, at most this many decoded bytes are taken.
+VENDOR_REPLY_MAX_BYTES = 64 * 1024
+
+
+def _vendor_target(url: str) -> str:
+    """The SSRF door for a dispatch or quote-notice endpoint. #1480: a refusal reads
+    ConnectorError(VENDOR_TARGET_REFUSED), the same text and outcome as a name that does not
+    resolve at the pinned dial (mapped in the senders below)."""
+    from app.services.connectors.base import ConnectorError
+
+    try:
+        return egress.validate_target(url, subsystem="vendor_dispatch")
+    except egress.EgressBlocked as exc:
+        target_refusal_text(exc)  # logs the detail
+        raise ConnectorError(VENDOR_TARGET_REFUSED) from exc
+
+
+def _send_for_status(method, url, content, headers, transport, timeout, error_type):
+    """Send one vendor request and return its (closed) response: status and headers only.
+    #1402: the whole call runs under a TOTAL deadline of `timeout` seconds (a dripped answer
+    cannot hold the scheduler thread past it) and the body is never downloaded or decoded, so
+    a small gzip answer cannot inflate in memory."""
+    with (
+        httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            **egress.bounded_reply_kwargs(
+                "vendor_dispatch",
+                total_s=timeout,
+                max_bytes=VENDOR_REPLY_MAX_BYTES,
+                transport=transport,
+                error_type=error_type,
+            ),
+        ) as client,
+        client.stream(method, url, content=content, headers=headers) as resp,
+    ):
+        return resp
+
+
 def _native_send(
     vendor: Vendor,
     contract: dict,
@@ -707,7 +749,7 @@ def _native_send(
 
     Raises ConnectorError (SSRF/bad scheme/non-https), VendorDispatchError (non-2xx /
     transport error)."""
-    from app.services.connectors.base import ConnectorError, _validate_target
+    from app.services.connectors.base import ConnectorError
 
     url = (vendor.endpoint_url or "").strip()
     # M2: HTTPS-ONLY scheme allowlist at dispatch (§5). The SSRF guard permits http+https
@@ -717,7 +759,7 @@ def _native_send(
         raise ConnectorError(
             f"vendor endpoint must use https (got scheme {urlsplit(url).scheme or '(none)'!r})."
         )
-    url = _validate_target(url, subsystem="vendor_dispatch")
+    url = _vendor_target(url)
 
     import json as _json
 
@@ -744,15 +786,11 @@ def _native_send(
 
     tport = transport if transport is not None else _TEST_TRANSPORT
     try:
-        with httpx.Client(
-            timeout=timeout,
-            follow_redirects=False,
-            **egress.guarded_transport_kwargs(
-                "vendor_dispatch", transport=tport, error_type=ConnectorError
-            ),
-        ) as client:
-            resp = client.request(method, url, content=body, headers=headers)
+        resp = _send_for_status(method, url, body, headers, tport, timeout, ConnectorError)
     except httpx.HTTPError as exc:
+        # #1480: a name that does not resolve is the same POLICY refusal as a blocked one.
+        if target_refusal_text(exc):
+            raise ConnectorError(VENDOR_TARGET_REFUSED) from exc
         # A transport-level error (ConnectError / timeout / reset) is always TRANSIENT.
         raise VendorDispatchError(
             f"dispatch to {_endpoint_host(url)} failed: {type(exc).__name__}: {exc}"
@@ -794,14 +832,14 @@ def post_signed_message(
     _refuse_when_vendors_off()  # ffadmin Wave 3: no new vendor egress when off
     import json as _json
 
-    from app.services.connectors.base import ConnectorError, _validate_target
+    from app.services.connectors.base import ConnectorError
 
     url = (vendor.endpoint_url or "").strip()
     if urlsplit(url).scheme.lower() != "https":
         raise ConnectorError(
             f"vendor endpoint must use https (got scheme {urlsplit(url).scheme or '(none)'!r})."
         )
-    url = _validate_target(url, subsystem="vendor_dispatch")
+    url = _vendor_target(url)
     raw = _json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = _safe_config_headers(dict(vendor.config or {}))
     headers["content-type"] = "application/json"
@@ -815,15 +853,10 @@ def post_signed_message(
         headers["authorization"] = f"Bearer {secret['auth_token']}"
     tport = transport if transport is not None else _TEST_TRANSPORT
     try:
-        with httpx.Client(
-            timeout=timeout,
-            follow_redirects=False,
-            **egress.guarded_transport_kwargs(
-                "vendor_dispatch", transport=tport, error_type=ConnectorError
-            ),
-        ) as client:
-            resp = client.request("POST", url, content=raw, headers=headers)
+        resp = _send_for_status("POST", url, raw, headers, tport, timeout, ConnectorError)
     except httpx.HTTPError as exc:
+        if target_refusal_text(exc):
+            raise ConnectorError(VENDOR_TARGET_REFUSED) from exc
         raise VendorDispatchError(
             f"quote-decision notice to {_endpoint_host(url)} failed: {type(exc).__name__}: {exc}"
         ) from exc
@@ -841,6 +874,22 @@ def post_signed_message(
 
 
 # --- record the dispatch -----------------------------------------------------
+def _shipped_query_ids(session: Session, segment_ids, target_locale: str) -> list[str]:
+    """The thread refs collect_outbound_queries ships for these segments ([] when the
+    queries carry is off or fails, so no reply_to is admissible)."""
+    if not _queries_enabled():
+        return []
+    try:
+        carry = collect_outbound_queries(session, list(segment_ids or ()), target_locale)
+    except Exception:
+        log.warning("shipped query ledger failed; no reply_to will be admitted", exc_info=True)
+        return []
+    return sorted(
+        {q["ref"] for entry in carry.values() for q in entry.get("queries", ())},
+        key=lambda r: int(r) if str(r).isdigit() else 0,
+    )
+
+
 def record_dispatch(
     session: Session,
     *,
@@ -907,6 +956,10 @@ def record_dispatch(
     # the frozen-package retry re-sends the same accounting.
     if ledger is not None and omitted_ids:
         ledger["omitted"] = [str(i) for i in omitted_ids]
+    if ledger is not None:
+        # #1303: the buyer threads that rode out with this leg (the same carry the contract
+        # was built from, in this transaction). A vendor reply_to may only name one of them.
+        ledger["queries"] = _shipped_query_ids(session, dispatched_ids, target_locale)
     d = VendorDispatch(
         contract_ids=ledger,
         vendor_id=vendor.id,

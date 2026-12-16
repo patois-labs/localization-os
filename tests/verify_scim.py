@@ -872,6 +872,13 @@ def check_deactivation_ends_credentials():
     patch_op = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
     for how in ("patch", "put", "delete"):
         u, cookie, raw = victim("scim-" + how)
+        # security run 4 (#1304): SCIM reactivates only the accounts it manages, so these
+        # victims carry an externalId (a directory-linked local-password account).
+        with Session(engine) as s:
+            row = s.get(User, u.id)
+            row.external_id = "ext-revive-" + how
+            s.add(row)
+            s.commit()
         if how == "patch":
             body = {
                 "schemas": [patch_op],

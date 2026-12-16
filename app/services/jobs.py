@@ -276,6 +276,37 @@ def current_job_id() -> int | None:
     return _CURRENT_JOB.get()
 
 
+# #1135: (base cost from earlier attempts, the running CostSink) of the job in this context.
+_CURRENT_JOB_COST: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "loc_current_job_cost", default=None
+)
+
+
+def flush_running_cost() -> None:
+    """#1135: write the cost the current job has booked so far onto its RUNNING row, so the
+    project meter (and every other launch door's budget check) counts a long connector run's
+    spend while it runs instead of only when it ends. A no-op outside a job. Never raises."""
+    jid, cur = _CURRENT_JOB.get(), _CURRENT_JOB_COST.get()
+    if not jid or cur is None:
+        return
+    base, sink = cur
+    try:
+        from sqlalchemy import update
+
+        with Session(engine) as s:
+            s.execute(
+                update(Job)
+                .where(Job.id == jid, Job.status == JobStatus.RUNNING)
+                .values(
+                    cost_usd=float(base) + float(sink.total),
+                    result={"tokens_in": sink.tokens[0], "tokens_out": sink.tokens[1]},
+                )
+            )
+            s.commit()
+    except Exception:
+        log.warning("could not record job %s running cost", jid, exc_info=True)
+
+
 _worker_ctx = threading.local()  # .deferrable: this thread is a queue worker that may requeue
 
 
@@ -584,11 +615,15 @@ def _run_connector_translate(payload: dict, progress) -> dict:
     project_automation.execute_job, which applies the run cap, the full-pull / claim switches
     and the lane credential sync around the ordinary run below and settles the automation's
     bookkeeping afterwards. Every other job is the ordinary run, byte-identical to before."""
-    if (payload or {}).get("automation_id") is not None:
-        from app.services import project_automation
+    token = _CONNECTOR_ACTOR.set(str((payload or {}).get("actor") or "") or None)  # #1424
+    try:
+        if (payload or {}).get("automation_id") is not None:
+            from app.services import project_automation
 
-        return project_automation.execute_job(payload, progress, _run_connector_translate_core)
-    return _run_connector_translate_core(payload, progress)
+            return project_automation.execute_job(payload, progress, _run_connector_translate_core)
+        return _run_connector_translate_core(payload, progress)
+    finally:
+        _CONNECTOR_ACTOR.reset(token)
 
 
 def _run_connector_translate_core(payload: dict, progress) -> dict:
@@ -704,7 +739,15 @@ def _run_connector_translate_core(payload: dict, progress) -> dict:
             # suppressed even here. Reaches this branch only when the connection
             # opted into auto_translate_on_change (else the intake records pending).
             progress(0, 1, "Translating changed issue(s)…")
-            return conn_store.jira_translate(cid, issue_keys=ids, actor=actor)
+            result = conn_store.jira_translate(cid, issue_keys=ids, actor=actor)
+            if conn_store._jira_bad_query(*result):
+                ok, msg, summary, bad = conn_store._jira_release_split(cid, ids, actor, None)
+                retained = summary.get("retain_keys") or []
+                if retained:
+                    conn_store.jira_record_pending(cid, retained)
+                summary["dropped_unknown_keys"] = len(bad)
+                return ok, msg, summary
+            return result
 
         def _zendesk(cid, ids, actor):
             progress(0, 1, "Translating changed article(s)…")
@@ -718,6 +761,19 @@ def _run_connector_translate_core(payload: dict, progress) -> dict:
     else:
         progress(0, 1, "Running connector translation…")
         ok, msg, summary = conn_store.translate_now(cid, actor=actor)
+    msg = conn_store.target_safe(msg, cid)
+    # #1579: the queued door shows the same text as the sync doors for a blocked or
+    # unresolvable target, in the message and in the per-item failures and errors.
+    summary = dict(summary or {})
+    if isinstance(summary.get("failures"), list):
+        summary["failures"] = [
+            {**f, "error": conn_store.target_safe(f.get("error"), cid)}
+            if isinstance(f, dict) and f.get("error")
+            else f
+            for f in summary["failures"]
+        ]
+    if isinstance(summary.get("errors"), list):
+        summary["errors"] = [conn_store.target_safe(e, cid) for e in summary["errors"]]
     progress(1, 1, msg)
     if ok:
         return {"message": msg, "ok": True, **(summary or {})}
@@ -765,10 +821,53 @@ def _insert_queued_job(
 
         ai_optout.refuse_for_document(s, (payload or {}).get("document_id"), "machine translation")
     job = Job(kind=kind, payload=payload or {}, created_by=actor, message=message)
+    # Stamp the job's org NOW (the creator's org at submit, or the referenced content's for a
+    # pseudo-actor), so the job never follows its creator to another org later.
+    job.org_id = job_org_id(job)
     s.add(job)
     s.commit()
     s.refresh(job)
     return job.id
+
+
+def _connector_attribution(kind: str, payload: dict, actor: str) -> tuple[dict, str]:
+    """#1596: scheduled/webhook work spends as its enabling member or connection owner.
+
+    Shared by both queue doors, including ping-pull webhooks. Preserve a department stamp
+    at submission so the meter does not lose spend if the member later changes department.
+    """
+    if (
+        kind != "connector_translate"
+        or actor not in ("scheduler", "webhook")
+        or (payload or {}).get("automation_id") is not None
+    ):
+        return payload, actor
+    from app.models import Connection, User
+    from app.services import access, budgets
+
+    with Session(engine) as s:
+        conn = s.get(Connection, (payload or {}).get("connection_id"))
+        if conn is None:
+            return payload, actor
+        owner = (conn.config or {}).get("sync_actor") if actor == "scheduler" else ""
+        owner = owner or conn.created_by or actor
+        user = s.exec(select(User).where(User.email == owner)).first()
+        if (
+            user is None
+            or not user.active
+            or (access.multi_org_active() and user.org_id != conn.org_id)
+        ):
+            # No live member of the connection's org to charge: keep the pseudo-actor, whose
+            # job resolves its org from the connection (never refuse: a raise here would
+            # abort the scheduler tick for every later connection, or 500 a webhook).
+            return payload, actor
+        dept = budgets.department_for_actor(s, owner)
+    return {
+        **(payload or {}),
+        "actor": owner,
+        "department": dept.lower(),
+        "connector_trigger": actor,
+    }, owner
 
 
 def submit(
@@ -786,6 +885,7 @@ def submit(
     waiting for another import into the same project says so)."""
     if kind not in HANDLERS:
         raise ValueError(f"Unknown job kind: {kind}")
+    payload, actor = _connector_attribution(kind, payload, actor)
     if session is not None:
         jid = _insert_queued_job(session, kind, payload, actor, message)
     else:
@@ -796,8 +896,41 @@ def submit(
     return jid
 
 
+def _payload_project_id(payload: dict, project_id=None):
+    """The project a budgeted job spends against: the explicit id, else its document's."""
+    if project_id is not None:
+        return project_id
+    doc_id = (payload or {}).get("document_id")
+    if not doc_id:
+        return None
+    from app.models import Document
+
+    with Session(engine) as s:
+        doc = s.get(Document, int(doc_id))
+        return doc.project_id if doc is not None else None
+
+
+def _check_project_locked(s: Session, project_id, actor: str) -> None:
+    """The project USD budget under the reservation lock, in the caller's transaction (the
+    #891 leftover: the doors checked the project budget, then inserted later with no lock,
+    so two concurrent submits could both pass). Raises LiveBudgetRefused at the cap."""
+    from app.services import project_budgets
+
+    ok, _rem, msg = project_budgets.project_check_locked(s, project_id)
+    if not ok:
+        s.rollback()  # release the lock first: the alert writes on its own session
+        project_budgets.evaluate_thresholds(project_id, actor=actor or "system")
+        raise LiveBudgetRefused(msg)
+
+
 def submit_budgeted(
-    kind: str, payload: dict, actor: str = "", *, department: str = "", org_id=None
+    kind: str,
+    payload: dict,
+    actor: str = "",
+    *,
+    department: str = "",
+    org_id=None,
+    project_id=None,
 ) -> int:
     """submit() for a paid translate job, with the department budget check and the insert
     under ONE lock (#503 item 2).
@@ -813,9 +946,13 @@ def submit_budgeted(
     holding the department reservation lock (budgets.check_locked), so two app processes or
     workers cannot both pass the check for the last of a cap.
 
+    The project's USD budget (the payload document's project, or `project_id`) is checked
+    the same way, in the same transaction, after the department.
+
     A blank department or no budget row is unlimited, so this is `submit` for them."""
     from app.services import budgets
 
+    pid = _payload_project_id(payload, project_id)
     with _live_lock, Session(engine) as s:
         # #622: check, insert and commit in ONE transaction that holds the database-level
         # reservation lock (budgets.check_locked), so a second process cannot also pass.
@@ -823,6 +960,7 @@ def submit_budgeted(
         if not allowed:
             s.rollback()
             raise LiveBudgetRefused(msg)
+        _check_project_locked(s, pid, actor)
         return submit(kind, payload, actor=actor, session=s)
 
 
@@ -834,6 +972,7 @@ def submit_unique_budgeted(
     dedupe_key: str | tuple,
     department: str = "",
     org_id=None,
+    project_id=None,
 ) -> tuple[int, bool]:
     """submit_unique() under the same department budget lock as submit_budgeted (#503 with
     #563): a job already QUEUED or RUNNING for the same dedupe key is handed back (no new
@@ -861,30 +1000,42 @@ def submit_unique_budgeted(
         # handed this session). Plain submit_unique callers hold _submit_lock and then wait for
         # the SQLite writer lock; taking the two in the other order here would make them wait
         # on each other until busy_timeout and fail the plain caller with "database is locked".
+        pid = _payload_project_id(payload, project_id)
         with _submit_lock, Session(engine) as s:
             allowed, _rem, msg = budgets.check_locked(s, (department or "").strip(), org_id=org_id)
             if not allowed:
                 s.rollback()
                 raise LiveBudgetRefused(msg)
+            _check_project_locked(s, pid, actor)
             return submit_unique(kind, payload, actor=actor, dedupe_key=dedupe_key, session=s)
 
 
 def estimate_translate_tokens(doc_id: int, locale: str) -> int:
-    """The est_tokens stamp for a queued translate_document job: source characters of the
-    locale's segments / 4 (the heuristic POST /api/documents/{id}/translate stamps), at least
-    1. Lets every queued door put the same in-flight figure on its Job (#503)."""
-    from app.models import Segment
+    """The est_tokens stamp for a queued translate_document job (#503): what the job is
+    expected to spend, input plus output, at least 1. See estimate_translate_stamp."""
+    return estimate_translate_stamp(doc_id, locale)["est_tokens"]
 
+
+def estimate_translate_stamp(doc_id: int, locale: str, *, session: Session | None = None) -> dict:
+    """The in-flight stamp every queued translate_document door puts on its Job payload:
+    {"est_tokens": input + output, "est_out_tokens": output}. #1229: the job sends the
+    translation system prompt and wrapper with every untranslated segment, so the estimate is
+    the live stream's (_live_estimate: per-segment prompt overhead plus source, and the
+    pre-flight output estimate), not source chars / 4 alone. budgets.spend_this_month counts
+    est_tokens; project_budgets prices the input and output halves separately."""
+    from app.models import Document, Project
+
+    def _stamp(s: Session) -> dict:
+        doc = s.get(Document, doc_id)
+        project = s.get(Project, doc.project_id) if doc is not None else None
+        src = project.source_locale if project is not None else ""
+        est_in, est_out = _live_estimate(s, doc_id, locale or "", src or "")
+        return {"est_tokens": max(1, est_in + est_out), "est_out_tokens": max(0, est_out)}
+
+    if session is not None:
+        return _stamp(session)
     with Session(engine) as s:
-        chars = sum(
-            len(t or "")
-            for t in s.exec(
-                select(Segment.source_text).where(
-                    Segment.document_id == doc_id, Segment.target_locale == locale
-                )
-            ).all()
-        )
-    return max(1, chars // 4)
+        return _stamp(s)
 
 
 def submit_unique(
@@ -912,6 +1063,7 @@ def submit_unique(
     kind for the connection free to run alongside it as before."""
     if kind not in HANDLERS:
         raise ValueError(f"Unknown job kind: {kind}")
+    payload, actor = _connector_attribution(kind, payload, actor)
     keys = (dedupe_key,) if isinstance(dedupe_key, str) else tuple(dedupe_key)
     want = tuple((payload or {}).get(k) for k in keys)
     # `session`, when given, is the caller's own transaction (the budgeted door holds the
@@ -936,6 +1088,7 @@ def submit_unique(
                 if got == want:
                     return j.id, False
             job = Job(kind=kind, payload=payload or {}, created_by=actor)
+            job.org_id = job_org_id(job)
             s.add(job)
             s.commit()
             s.refresh(job)
@@ -967,6 +1120,36 @@ def run_sync(kind: str, payload: dict, actor: str = "cli") -> Job:
         raise ValueError(f"Unknown job kind: {kind}")
     with Session(engine) as s:
         job = Job(kind=kind, payload=payload or {}, created_by=actor)
+        job.org_id = job_org_id(job)
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        jid = job.id
+    _execute(jid)
+    return get(jid)
+
+
+def run_sync_budgeted(
+    kind: str, payload: dict, actor: str = "cli", *, department: str = "", org_id=None
+) -> Job:
+    """run_sync() for a paid job, with the department and project budget checks and the Job
+    insert in ONE transaction holding the reservation locks (submit_budgeted's #503/#622/#891
+    shape), then executed synchronously (#1160: the /api/jobs/run door checked both budgets
+    unlocked and inserted later, so concurrent requests all passed on the same remainder).
+    Raises LiveBudgetRefused at either cap, before any row is written."""
+    from app.services import budgets
+
+    if kind not in HANDLERS:
+        raise ValueError(f"Unknown job kind: {kind}")
+    pid = _payload_project_id(payload)
+    with _live_lock, Session(engine) as s:
+        allowed, _rem, msg = budgets.check_locked(s, (department or "").strip(), org_id=org_id)
+        if not allowed:
+            s.rollback()
+            raise LiveBudgetRefused(msg)
+        _check_project_locked(s, pid, actor)
+        job = Job(kind=kind, payload=payload or {}, created_by=actor)
+        job.org_id = job_org_id(job)
         s.add(job)
         s.commit()
         s.refresh(job)
@@ -1026,10 +1209,339 @@ def record_sync_job(
             started_at=now,
             finished_at=now,
         )
+        job.org_id = job_org_id(job)
         s.add(job)
         s.commit()
         s.refresh(job)
         return job
+
+
+# #1245/#1292: the CostSink of the synchronous connector run in this context (None outside one),
+# so the per-record budget gate can count what the run has booked so far.
+_SYNC_RUN_SINK: contextvars.ContextVar = contextvars.ContextVar("loc_sync_run_sink", default=None)
+
+
+def sync_run_cost() -> float:
+    """USD the synchronous connector run in this context has booked so far (0.0 outside one,
+    and inside a job, whose running cost flush_running_cost writes onto its row)."""
+    sink = _SYNC_RUN_SINK.get()
+    if sink is None or _CURRENT_JOB.get():
+        return 0.0
+    return float(sink.total)
+
+
+# #1424: the member who started the connector run in this context (None outside one, or for a
+# scheduler / webhook run with no member behind it), for the per-record department gate.
+_CONNECTOR_ACTOR: contextvars.ContextVar = contextvars.ContextVar("loc_conn_actor", default=None)
+
+
+def actor_org_id(actor: str):
+    """The org a member's department budget is scoped to under multi-org (their user row's),
+    else None."""
+    from app.models import User
+    from app.services import access
+
+    if not access.multi_org_active():
+        return None
+    with Session(engine) as s:
+        user = s.exec(select(User).where(User.email == (actor or "").strip().lower())).first()
+    return getattr(user, "org_id", None)
+
+
+def _actor_budget_state(actor: str) -> tuple[bool, int, str]:
+    """budgets.check for `actor`'s department (and org under multi-org): (allowed, remaining,
+    message); (True, -1, "") for an actor with no department or no cap."""
+    from app.services import budgets
+
+    with Session(engine) as s:
+        dept = budgets.department_for_actor(s, actor)
+    if not dept:
+        return True, -1, ""
+    return budgets.check(dept, org_id=actor_org_id(actor))
+
+
+def connector_dept_refusal() -> str:
+    """#1424: the department refusal for the member who started this connector run, counting
+    the tokens the run has already used (they reach the department meter when it ends), else
+    ""."""
+    actor = _CONNECTOR_ACTOR.get()
+    if not actor:
+        return ""
+    flush_running_cost()
+    allowed, remaining, msg = _actor_budget_state(actor)
+    cur = _CURRENT_JOB_COST.get()
+    sink = cur[1] if cur else _SYNC_RUN_SINK.get()
+    used = sum(sink.tokens) if sink is not None and not _CURRENT_JOB.get() else 0
+    if not allowed or (remaining >= 0 and used > 0 and used >= remaining):
+        from app.services import budgets
+
+        return msg or budgets.EXHAUSTED_MESSAGE
+    return ""
+
+
+# #1415/#1449: the paid vision calls an upload makes (scanned-PDF OCR, image recognition and the
+# image context brief) answer to the uploader's department token budget and the project's USD
+# budget, call by call. #1537/#1567/#1625: both meters also read the running row.
+# (project id, actor, CostSink) of the upload in this context, or None.
+_PAID_INGEST: contextvars.ContextVar = contextvars.ContextVar("loc_paid_ingest", default=None)
+
+
+def _ingest_row_write(state: dict, sink) -> None:
+    """#1567/#1625: write what an upload has booked so far onto its RUNNING translate_document
+    row, opening the row at the first billed call, so the project and department meters (and
+    so every other upload's per-call gate) count it while the upload still runs. Never raises."""
+    tin, tout = sink.tokens
+    tokens = {"tokens_in": int(tin), "tokens_out": int(tout)}
+    try:
+        with state["lock"], Session(engine) as s:
+            if state["jid"] is None:
+                job = Job(
+                    kind="translate_document",
+                    status=JobStatus.RUNNING,
+                    created_by=state["actor"] or "system",
+                    started_at=datetime.utcnow(),
+                    payload=state["payload"],
+                    cost_usd=float(sink.total),
+                    result=tokens,
+                )
+                job.org_id = job_org_id(job)
+                s.add(job)
+                s.commit()
+                s.refresh(job)
+                state["jid"] = job.id
+                return
+            from sqlalchemy import update
+
+            s.execute(
+                update(Job)
+                .where(Job.id == state["jid"], Job.status == JobStatus.RUNNING)
+                .values(cost_usd=float(sink.total), result=tokens)
+            )
+            s.commit()
+    except Exception:
+        log.warning("could not record the running spend of an upload", exc_info=True)
+
+
+@contextlib.contextmanager
+def paid_ingest_scope(project_id, actor: str, what: str):
+    """Hold the budgets for the paid vision calls of one upload (nested scopes share the outer
+    one). The first billed call opens a RUNNING translate_document row attributed to the
+    project and the uploader's department, and each billed call updates it (#1567/#1625). On
+    exit, also when the parse raised (#1537), the row is settled; a scope that booked nothing
+    writes no row."""
+    if _PAID_INGEST.get() is not None:
+        yield
+        return
+    from app.services import budgets, spend
+
+    payload = {"project_id": project_id, "editor_ai": what}
+    try:
+        with Session(engine) as s:
+            dept = budgets.department_for_actor(s, actor)
+        if dept:
+            payload["department"] = dept.lower()
+    except Exception:
+        log.warning("could not resolve the department of %s", actor, exc_info=True)
+    state = {"jid": None, "lock": threading.Lock(), "actor": actor, "payload": payload}
+    ok = False
+    with spend.cost_scope() as sink:
+        token = _PAID_INGEST.set((project_id, actor or "", sink))
+        sink.on_update = lambda: _ingest_row_write(state, sink)
+        try:
+            yield
+            ok = True
+        finally:
+            sink.on_update = None
+            _PAID_INGEST.reset(token)
+            _settle_ingest(state, sink, ok, project_id, actor, what)
+
+
+def _settle_ingest(state: dict, sink, ok: bool, project_id, actor: str, what: str) -> None:
+    """Close an upload's spend row on scope exit, also when the parse raised (#1537): FAILED
+    rows keep what was billed. A scope that booked nothing writes no row. Never raises."""
+    tin, tout = sink.tokens
+    if state["jid"] is None and sink.total <= 0 and not (tin or tout):
+        return
+    try:
+        stats = {"tokens_in": int(tin), "tokens_out": int(tout), "cost_usd": sink.total}
+        error = "" if ok else "The upload failed after paid vision calls"
+        if state["jid"] is None:  # the running row could not be written: book a finished one
+            record_sync_job(
+                "translate_document",
+                state["payload"],
+                actor=actor or "system",
+                result=stats,
+                status=JobStatus.COMPLETED if ok else JobStatus.FAILED,
+                error=error,
+            )
+        else:
+            settle_live_translate(
+                state["jid"],
+                stats if ok else None,
+                partial=stats,
+                billed_usd=sink.total,
+                error=error,
+            )
+        if project_id is not None:
+            from app.services import project_budgets
+
+            project_budgets.evaluate_thresholds(project_id, actor=actor or "system")
+    except Exception:
+        log.warning("could not record the %s spend of project %s", what, project_id, exc_info=True)
+
+
+def paid_ingest_refusal() -> str:
+    """The refusal for one more paid vision call of the upload in this context, counting what
+    the upload has already spent, else "" (also "" outside an upload scope)."""
+    scope = _PAID_INGEST.get()
+    if scope is None:
+        return ""
+    project_id, actor, _sink = scope
+    if actor:
+        allowed, _remaining, msg = _actor_budget_state(actor)
+        if not allowed:
+            from app.services import budgets
+
+            return msg or budgets.EXHAUSTED_MESSAGE
+    if project_id is not None:
+        from app.services import project_budgets
+
+        ok, _rem, msg = project_budgets.project_check(project_id)
+        if not ok:
+            return msg or project_budgets.EXHAUSTED_MESSAGE
+    return ""
+
+
+def translate_now_recorded(cid: int, actor: str = "", transport=None) -> tuple[bool, str, dict]:
+    """connectors.store.translate_now for the SYNCHRONOUS doors (POST /api/connectors/{cid}/sync
+    without async, CLI `connector sync`), recorded through connector_run_recorded (#823)."""
+    from app.services.connectors import store as conn_store
+
+    return connector_run_recorded(cid, conn_store.translate_now, actor=actor, transport=transport)
+
+
+def _open_sync_run_row(cid: int, actor: str) -> int | None:
+    """#1384: the RUNNING connector_translate row a synchronous run books its running cost on
+    (cost 0 at start, so the project meter counts it from the first record). None when it
+    cannot be written (the run then records a finished row afterwards, as before)."""
+    now = datetime.utcnow()
+    try:
+        with Session(engine) as s:
+            job = Job(
+                kind="connector_translate",
+                # #1582: the owner stamp lets a web boot fail only its own interrupted rows
+                payload={
+                    "connection_id": cid,
+                    "actor": actor,
+                    "sync_run": True,
+                    **web_owner_stamp(),
+                },
+                created_by=actor or "api",
+                status=JobStatus.RUNNING,
+                cost_usd=0.0,
+                started_at=now,
+            )
+            job.org_id = job_org_id(job)
+            s.add(job)
+            s.commit()
+            s.refresh(job)
+            return job.id
+    except Exception:
+        log.warning("could not open a running row for connection %s", cid, exc_info=True)
+        return None
+
+
+def _close_sync_run_row(jid: int, total: float, ok: bool, msg: str, tokens: tuple = (0, 0)) -> None:
+    """Finish a synchronous run's row with its booked cost; a run that booked nothing leaves
+    no row (the pre-#1384 contract)."""
+    try:
+        with Session(engine) as s:
+            job = s.get(Job, jid)
+            if job is None:
+                return
+            if total <= 0:
+                s.delete(job)
+            else:
+                job.status = JobStatus.COMPLETED if ok else JobStatus.FAILED
+                job.error = "" if ok else (msg or "")[:500]
+                job.result = {"ok": ok, "message": msg}
+                if any(tokens):
+                    # #1424: the department meter counts the run's tokens.
+                    job.result["tokens_in"], job.result["tokens_out"] = (int(t) for t in tokens)
+                job.cost_usd = float(total)
+                job.finished_at = datetime.utcnow()
+                s.add(job)
+            s.commit()
+    except Exception:
+        log.warning("could not finish the running row of sync run job %s", jid, exc_info=True)
+
+
+def connector_run_recorded(
+    cid: int, fn, *args, actor: str = "", **kwargs
+) -> tuple[bool, str, dict]:
+    """Run one SYNCHRONOUS connector translate call `fn(cid, *args, actor=actor, **kwargs)` (the
+    per-kind translate doors, Jira/Confluence/dynamic translate, translate-pending, the sync
+    door) with the run's booked spend recorded on a finished connector_translate Job row, so
+    the project meter counts it like a queued run (security, #823,
+    #1245: these doors' spend reached only the install ledger). While it runs, the per-record
+    budget gate counts what it has booked (sync_run_cost, #1292). A run that booked nothing
+    writes no row.
+
+    #1384: outside a queued job the run holds a RUNNING connector_translate row from its start,
+    and the per-record gate's flush_running_cost writes what it has booked so far onto it, so
+    parallel synchronous runs of one project see each other's spend in project_check."""
+    from app.services import spend
+
+    jid = _open_sync_run_row(cid, actor) if not _CURRENT_JOB.get() else None
+    with spend.cost_scope() as sink:
+        token = _SYNC_RUN_SINK.set(sink)
+        actor_token = _CONNECTOR_ACTOR.set(actor or None)
+        job_token = _CURRENT_JOB.set(jid) if jid else None
+        cost_token = _CURRENT_JOB_COST.set((0.0, sink)) if jid else None
+        try:
+            ok, msg, summary = fn(cid, *args, actor=actor, **kwargs)
+        except BaseException as e:
+            if jid:
+                _close_sync_run_row(jid, sink.total, False, str(e) or type(e).__name__, sink.tokens)
+            raise
+        finally:
+            if cost_token is not None:
+                _CURRENT_JOB_COST.reset(cost_token)
+            if job_token is not None:
+                _CURRENT_JOB.reset(job_token)
+            _CONNECTOR_ACTOR.reset(actor_token)
+            _SYNC_RUN_SINK.reset(token)
+    if jid:
+        _close_sync_run_row(jid, sink.total, ok, msg, sink.tokens)
+    if sink.total > 0:
+        if not jid:
+            try:
+                record_sync_job(
+                    "connector_translate",
+                    {"connection_id": cid, "actor": actor},
+                    actor=actor or "api",
+                    result={"ok": ok, "message": msg, "cost_usd": round(sink.total, 6)},
+                    status=JobStatus.COMPLETED if ok else JobStatus.FAILED,
+                    error="" if ok else msg,
+                )
+            except Exception:
+                log.warning(
+                    "could not record connector run cost for connection %s", cid, exc_info=True
+                )
+        # The worker's job-finish hook does this for queued runs; this row never ran there.
+        try:
+            from app.services import project_budgets
+            from app.services.connectors import store as _st
+
+            conn = _st.get(cid)
+            if conn is not None and conn.project_id:
+                project_budgets.evaluate_thresholds(conn.project_id, actor=actor or "system")
+        except Exception:
+            log.warning("budget threshold alert failed for connection %s", cid, exc_info=True)
+    # #1435: one text for a blocked or unresolvable target from every synchronous run door
+    from app.services.connectors.store_common_leaf import target_safe
+
+    return ok, target_safe(msg, cid), summary
 
 
 # --- live (streamed) translation: reserve before start, settle after ------------------
@@ -1057,6 +1569,16 @@ class LiveBudgetRefused(Exception):
     """A department or project budget cap refuses a live translation (HTTP 429)."""
 
 
+def _ft_cached(s: Session, doc, source: str, source_locale: str, locale: str) -> bool:
+    """True when a FullTextTM entry would serve this full-text body without an engine call."""
+    try:
+        from app.services import tm
+
+        return tm.ft_lookup(s, doc.project_id, source, source_locale, locale) is not None
+    except Exception:
+        return False  # unknown: reserve the body (the safe direction for a budget gate)
+
+
 def _live_estimate(s: Session, doc_id: int, locale: str, source_locale: str) -> tuple[int, int]:
     """(input_tokens, output_tokens) the stream is expected to spend, gate round 2 M1-R.
 
@@ -1065,18 +1587,24 @@ def _live_estimate(s: Session, doc_id: int, locale: str, source_locale: str) -> 
     stream uses, without the per-document extras, so it is a floor) plus the segment's
     source. Output is the pre-flight estimate's `est_output_tokens` over the source
     (translate.estimate_translation's convention). Chars / 4 throughout (`est_tokens`)."""
-    from app.models import Segment
+    from app.models import Document, Segment, TransMode
     from app.services import prompts
     from app.services.providers import est_output_tokens
     from app.services.segment import est_tokens
 
-    sources = [
-        seg.source_text or ""
-        for seg in s.exec(
-            select(Segment).where(Segment.document_id == doc_id, Segment.target_locale == locale)
-        ).all()
-        if not (seg.target_text or "").strip()
-    ]
+    rows = s.exec(
+        select(Segment).where(Segment.document_id == doc_id, Segment.target_locale == locale)
+    ).all()
+    doc = s.get(Document, doc_id)
+    if doc is not None and doc.mode == TransMode.FULL_TEXT:
+        # #1383: the full-text branch sends the WHOLE body (the first segment) whether or
+        # not it already has a target; only a FullTextTM hit skips the engine call.
+        first = min(rows, key=lambda r: r.order_index) if rows else None
+        sources = [first.source_text or ""] if first is not None else []
+        if sources and _ft_cached(s, doc, first.source_text or "", source_locale, locale):
+            sources = []
+    else:
+        sources = [seg.source_text or "" for seg in rows if not (seg.target_text or "").strip()]
     if not sources:
         return 1, 0
     try:
@@ -1125,6 +1653,7 @@ def reserve_live_translate(
     from app.services import budgets, project_budgets
 
     dept = (department or "").strip()
+    lock_pid = _payload_project_id({"document_id": doc_id})
     with _live_lock, Session(engine) as s:
         # #622: ONE transaction from the department check to the Job commit, holding the
         # database reservation lock (budgets.check_locked) so another process cannot also
@@ -1133,16 +1662,12 @@ def reserve_live_translate(
         if not allowed:
             s.rollback()
             raise LiveBudgetRefused(msg)
+        # #891 leftover: the project budget under its reservation lock, in this transaction,
+        # taken before any read (SQLite upgrades a read transaction badly under contention).
+        # H1 parity: a blocked stream is the 100% crossing, so it alerts first.
+        _check_project_locked(s, lock_pid, actor)
         doc = s.get(Document, doc_id)
         project = s.get(Project, doc.project_id) if doc is not None else None
-        pid = project.id if project is not None else None
-        p_allowed, _p_rem, p_msg = project_budgets.project_check(pid)
-        if not p_allowed:
-            # Release the reservation lock first: the alert below writes on its own session.
-            s.rollback()
-            # H1 parity: the blocked submission is the 100% crossing, alert first.
-            project_budgets.evaluate_thresholds(pid, actor=actor)
-            raise LiveBudgetRefused(p_msg)
         now = datetime.utcnow()
         src_locale = project.source_locale if project is not None else ""
         est_in, est_out = _live_estimate(s, doc_id, locale, src_locale)
@@ -1169,13 +1694,197 @@ def reserve_live_translate(
             message="live translation (streamed)",
             started_at=now,
         )
+        job.org_id = job_org_id(job)
         s.add(job)
         s.commit()
         s.refresh(job)
         jid = job.id
-    if pid is not None:
-        project_budgets.evaluate_thresholds(pid, actor=actor)
+    if lock_pid is not None:
+        project_budgets.evaluate_thresholds(lock_pid, actor=actor)
     return jid
+
+
+def reserve_text_call(
+    text: str, *, department: str = "", actor: str = "", org_id=None
+) -> int | None:
+    """Department budget gate + charge for one /api/translate/text call
+    (#992). The department's cap is checked and a RUNNING
+    translate_document row (the live stream's shape: never enqueued, carries est_tokens and
+    the department stamp) is opened in ONE locked transaction, so the call counts on the
+    department meter like every other MT door. Settle it with settle_live_translate. Returns
+    None (nothing recorded) for a blank department or one with no cap. Raises
+    LiveBudgetRefused at the cap."""
+    from app.services import budgets
+    from app.services.providers import est_output_tokens
+    from app.services.segment import est_tokens
+
+    dept = (department or "").strip()
+    if not dept or not budgets.has_cap(dept, org_id=org_id):
+        return None
+    est_in = est_tokens(text or "")
+    est = est_in + est_output_tokens(est_in)
+    with _live_lock, Session(engine) as s:
+        allowed, _rem, msg = budgets.check_locked(s, dept, org_id=org_id)
+        if not allowed:
+            s.rollback()
+            raise LiveBudgetRefused(msg)
+        job = Job(
+            kind="translate_document",
+            payload={
+                "department": dept.lower(),
+                "est_tokens": est,
+                "live_stream": True,
+                "text_api": True,
+                **web_owner_stamp(),
+            },
+            created_by=actor,
+            status=JobStatus.RUNNING,
+            # #1123: a provisional result, so a call that errors or is refused after it was
+            # billed (settled with no stats) still charges the estimate, not 0 tokens.
+            result={"tokens_in": est_in, "tokens_out": est - est_in, "estimated": True},
+            message="text translation (/api/translate/text)",
+            started_at=datetime.utcnow(),
+        )
+        job.org_id = job_org_id(job)  # #1168: never follows its creator to another org
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        return job.id
+
+
+def reserve_editor_call(
+    text: str,
+    doc_id: int | None,
+    what: str,
+    *,
+    department: str = "",
+    actor: str = "",
+    org_id=None,
+    calls: int = 1,
+    est_in: int | None = None,
+    est_out: int | None = None,
+    project_id=None,
+) -> int:
+    """Budget gate + charge for one paid editor AI helper call (alternates, tag repair).
+    Leftover of #999: those routes were checked against the budgets
+    but their spend was never booked, so it showed on no project meter. Like the live stream,
+    this opens a RUNNING translate_document row for the segment's document (no locale, so it
+    never dedupes against a document translate) after the department and project checks, in
+    ONE locked transaction. Settle it with settle_live_translate (real tokens and cost).
+    Raises LiveBudgetRefused at either cap. A paid call with no document (a Lab meta-evaluation,
+    #1464) passes doc_id None and, when it has one, its `project_id`."""
+    from app.services import budgets
+    from app.services.providers import est_output_tokens
+    from app.services.segment import est_tokens
+
+    dept = (department or "").strip()
+    pid = _payload_project_id({"document_id": doc_id}, project_id)
+    # `est_in` / `est_out`: a caller's own pre-flight estimate (the A/B doors, #1170).
+    if est_in is None:
+        est_in = est_tokens(text or "") * max(1, int(calls))
+    est = int(est_in) + (int(est_out) if est_out is not None else est_output_tokens(est_in))
+    with _live_lock, Session(engine) as s:
+        allowed, _rem, msg = budgets.check_locked(s, dept, org_id=org_id)
+        if not allowed:
+            s.rollback()
+            raise LiveBudgetRefused(msg)
+        _check_project_locked(s, pid, actor)
+        payload = {"document_id": doc_id, "est_tokens": est, "live_stream": True}
+        if doc_id is None:
+            payload.pop("document_id")
+            if pid is not None:
+                payload["project_id"] = pid
+        payload["editor_ai"] = what
+        if dept:
+            payload["department"] = dept.lower()
+        job = Job(
+            kind="translate_document",
+            payload={**payload, **web_owner_stamp()},
+            created_by=actor,
+            status=JobStatus.RUNNING,
+            result={"tokens_in": est_in, "tokens_out": est - est_in, "estimated": True},  # #1123
+            message=f"editor AI ({what})",
+            started_at=datetime.utcnow(),
+        )
+        job.org_id = job_org_id(job)  # #1168
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        return job.id
+
+
+@contextlib.contextmanager
+def reserved_call(
+    doc_id: int | None,
+    what: str,
+    *,
+    text: str = "",
+    est_in: int | None = None,
+    est_out: int | None = None,
+    calls: int = 1,
+    department: str | None = None,
+    actor: str = "",
+    org_id=None,
+    project_id=None,
+):
+    """Reserve (department + project budgets, under the locks), run the block inside a cost
+    scope, and settle the row with the cost the ledger booked and the estimated tokens
+    (#1170 A/B doors, #1171 LQA judge pass). `department` None = the actor's own. Raises
+    LiveBudgetRefused at either cap before the block runs."""
+    from app.services import budgets, spend
+
+    if department is None:
+        with Session(engine) as s:
+            department = budgets.department_for_actor(s, actor)
+    jid = reserve_editor_call(
+        text,
+        doc_id,
+        what,
+        department=department,
+        actor=actor,
+        org_id=org_id,
+        calls=calls,
+        est_in=est_in,
+        est_out=est_out,
+        project_id=project_id,
+    )
+    ok = False
+    with spend.cost_scope() as sink:
+        try:
+            yield
+            ok = True
+        finally:
+            with Session(engine) as s:
+                job = s.get(Job, jid)
+                provisional = dict((job.result if job else None) or {})
+            provisional.pop("estimated", None)
+            provisional["cost_usd"] = round(sink.total, 6)
+            # #1454: the department meter reads the row's tokens; settle with the larger of
+            # the estimate and what the booked calls really used (a verbose judge passes it).
+            real_in, real_out = sink.tokens
+            for k, real in (("tokens_in", real_in), ("tokens_out", real_out)):
+                provisional[k] = max(int(provisional.get(k) or 0), int(real))
+            if ok:
+                settle_live_translate(jid, provisional)
+            elif sink.total <= 0 and not any(sink.tokens):
+                # The block is synchronous and booked nothing (refused before its first paid
+                # call): nothing was spent, so the reservation is released, not charged.
+                settle_live_translate(
+                    jid,
+                    None,
+                    error=f"{what} stopped before it finished",
+                    partial={"tokens_in": 0, "tokens_out": 0},
+                    billed_usd=0.0,
+                    release=True,
+                )
+            else:
+                settle_live_translate(
+                    jid,
+                    None,
+                    error=f"{what} stopped before it finished",
+                    partial=provisional,
+                    billed_usd=sink.total,
+                )
 
 
 def settle_live_translate(
@@ -1185,13 +1894,18 @@ def settle_live_translate(
     done: int = 0,
     error: str = "",
     partial: dict | None = None,
+    billed_usd: float | None = None,
+    release: bool = False,
 ) -> None:
     """Close a live stream's Job row. `stats` is the stream's summary event: the real
     tokens and engines replace the reservation (COMPLETED). Without a summary (client
     cut off, engine error) the row turns FAILED and is charged the LARGER of the
     reservation estimate and `partial`, the stream's running totals up to the cut
     (gate round 2 M1-R: a late cut-off had spent far more than the estimate, an early
-    one less than the calls still in flight may cost). Never raises."""
+    one less than the calls still in flight may cost). `billed_usd` is for a FINISHED call
+    that failed after billed attempts (#1491, editor AI helpers): nothing is in flight, so
+    the row carries that cost, and each token field keeps the larger of the estimate and
+    `partial`; `release` (nothing was billed) drops the estimate instead. Never raises."""
     try:
         with Session(engine) as s:
             job = s.get(Job, jid)
@@ -1210,7 +1924,20 @@ def settle_live_translate(
                 if dead:
                     job.error = dead[:500]
             else:
-                if partial and _charge(partial) > _charge(job.result):
+                if billed_usd is not None:
+                    # #1491: per field, the larger of the reservation and what was billed.
+                    merged = dict(job.result or {})
+                    merged.pop("estimated", None)
+                    for k in ("tokens_in", "tokens_out"):
+                        merged[k] = (
+                            0
+                            if release
+                            else max(int(merged.get(k) or 0), int((partial or {}).get(k) or 0))
+                        )
+                    job.result = _without_cost(merged)
+                    if float(billed_usd) > 0:
+                        job.cost_usd = float(billed_usd)
+                elif partial and _charge(partial) > _charge(job.result):
                     job.result = {**_without_cost(partial), "partial": True}
                 job.status = JobStatus.FAILED
                 job.error = error or "live translation stopped before it finished"
@@ -1220,6 +1947,26 @@ def settle_live_translate(
             s.commit()
     except Exception:
         log.warning("could not settle live translation job %s", jid, exc_info=True)
+
+
+def release_live_translate(jid: int, error: str = "") -> None:
+    """Close a live stream's RUNNING Job row whose body never started (#1410: refused with
+    429/503, or the client left first). No engine call was made, so the row turns FAILED
+    with nothing charged: the estimate leaves both budget meters and the document and
+    locale are free again. Never raises."""
+    try:
+        with Session(engine) as s:
+            job = s.get(Job, jid)
+            if job is None or job.status != JobStatus.RUNNING:
+                return
+            job.result = {"tokens_in": 0, "tokens_out": 0, "released": True}
+            job.status = JobStatus.FAILED
+            job.error = error or "live translation did not start; nothing was spent"
+            job.finished_at = datetime.utcnow()
+            s.add(job)
+            s.commit()
+    except Exception:
+        log.warning("could not release live translation job %s", jid, exc_info=True)
 
 
 def ensure_workers() -> None:
@@ -1400,7 +2147,7 @@ def resume_after_drain() -> None:
     _draining.clear()
 
 
-def _update(jid: int, *, if_running: bool = False, **fields) -> bool:
+def _update(jid: int, *, if_running: bool = False, if_queued: bool = False, **fields) -> bool:
     if not fields:
         with Session(engine) as s:
             job = s.get(Job, jid)
@@ -1417,6 +2164,8 @@ def _update(jid: int, *, if_running: bool = False, **fields) -> bool:
     stmt = update(t).where(t.c.id == jid)
     if if_running:
         stmt = stmt.where(t.c.status == JobStatus.RUNNING)
+    if if_queued:
+        stmt = stmt.where(t.c.status == JobStatus.QUEUED)
     with engine.begin() as cx:
         hit = cx.execute(stmt.values(**fields)).rowcount
     if not hit:
@@ -1471,7 +2220,16 @@ def _execute(jid: int) -> None:
             token = _run_seq
             _RUNS[jid] = token
         _worker_ctx.run_token = token
-    _update(jid, status=JobStatus.RUNNING, started_at=datetime.utcnow())
+    if not _update(jid, if_queued=True, status=JobStatus.RUNNING, started_at=datetime.utcnow()):
+        if token is not None:
+            with _runs_lock:
+                _RUNS.pop(jid, None)
+            _worker_ctx.run_token = outer_token
+        return
+    # #1583: folds serialize on QUEUED. Read the payload AFTER winning that claim.
+    with Session(engine) as s:
+        job = s.get(Job, jid)
+        kind, payload = job.kind, dict(job.payload or {})
     if kind == "connector_translate":
         from app.services import notify
 
@@ -1514,10 +2272,24 @@ def _finish(jid: int, token: int | None, **fields) -> bool:
     if not _run_current(jid, token):
         log.info("Job %s: discarded a late write after drain handed it back", jid)
         return False
+    # #1579: unexpected failures and retry messages must obey the same target policy.
+    if "error" in fields or "message" in fields:
+        with Session(engine) as s:
+            row = s.get(Job, jid)
+            if row and row.kind == "connector_translate":
+                from app.services.connectors.store_common_leaf import target_safe
+
+                for key in ("error", "message"):
+                    if key in fields:
+                        fields[key] = target_safe(
+                            fields[key], (row.payload or {}).get("connection_id")
+                        )
     return _update(jid, if_running=True, **fields)
 
 
-def _transient(jid: int, e: TransientJobError, token, base_cost: float, cost_sink) -> None:
+def _transient(
+    jid: int, e: TransientJobError, token, base_cost: float, cost_sink, extra: dict | None = None
+) -> None:
     """A transient failure: requeue with backoff while retries remain (the booked cost is kept
     and accumulated), else FAIL with the last error and the retry count."""
     with Session(engine) as s:
@@ -1537,6 +2309,7 @@ def _transient(jid: int, e: TransientJobError, token, base_cost: float, cost_sin
             retries=done + 1,
             message=msg,
             cost_usd=total,
+            **(extra or {}),
         ):
             _worker_ctx.deferred = True
             _worker_ctx.retry_delay = delay
@@ -1550,6 +2323,7 @@ def _transient(jid: int, e: TransientJobError, token, base_cost: float, cost_sin
         finished_at=datetime.utcnow(),
         error=f"{e} (gave up after {done} of {RETRY_MAX} retries)"[:500],
         cost_usd=total,
+        **(extra or {}),
     )
 
 
@@ -1562,17 +2336,40 @@ def _run_handler(jid: int, kind: str, payload: dict, progress, cost_sink, token=
     with Session(engine) as s:
         row = s.get(Job, jid)
         base_cost = float((row.cost_usd if row else 0) or 0)  # kept from earlier retries
+        prior_tokens = dict(row.result or {}) if row and kind == "connector_translate" else {}
+
+    def run_result(result=None):
+        """#1424/#1580: a connector run's result carries the tokens it used, so the department
+        meter (budgets.spend_this_month) counts the run: this attempt's plus every earlier
+        retry's, on every exit (completed, failed, crashed, retried)."""
+        if kind != "connector_translate" or (result is not None and not isinstance(result, dict)):
+            return result
+        tin, tout = cost_sink.tokens
+        tin = int(prior_tokens.get("tokens_in") or 0) + int(tin)
+        tout = int(prior_tokens.get("tokens_out") or 0) + int(tout)
+        if not (tin or tout):
+            return result  # nothing booked: the result keeps its shape
+        return {**(result or {}), "tokens_in": tin, "tokens_out": tout}
+
+    def token_fields() -> dict:
+        # Only connector runs write a result on a failure or retry; other kinds keep theirs.
+        return {"result": run_result()} if kind == "connector_translate" else {}
+
     try:
         # AI opt-out (DPAI-08): the job runs inside its document/project AI scope, so any
         # engine call a handler makes passes ai_optout.guard with project context.
         job_token = _CURRENT_JOB.set(jid)
+        cost_token = _CURRENT_JOB_COST.set((base_cost, cost_sink))
         try:
             with ai_optout.scope(
                 project_id=payload.get("project_id"), document_id=payload.get("document_id")
             ):
                 result = HANDLERS[kind](payload, progress)
         finally:
+            _CURRENT_JOB_COST.reset(cost_token)
             _CURRENT_JOB.reset(job_token)
+        if kind == "connector_translate":
+            result = run_result(result)
         _finish(
             jid,
             token,
@@ -1595,7 +2392,7 @@ def _run_handler(jid: int, kind: str, payload: dict, progress, cost_sink, token=
         ):
             _worker_ctx.deferred = True
     except TransientJobError as e:
-        _transient(jid, e, token, base_cost, cost_sink)
+        _transient(jid, e, token, base_cost, cost_sink, token_fields())
     except JobFailed as e:
         # Controlled failure that still carries data (e.g. a connector run that
         # reached the API but had item failures): FAILED, but keep both.
@@ -1606,7 +2403,7 @@ def _run_handler(jid: int, kind: str, payload: dict, progress, cost_sink, token=
             status=JobStatus.FAILED,
             finished_at=datetime.utcnow(),
             error=str(e)[:500],
-            result=_without_cost(e.result),
+            result=_without_cost(run_result(e.result)),
             cost_usd=base_cost + cost_sink.total,
         )
     except (
@@ -1637,6 +2434,7 @@ def _run_handler(jid: int, kind: str, payload: dict, progress, cost_sink, token=
             finished_at=datetime.utcnow(),
             error=str(e)[:500],
             cost_usd=base_cost + cost_sink.total,
+            **token_fields(),
         )
     except Exception as e:
         log.exception("Job %s (%s) failed", jid, kind)
@@ -1647,6 +2445,7 @@ def _run_handler(jid: int, kind: str, payload: dict, progress, cost_sink, token=
             finished_at=datetime.utcnow(),
             error=f"{type(e).__name__}: {e}"[:500],
             cost_usd=base_cost + cost_sink.total,
+            **token_fields(),
         )
 
 
@@ -1711,13 +2510,40 @@ def recent(limit: int = 50) -> list[Job]:
         )
 
 
+def purge_jobs_naming(session: Session, key: str, value: int) -> int:
+    """Delete every Job whose payload names `key` = `value` (a deleted document or
+    connection), and its JobQueue rows, in the caller's transaction (no commit). Job has no FK
+    to either (the id lives in the JSON payload, as a number or a string), and SQLite reuses
+    ids, so a still-queued job would otherwise run on whichever row takes the id next, and a
+    finished job's org would resolve through it. Returns the number of jobs removed."""
+    from sqlalchemy import delete as sa_delete
+    from sqlalchemy import func
+
+    from app.models import JobQueue
+
+    if engine.dialect.name == "sqlite":
+        names = func.json_extract(Job.payload, f"$.{key}").in_([int(value), str(value)])
+    else:
+        names = Job.payload[key].as_string() == str(value)
+    job_ids = list(session.exec(select(Job.id).where(names)).all())
+    if not job_ids:
+        return 0
+    session.exec(sa_delete(JobQueue).where(JobQueue.job_id.in_(job_ids)))
+    session.exec(sa_delete(Job).where(Job.id.in_(job_ids)))
+    session.flush()
+    return len(job_ids)
+
+
 def job_org_id(job: Job):
     """The org a Job belongs to, for multi-org isolation, or None.
 
     A Job carries no org_id column and no direct project link. Its org is
     resolved in two stages:
 
-    1. REAL-USER attribution (unchanged): the org of the user who created it
+    0. The org stamped on the row at submit (Job.org_id). Authoritative when set, so
+       a job never follows its creator to another org after move_user_to_org.
+
+    1. REAL-USER attribution (legacy rows): the org of the user who created it
        (Job.created_by == User.email). This is authoritative — a real user's
        job belongs to that user's org, full stop.
 
@@ -1739,16 +2565,26 @@ def job_org_id(job: Job):
     caller). Callers gate this behind access.multi_org_active(); pure lookup."""
     if job is None:
         return None
+    if getattr(job, "org_id", None) is not None:
+        return job.org_id
     actor = getattr(job, "created_by", "") or ""
     from app.models import User
+    from app.services import security
 
-    if actor:
+    # A synthetic actor (webhook, scheduler, cli, ...) is never a user, even if an account
+    # with that name exists: such a job's org comes from its content (#821).
+    if actor and not security.is_reserved_actor(actor):
         with Session(engine) as s:
             user = s.exec(select(User).where(User.email == actor)).first()
         if user is not None:
-            # Real user: authoritative, even if their org is None. Do NOT fall
-            # through to content resolution — real-user attribution is unchanged.
-            return getattr(user, "org_id", None)
+            # Real user: authoritative, even if their org is None, UNLESS that account was
+            # created after the job (#1453): then the address changed hands (erased and
+            # re-created, maybe in another org), the account never made this job, and the
+            # job is resolved from its content like any orphan.
+            from app.services import access
+
+            if access.account_predates(user, job):
+                return getattr(user, "org_id", None)
     # Pseudo-actor (webhook/scheduler) or unknown actor: resolve from the row the
     # job references. Only the referenced row's own org_id is trusted.
     #
@@ -1807,6 +2643,92 @@ def status_dict(job: Job) -> dict:
     }
 
 
+#: #1331: token and cost fields a job result carries that are manager-and-up data (the
+#: /api _SPEND_FIELDS set plus the cache token counts translate jobs record).
+_RESULT_SPEND_FIELDS = frozenset(
+    {
+        "cost_usd",
+        "tokens_in",
+        "tokens_out",
+        "tokens_cache_read",
+        "tokens_cache_write",
+        "total_cost_usd",
+        "run_cost_usd",
+        "estimated_cost_usd",
+    }
+)
+
+
+def _drop_result_spend(value):
+    if isinstance(value, dict):
+        return {k: _drop_result_spend(v) for k, v in value.items() if k not in _RESULT_SPEND_FIELDS}
+    if isinstance(value, list):
+        return [_drop_result_spend(v) for v in value]
+    return value
+
+
+def _export_result_visible(job: Job, user) -> bool:
+    """#1330: a data_export result (run uuid, artifact key and size, entity counts, members)
+    follows the export's own ownership rule (DX-01): its creator only, and a workspace dump
+    only while that creator is still an admin. #1452: the export's scope is re-resolved as on
+    /exports/{uuid}/status, so a creator removed from the project, rebound or demoted since
+    no longer reads it."""
+    from app.services import access, security
+
+    if not access.owns_job(user, job):
+        return False
+    if (job.payload or {}).get("scope_kind") == "workspace" and not security.is_admin(user):
+        return False
+    from app.models import DataExportRun
+    from app.services import data_export
+
+    run_uuid = (job.payload or {}).get("run_uuid")
+    if not isinstance(run_uuid, str) or not run_uuid:
+        return False
+    with Session(engine) as s:
+        row = s.exec(select(DataExportRun).where(DataExportRun.run_uuid == run_uuid)).first()
+    return row is not None and data_export.user_owns_run(user, row)
+
+
+def export_job_visible(job: Job, user) -> bool:
+    """#1451: True unless `job` is a data_export job whose metadata (result, per-entity row
+    counts in the progress message, failure text) `user` may not read."""
+    from app.services import security
+
+    if job.kind != "data_export" or not security.auth_required():
+        return True
+    return _export_result_visible(job, user)
+
+
+def status_dict_for(job: Job, user) -> dict:
+    """status_dict as `user` may read it on the web and /api job surfaces: a data_export
+    result only for its owner (#1330), and no token or cost fields below manager (#1331).
+    Unchanged with sign-in off."""
+    from app.services import access, security
+
+    out = status_dict(job)
+    if not security.auth_required():
+        return out
+    # #1578: a manager may see the old row, but reusing its creator's address must
+    # not release the former holder's kept response or private exception text.
+    if (
+        job.kind == "api_task"
+        and user is not None
+        and job.created_by == getattr(user, "email", None)
+        and not access.account_predates(user, job)
+    ):
+        out["result"] = {}
+        out["error"] = (job.message or "") if job.error else ""
+    if job.kind == "data_export" and not _export_result_visible(job, user):
+        out["result"] = {}
+        # #1451: the progress message carries per-entity row counts, the error the failure.
+        out["message"] = "Data export"
+        out["error"] = "Export failed." if out.get("error") else out.get("error")
+    if not security.can_manage(user):
+        out["result"] = _drop_result_spend(out["result"])
+    return out
+
+
 def recover_interrupted(at_boot: bool = False) -> int:
     """Recover jobs a restart interrupted. DELEGATES to the active JobQueue adapter
     (app/ports/jobqueue.py). The DEFAULT in-memory adapter re-enqueues the QUEUED rows and
@@ -1830,7 +2752,40 @@ def recover_interrupted(at_boot: bool = False) -> int:
         # WORKER must not fail a stream the live web process is serving; the web boot runs
         # this cleanup for its own streams instead (app/main.py::_startup).
         touched += fail_orphaned_live_rows()
+        touched += fail_interrupted_sync_rows()
     return touched
+
+
+def fail_interrupted_sync_rows() -> int:
+    """#1582: a synchronous connector run's RUNNING row (sync_run) has no queue entry, so no
+    queue recovery sees it, and left RUNNING it dedupes every later run of the connection
+    (submit_unique). Fail the ones a restart cut off: at boot of the process role that serves
+    HTTP (the `all` role here, the web role in app/main.py), never a peer web process's live
+    row. Returns the count."""
+    from sqlalchemy import exists
+
+    from app.models import JobQueue
+
+    n = 0
+    gone = owner_gone_fn()
+    with Session(engine) as s:
+        for job in s.exec(
+            select(Job).where(
+                Job.kind == "connector_translate",
+                Job.status == JobStatus.RUNNING,
+                Job.created_at < _PROCESS_STARTED,
+                ~exists().where(JobQueue.job_id == Job.id),
+            )
+        ).all():
+            if not (job.payload or {}).get("sync_run") or not gone(job.payload):
+                continue
+            job.status = JobStatus.FAILED
+            job.error = "Interrupted by a server restart."
+            job.finished_at = datetime.utcnow()
+            s.add(job)
+            n += 1
+        s.commit()
+    return n
 
 
 # Present while this data dir has run on the durable queue since it last booted on the memory

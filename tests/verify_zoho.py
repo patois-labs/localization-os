@@ -178,6 +178,21 @@ class FakeZoho:
         return httpx.Response(404, json={"error": "unexpected", "path": path, "method": method})
 
 
+def _legacy_locales(cid, value):
+    """#1413: plant a target_locales value saved before the write check (a create or
+    config edit refuses it now), to test the run-time rejection that still guards it."""
+    from sqlmodel import Session as _S
+
+    from app.db import engine as _engine
+    from app.models import Connection as _C
+
+    with _S(_engine) as s:
+        row = s.get(_C, cid)
+        row.config = {**(row.config or {}), "target_locales": value}
+        s.add(row)
+        s.commit()
+
+
 def _article(
     aid,
     title="Reset password",
@@ -389,7 +404,8 @@ def main() -> None:
         assert s.get(Connection, conn10.id).status == "error"
     # malformed locale codes never become a URL path
     fz10c = FakeZoho(articles=[_article("100")])
-    conn10c = _zconn("Zoho badloc", {"target_locales": "de, ../x, d%65, fr/1"})
+    conn10c = _zconn("Zoho badloc", {"target_locales": "de"})
+    _legacy_locales(conn10c.id, "de, ../x, d%65, fr/1")
     ok, msg, s10c = cstore.zoho_translate(conn10c.id, actor="auto", transport=fz10c.transport())
     assert s10c["locales"] == ["de"] and len(s10c["rejected"]) == 3, s10c
     assert all(".." not in p and "%" not in p for _m, p in fz10c.paths_seen), fz10c.paths_seen

@@ -213,7 +213,13 @@ def reference_count(sid: int) -> dict:
         # connection count as the readable reason. The rare confusion (a delete blocked by a
         # currently-hidden connection) is the SAFE direction -- data integrity over
         # convenience -- and re-enabling the kind makes the referencing connection visible.
+        ls = s.get(LanguageSet, sid)
+        set_org = getattr(ls, "org_id", None)
         for conn in s.exec(select(Connection)).all():
+            # A connection of ANOTHER org cannot use this set (config_locales reads it as
+            # missing there, security run 2), so it must not block its owner's delete.
+            if set_org is not None and conn.org_id is not None and conn.org_id != set_org:
+                continue
             raw = (conn.config or {}).get("language_set_id")
             try:
                 if raw is not None and int(raw) == sid:

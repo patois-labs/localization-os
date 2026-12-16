@@ -121,6 +121,10 @@ ERRORS: dict[str, ErrorSpec] = {
     "export_not_found": ErrorSpec("errors.export_not_found", field="export-ref"),
     # Vendors
     "vendor_name_required": ErrorSpec("errors.vendor_name_required", field="vendor-create-name"),
+    "vendor_poll_failed": ErrorSpec("errors.vendor_poll_failed"),
+    # Trados return package (#1178: the refusals that name package GUIDs or file names)
+    "sdl_return_pick_package": ErrorSpec("errors.sdl_return_pick_package", anchor="download"),
+    "sdl_return_nothing": ErrorSpec("errors.sdl_return_nothing", anchor="download"),
     # Project delete / remove locale (a typed confirmation that did not match)
     "delete_name_mismatch": ErrorSpec(
         "errors.delete_name_mismatch", field="project-delete-confirm"
@@ -153,6 +157,8 @@ ERRORS: dict[str, ErrorSpec] = {
     "login_networks": ErrorSpec("errors.login_networks", field="login-trusted-networks"),
     # Security page, audit logging switch (#220): off is host-only on a signed-in install
     "audit_locked": ErrorSpec("errors.audit_locked", field="audit-enabled"),
+    # Security page (#1318): a published install's base URL is not cleared from the web
+    "base_url_locked": ErrorSpec("errors.base_url_locked"),
 }
 
 
@@ -308,7 +314,24 @@ def referer_local_path(request, default: str) -> str:
         if parts.query:
             path += "?" + parts.query
     safe = _safe_local_path(path)
-    return safe if safe == path else default
+    return _without_messages(safe) if safe == path else default
+
+
+def _without_messages(url: str) -> str:
+    """#1172: ``url`` without its message parameters (?err=, ?msg=, ...). The Referer's query
+    is the visitor's, not the server's: a POST that redirects back to it would have the
+    page guard record that text as server-written."""
+    from app.web.page_guard import _is_page_message, _pairs
+
+    path, sep, query = url.split("#", 1)[0].partition("?")
+    if not sep:
+        return url
+    kept = [
+        seg
+        for seg in query.split("&")
+        if not any(_is_page_message(path, name) for name, _v in _pairs(seg))
+    ]
+    return path + ("?" + "&".join(kept) if kept else "")
 
 
 def error_url(url: str, code_or_message, anchor: str | None = None, param: str = "err") -> str:

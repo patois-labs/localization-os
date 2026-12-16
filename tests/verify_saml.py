@@ -137,6 +137,7 @@ def _signed_response(
     tamper=False,
     resp_in_response_to=_SAME,
     sign_response=False,
+    omit_not_on_or_after=False,
 ):
     """Build (and, by default, sign the assertion of) a SAML Response for `email`.
     `resp_in_response_to` sets the Response element's InResponseTo separately from the
@@ -151,6 +152,7 @@ def _signed_response(
     nb = _iso(now - timedelta(minutes=5))
     aid = "_a" + os.urandom(8).hex()
     subj_inresp = f' InResponseTo="{in_response_to}"' if in_response_to else ""
+    noa_attr = "" if omit_not_on_or_after else f' NotOnOrAfter="{noa}"'
     assertion = (
         '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" '
         f'ID="{aid}" Version="2.0" IssueInstant="{_iso(now)}">'
@@ -159,9 +161,9 @@ def _signed_response(
         '<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">'
         f"{email}</saml:NameID>"
         '<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
-        f'<saml:SubjectConfirmationData{subj_inresp} NotOnOrAfter="{noa}" Recipient="{acs}"/>'
+        f'<saml:SubjectConfirmationData{subj_inresp}{noa_attr} Recipient="{acs}"/>'
         "</saml:SubjectConfirmation></saml:Subject>"
-        f'<saml:Conditions NotBefore="{nb}" NotOnOrAfter="{noa}">'
+        f'<saml:Conditions NotBefore="{nb}"{noa_attr}>'
         f"<saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience>"
         "</saml:AudienceRestriction></saml:Conditions>"
         f'<saml:AuthnStatement AuthnInstant="{_iso(now)}" SessionIndex="_s1">'
@@ -367,9 +369,15 @@ def check_rooted_destination_handoff():
         original_init(auth, request_data, old_settings, custom_base_path)
 
     try:
-        # Root-only fallback, configured pathless origin, configured public prefix.
+        # Explicit SP URLs without app_base_url (#827: no Host fallback any more),
+        # configured pathless origin, configured public prefix.
         for index, base in enumerate(("", _BASE, _BASE + "/tms")):
-            _configure(app_base_url=base, saml_sp_acs_url="", saml_sp_entity_id="")
+            explicit = _BASE + "/tms/auth/saml" if not base else ""
+            _configure(
+                app_base_url=base,
+                saml_sp_acs_url=explicit and explicit + "/acs",
+                saml_sp_entity_id=explicit and explicit + "/metadata",
+            )
             with TestClient(app, base_url=_BASE, root_path="/tms") as client:
                 metadata = client.get("/auth/saml/metadata")
                 assert metadata.status_code == 200, metadata.text[:200]
@@ -632,6 +640,71 @@ def check_replay():
     print("  replay: a re-POSTed assertion is refused by the replay cache")
 
 
+def check_replay_outlives_ten_minutes():
+    """#826: a consumed assertion stays refused for as long as it could still validate, not
+    for a fixed 10 minutes (no SessionNotOnOrAfter in the fixture)."""
+    _configure(saml_allow_idp_initiated="1")
+    later = _iso(datetime.utcnow() + timedelta(minutes=30))
+    resp = _signed_response(
+        _KEY, _CERT, email="replay30@saml.test", in_response_to=None, not_on_or_after=later
+    )
+    r1 = _post_acs(_client(), resp)
+    assert r1.status_code == 303, ("first idp-initiated login should succeed", r1.status_code)
+    real = time.time
+    # Advance the app's clock (replay cache + shared table) by 601 s; the library's
+    # validity clock (datetime) is untouched, so the assertion itself still validates.
+    with patch("time.time", lambda: real() + 601):
+        _assert_refused(_post_acs(_client(), resp), "assertion replayed after 601 s")
+    print("  replay 30-min assertion: still refused 601 s later (kept until it expires)")
+
+
+def check_no_not_on_or_after_refused():
+    """#826: an assertion with no NotOnOrAfter anywhere would validate forever, so no replay
+    window can cover it; it is refused."""
+    _configure(saml_allow_idp_initiated="1")
+    resp = _signed_response(
+        _KEY, _CERT, email="nonoa@saml.test", in_response_to=None, omit_not_on_or_after=True
+    )
+    _assert_refused(_post_acs(_client(), resp), "assertion without NotOnOrAfter")
+    with Session(engine) as s:
+        assert s.exec(select(User).where(User.email == "nonoa@saml.test")).first() is None
+    print("  no NotOnOrAfter: an assertion that never expires is refused")
+
+
+def check_host_derived_sp_identity_refused():
+    """#827: the SP entityId / ACS URL never come from the request Host. With no fixed
+    identity SAML refuses; with one, an assertion issued for another SP (same paths, other
+    Host) is refused whatever Host the request carries."""
+    other = "https://tms-staging.example.com"
+    try:
+        _configure(
+            saml_allow_idp_initiated="1", saml_sp_entity_id="", saml_sp_acs_url="", app_base_url=""
+        )
+        c = TestClient(app, base_url=other)
+        r = c.get("/auth/saml/login", follow_redirects=False)
+        assert r.status_code != 303, ("no fixed SP identity must not start a login", r.status_code)
+        assert "app_base_url" in r.text, r.text[:300]
+        resp = _signed_response(
+            _KEY,
+            _CERT,
+            email="mallory@saml.test",
+            in_response_to=None,
+            audience=other + "/auth/saml/metadata",
+            acs=other + "/auth/saml/acs",
+        )
+        r = c.post("/auth/saml/acs", data={"SAMLResponse": resp}, follow_redirects=False)
+        assert r.status_code != 303, ("Host-derived identity must not sign in", r.status_code)
+        # With the identity pinned, the other SP's assertion fails under its own Host.
+        _configure(saml_allow_idp_initiated="1")
+        r = c.post("/auth/saml/acs", data={"SAMLResponse": resp}, follow_redirects=False)
+        _assert_refused(r, "assertion for another SP under its Host")
+        with Session(engine) as s:
+            assert s.exec(select(User).where(User.email == "mallory@saml.test")).first() is None
+    finally:
+        _configure()
+    print("  sp identity: never taken from the Host; another SP's assertion is refused")
+
+
 def check_relaystate_open_redirect():
     _configure()
     c = _client()
@@ -889,6 +962,9 @@ def main():
     check_idp_initiated_refused_after_login_started()
     check_rewrapped_idp_assertion_refused()
     check_replay()
+    check_replay_outlives_ten_minutes()
+    check_no_not_on_or_after_refused()
+    check_host_derived_sp_identity_refused()
     check_relaystate_open_redirect()
     check_scim_managed_disabled_blocks()
     # NameID-only assertions (no AttributeStatement) — the Okta live-bug fix + authenticity guard.

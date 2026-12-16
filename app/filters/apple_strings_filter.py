@@ -24,7 +24,7 @@ Documented in: docs/architecture/translation-pipeline.md
 
 from __future__ import annotations
 
-from app.filters.base import InputLimitError, UnsupportedEncodingError, register
+from app.filters.base import InputLimitError, UnsupportedEncodingError, check_segment_cap, register
 from app.filters.kv_resource import (
     Entry,
     KeyValueFilter,
@@ -213,7 +213,10 @@ class AppleStringsFilter(KeyValueFilter):
         super()._budget(text)
         from app import config
 
-        if text.count('"') > 8 * config.MAX_DOCUMENT_SEGMENTS:
+        if (
+            text.count('"') > 8 * config.MAX_DOCUMENT_SEGMENTS
+            or text.count(";") > 2 * config.MAX_DOCUMENT_SEGMENTS  # #1517: unquoted entries
+        ):
             raise InputLimitError(
                 "This .strings file has far more strings than MAX_DOCUMENT_SEGMENTS allows "
                 f"({config.MAX_DOCUMENT_SEGMENTS}). Split it into smaller files."
@@ -247,6 +250,7 @@ class AppleStringsFilter(KeyValueFilter):
             else:
                 if tok.kind != ";":
                     raise ValueError(f"This .strings file is missing ';' at {tok.start}.")
+                check_segment_cap(len(entries) + 1)
                 raw_key = text[key.start : key.end]
                 raw_val = text[val.start : val.end]
                 entries.append(

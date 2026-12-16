@@ -111,8 +111,12 @@ def _balanced_spans(s: str) -> tuple[list[tuple[int, str]], int | None]:
         if s[i] in _CLOSERS:
             end = _match_bracket(s, i)
             if end is None:
-                if unclosed is None:
-                    unclosed = i
+                # #1125: the first opener that never closes is the frontier, and `loads`
+                # uses no span at or after it, so stop here. Scanning on re-ran
+                # _match_bracket to the end of the text from every later unclosed opener,
+                # which made '{' * N quadratic.
+                unclosed = i
+                break
             else:
                 spans.append((i, s[i : end + 1]))
                 i = end + 1
@@ -140,8 +144,18 @@ def _strip_fences(s: str) -> str:
     return s
 
 
-def loads(text, *, reject=None) -> object:
+def _squash(text) -> str:
+    return "".join(str(text or "").split())
+
+
+def loads(text, *, reject=None, exclude=()) -> object:
     """Parse JSON from possibly prose/fence-wrapped LLM output.
+
+    `exclude` (#1354): the judged content (source, translation) a judge prompt carried. A
+    recovered candidate whose text appears inside any of them (whitespace ignored) is a
+    quote of that content, not the judge's own verdict, so the scan skips it: a verdict
+    planted in a segment and echoed ahead of the real one cannot decide the gate. A reply
+    that is clean JSON as a whole is still the judge's own output.
 
     Happy path (clean JSON — object, array, or literal): parsed exactly like
     ``json.loads`` with no scanning, so behavior is byte-identical for a
@@ -229,19 +243,24 @@ def loads(text, *, reject=None) -> object:
     except json.JSONDecodeError as exc:
         # Bind outside the except scope (Python clears the `as` name at block exit).
         first_err = exc
+    except RecursionError:
+        # #1125: a pathologically deep value ('[' * 16000) is junk, not a crash: callers
+        # catch ValueError only.
+        first_err = json.JSONDecodeError("value nested too deeply", s[:64], 0)
     # Belt: a fence was the only problem -> the stripped body parses as-is (preserves
     # a top-level array/literal shape, not just objects).
     stripped = _strip_fences(s)
     if stripped != s:
         try:
             return json.loads(stripped.strip())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
     # Unified workhorse (see the docstring's three rules). One scan yields every balanced
     # {...}/[...] span in order plus the truncation frontier; we then apply the guard,
     # verdict-preference, and empty-shape fallback.
     spans, unclosed = _balanced_spans(stripped)
     fallback: object = _MISSING
+    quoted = [q for q in (_squash(e) for e in (exclude or ())) if q]
     for pos, candidate in spans:
         if unclosed is not None and pos >= unclosed:
             # This balanced span begins at/after the truncation frontier (a
@@ -260,6 +279,10 @@ def loads(text, *, reject=None) -> object:
             # letting it escape the callers' `except (ValueError, TypeError)` arms) keeps
             # the fail-closed posture — one bad candidate is not the whole verdict.
             continue
+        if quoted:
+            flat = _squash(candidate)
+            if any(flat in q for q in quoted):
+                continue  # #1354: quoted from the judged content, not the judge's verdict
         if reject is not None and reject(val):
             # Caller-rejected (e.g. a template echo): neither a verdict nor a fallback.
             # Keep scanning so a real verdict emitted after the echo is still recovered.

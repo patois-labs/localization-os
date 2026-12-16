@@ -38,7 +38,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from app.services import access, security, settings
+from app.services import access, security, settings, shared_state
 
 _logger = logging.getLogger("loc_tms.connectors")
 
@@ -359,16 +359,32 @@ def _oauth_from_token_response(resp: dict, *, prior: dict | None = None) -> dict
 # --- authorization-code flow ---------------------------------------------------
 def connection_scope(conn) -> dict:
     """Bind consent to the connection's identity and scope, including NULL scopes."""
-    return {
+    out = {
         "kind": conn.kind,
         "org_id": conn.org_id,
         "customer_id": conn.customer_id,
         "created_at": conn.created_at.isoformat(),
     }
+    if conn.kind == MCP_KIND:
+        # #1218: an MCP flow's session facts (token endpoint, client id) were discovered from
+        # the MCP URL saved when it began. Bind the flow to that URL and client id, so a flow
+        # started against another server cannot finish after the connection is pointed back
+        # (and an admin re-entered the client secret): the secret would go to the stale
+        # token endpoint and that endpoint would be stored in the grant.
+        from app.services.connectors.mcp_cms import effective_mcp_url
+
+        cfg = conn.config or {}
+        out["mcp_url"] = effective_mcp_url(cfg)
+        out["oauth_client_id"] = str(cfg.get("oauth_client_id") or "").strip()
+    return out
 
 
 def connection_authorized(conn, user, expected_scope) -> bool:
-    """Current role, org and customer ring, plus the original consent scope."""
+    """Current role, org and customer ring, plus the original consent scope.
+
+    The WRITE ring (#468): every caller stores a credential on the row, and a shared global
+    connection is read-only for a customer-bound account (security,
+    #913)."""
     if not conn or expected_scope != connection_scope(conn):
         return False
     customer = access.current_customer_id(user)
@@ -376,7 +392,7 @@ def connection_authorized(conn, user, expected_scope) -> bool:
         security.can_tune_ai(user)
         and user.active
         and access.same_org(user, conn.org_id)
-        and not access.customer_ring_blocks(customer, conn.customer_id)
+        and not access.customer_write_blocks(customer, conn.customer_id)
     )
 
 
@@ -414,6 +430,7 @@ def begin_authorize(
     if base_url_host:
         request.session["conn_oauth_host"] = base_url_host
     request.session["conn_oauth_state"] = state
+    shared_state.put("conn-oauth:" + state, "pending", ttl_s=600)
     request.session["conn_oauth_cid"] = int(cid)
     request.session["conn_oauth_kind"] = kind
 
@@ -437,6 +454,43 @@ def begin_authorize(
 
     auth_ep = provider.authorize_url
     return auth_ep + ("&" if "?" in auth_ep else "?") + urlencode(params)
+
+
+def _fixed_provider_client_ids() -> set[str]:
+    """#1217: the install's own OAuth app client ids (every fixed provider). They are
+    registered with the same callback URL an MCP flow uses."""
+    return {cid for cid in (_client_id(k) for k in _REGISTRY if k != MCP_KIND) if cid}
+
+
+def _mcp_operator_client_ids(org_id=None, customer_id=None) -> set[str]:
+    """#1217: client ids an operator typed on an mcp_cms connection (each registered with our
+    callback at some authorization server). Dynamic registration must never hand one back.
+    #1571: the starting connection's org, normalized (off-gate a NULL and a Default-org
+    stamp are one org). #1570: a customer ring's connection sees its own ring's and the
+    global (no customer) connections' ids, never another ring's; a global connection, which
+    only unbound staff can start, keeps the whole org's set."""
+    from sqlmodel import Session, or_, select
+
+    from app.db import engine
+    from app.models import Connection
+
+    where = [Connection.kind == MCP_KIND]
+    if org_id is None and access.multi_org_active():
+        where.append(Connection.org_id.is_(None))  # under the gate NULL is its own set
+    else:
+        org_clause = access.org_id_clause(Connection.org_id, access.normalized_org_id(org_id))
+        if org_clause is not None:
+            where.append(org_clause)
+    if customer_id is not None:
+        where.append(or_(Connection.customer_id == customer_id, Connection.customer_id.is_(None)))
+    with Session(engine) as s:
+        rows = s.exec(select(Connection.config).where(*where)).all()
+    out = set()
+    for cfg in rows:
+        cid = str((cfg or {}).get("oauth_client_id") or "").strip() if isinstance(cfg, dict) else ""
+        if cid:
+            out.add(cid)
+    return out
 
 
 def _begin_mcp(request, cid: int, transport, connection) -> str:
@@ -464,11 +518,16 @@ def _begin_mcp(request, cid: int, transport, connection) -> str:
         # Client ID Metadata Document (#758): used only when the AS advertises support and
         # app_base_url is a public https URL; otherwise dynamic registration as before.
         client_metadata_url=mcp_client_metadata_url(),
+        reserved_client_ids=_fixed_provider_client_ids(),
+        shared_client_ids=_mcp_operator_client_ids(
+            getattr(connection, "org_id", None), getattr(connection, "customer_id", None)
+        ),
     )
     for k in _SESSION_KEYS:
         request.session.pop(k, None)
     request.session["conn_oauth_scope"] = connection_scope(connection)
     request.session["conn_oauth_state"] = state
+    shared_state.put("conn-oauth:" + state, "pending", ttl_s=600)
     request.session["conn_oauth_cid"] = int(cid)
     request.session["conn_oauth_kind"] = MCP_KIND
     request.session["conn_oauth_verifier"] = verifier
@@ -590,6 +649,8 @@ def complete_authorize(
     # 500 on the connector OAuth callback (task_3cc0e09a class). A non-ASCII state can never
     # match the session's ASCII state -> a clean mismatch.
     if not sess_state or not security.constant_time_eq(state or "", sess_state):
+        return None, "OAuth state mismatch - please start the connection again."
+    if shared_state.take("conn-oauth:" + sess_state) is None:
         return None, "OAuth state mismatch - please start the connection again."
     provider = get_provider(kind)
     if (not provider and kind != MCP_KIND) or cid is None:

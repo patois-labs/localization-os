@@ -35,7 +35,10 @@ features (that is configuration).
 - **A removed, switched-off feature 404s before auth.** `app/features.py::path_is_off` is
   the middleware's one question, and only default-on kill switches enforce, with a
   more-specific core pattern winning so a nested-core path survives its parent feature's
-  off state. Enforced by `verify_features`.
+  off state. With the login wall on, an anonymous request for a walled page passes the gate
+  and gets the wall's sign-in 303 like any other page, so the switches cannot be mapped from
+  outside (#1349); wall-exempt paths (`/api`, `/utcp`, `/metrics`) keep the 404. Enforced by
+  `verify_features` and `verify_sec_locos4_auth`.
 - **The runtime on-test is a strict allowlist.** `app/features.py::Feature.is_enabled` reads
   a feature as on only for the exact string, so a non-canonical stored value fails toward
   off at every layer. Enforced by `verify_features`.

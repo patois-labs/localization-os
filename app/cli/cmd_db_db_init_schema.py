@@ -94,6 +94,40 @@ def _chmod_private(path: str) -> None:
         pass
 
 
+def _sqlite_backup_private(conn, dst: str) -> None:
+    """#1252: write the SQLite backup into a NEW file and move it onto `dst`.
+
+    Connecting sqlite3 to an existing `dst` (the --force case) wrote the plaintext
+    database into whatever inode was there, possibly another account's file, and the
+    chmod that was meant to narrow it fails silently on a file you do not own. The copy
+    is made in a fresh 0700 directory beside `dst`, checked to be ours and private, then
+    os.replace()d over `dst` (which replaces a symlink or foreign file, never writes it)."""
+    import sqlite3
+
+    from app import config
+
+    # #1508: config.PrivateStage refuses a shared parent (no sticky bit, or another owner),
+    # creates the file relative to the held temp directory, and checks the directory and
+    # file identity before SQLite opens it and again before the descriptor-relative rename.
+    try:
+        stage = config.PrivateStage(dst, ".loc-backup-", "backup.db")
+    except config.UnsafeStagingError as exc:
+        raise CliError(f"{exc}. Choose a directory only you can write.") from None
+    try:
+        with _private_umask():
+            out = sqlite3.connect(stage.path)
+            try:
+                conn.backup(out)
+            finally:
+                out.close()
+        try:
+            stage.publish(dst, replace=True)
+        except config.UnsafeStagingError as exc:
+            raise CliError(f"{exc}; the backup was not used.") from None
+    finally:
+        stage.cleanup()
+
+
 def _backup(args, emit) -> int:
     require_local(args)
     from app import config
@@ -138,16 +172,8 @@ def _backup(args, emit) -> int:
         conn.commit()
         # sqlite3's own online .backup API is the atomic, consistent path. The
         # destination is created 0600 (private umask) so the plaintext copy is never
-        # readable by another local user (#544 item 2).
-        if os.path.exists(dst):  # --force keeps the old inode and mode: narrow it BEFORE writing
-            _chmod_private(dst)
-        with _private_umask():
-            out = sqlite3.connect(dst)
-            try:
-                conn.backup(out)
-            finally:
-                out.close()
-        _chmod_private(dst)
+        # readable by another local user (#544 item 2), always as a new file (#1252).
+        _sqlite_backup_private(conn, dst)
     finally:
         conn.close()
     emit.result(
@@ -434,6 +460,11 @@ def _convert(args, emit, direction) -> int:
         raise CliError("src and dst must differ (this never edits in place).")
     if os.path.exists(dst) and not args.force:
         raise CliError(f"destination exists: {dst} (pass --force to overwrite).", 2)
+    from app import config
+
+    why = config.shared_staging_dir_refusal(os.path.dirname(os.path.abspath(dst)))
+    if why:  # #1508, before --force removes anything
+        raise CliError(f"refusing to write there: {why}. Choose a directory only you can write.")
     if os.path.exists(dst) and args.force:
         os.remove(dst)
     try:

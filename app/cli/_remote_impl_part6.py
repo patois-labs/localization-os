@@ -9,6 +9,7 @@ import os
 from app.cli._common import (
     EXIT_USAGE,
     CliError,
+    write_data_stdout,
 )
 from app.cli._remote_impl_common import _client, _q_row_line, _read_bytes, _write_bytes
 
@@ -128,7 +129,6 @@ def keys_image_set_primary(args, emit) -> int:
 # ============================================================================
 def audit_export(args, emit) -> int:
     import json
-    import sys
 
     c = _client(args)
     # M6: validate --since LOCALLY first so a garbage value exits 2 (client-input error)
@@ -166,12 +166,7 @@ def audit_export(args, emit) -> int:
     else:
         # Byte-verbatim to stdout when possible (preserves the payload exactly);
         # fall back to text for a wrapped/!buffer stdout.
-        buf = getattr(sys.stdout, "buffer", None)
-        if buf is not None:
-            buf.write(raw)
-            buf.flush()
-        else:
-            sys.stdout.write(raw.decode("utf-8"))
+        write_data_stdout(raw)  # #1254
     return 0
 
 

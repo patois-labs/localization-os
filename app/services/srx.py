@@ -65,7 +65,10 @@ timeout — see the ReDoS guards below.
     (also the long forms \p{Letter}, \p{Uppercase_Letter}, \p{Lowercase_Letter},
      \p{Number} and single-letter category families L/N).
     Inside a character class ([...]) the \p{...} is spliced in as a range list;
-    outside it is wrapped in its own group.
+    outside it is wrapped in its own group. Rule and languagepattern regexes
+    compiled here keep the property as the ``regex`` module's own \p{L} instead
+    (#1399: the range list is about 1,600 characters, so a 1,000-character
+    pattern of \p{L} grew to 330,000 and cost seconds and tens of MB to compile).
 
   NOT SUPPORTED (a translated doc using these will raise SrxError at parse time
   with a clear message, so an invalid upload is rejected rather than silently
@@ -97,6 +100,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -140,6 +144,11 @@ _MAX_SRX_PARAGRAPH = 100_000
 # default rules so the admin learns which rule to fix.
 _SRX_PATTERN_MAX_LEN = 1000
 _SRX_MATCH_TIMEOUT_S = 0.2
+# A <languagemap languagepattern> only ever matches a locale code ("EN.*", "(?i)pt-BR"), so
+# its cap is much tighter. It runs under the same `regex` timeout; a pattern that exceeds it
+# raises SrxError (the caller falls back to the default rules), and the outcome is cached
+# per document and locale, so a bad pattern costs one timeout, not one per paragraph.
+_SRX_LANGPATTERN_MAX_LEN = 200
 
 # TOTAL wall-clock budget for segmenting ONE paragraph with a custom ruleset (#511). The
 # per-match timeout above does not bound the run: a rule that backtracks for 150 ms
@@ -148,6 +157,14 @@ _SRX_MATCH_TIMEOUT_S = 0.2
 # spans_with_default_fallback re-segments the paragraph with the built-in default rules
 # (which run without a budget, so the fallback itself can never fail on a busy box).
 _SRX_PARAGRAPH_BUDGET_S = 10.0
+# #1307: the budget above is checked before every rule, not once per position, so a
+# paragraph costs at most the budget plus one match timeout however many rules there are.
+# A ruleset may hold at most _SRX_MAX_RULES rules (real ones: tens to a few thousand), and
+# one ingest may spend at most _SRX_DOCUMENT_BUDGET_S on custom rules in all; past it the
+# remaining paragraphs use the default rules and are recorded as fallbacks, as a paragraph
+# over its own budget is.
+_SRX_MAX_RULES = 5000
+_SRX_DOCUMENT_BUDGET_S = 120.0
 
 
 class SrxError(Exception):
@@ -244,13 +261,35 @@ def _class_body(token: str) -> str:
     return body
 
 
+# #1399: the regex module's own name for each supported token (no range-list expansion).
+_NATIVE_PROP = {
+    "L": "L",
+    "LETTER": "L",
+    "LU": "Lu",
+    "UPPERCASE_LETTER": "Lu",
+    "LL": "Ll",
+    "LOWERCASE_LETTER": "Ll",
+    "N": "N",
+    "NUMBER": "N",
+}
+
+
+def _native_prop(token: str) -> str:
+    name = _NATIVE_PROP.get(token.upper())
+    if name is None:
+        _class_body(token)  # raises the same SrxError for an unsupported token
+    return name
+
+
 # Matches \p{...}, \P{...}, \pL, \PL (single-letter category shorthand).
 _PROP_RE = re.compile(r"\\([pP])(?:\{([^}]*)\}|([A-Za-z]))")
 
 
-def icu_to_python(pattern: str) -> str:
+def icu_to_python(pattern: str, *, native: bool = False) -> str:
     """Translate the supported ICU \\p{...} / \\P{...} escapes in ``pattern`` to
     stdlib-``re`` unicode character classes. Everything else passes through.
+    ``native=True`` keeps each property as the ``regex`` module's \\p{L}, \\p{Lu},
+    \\p{Ll} or \\p{N} (same checks, no expansion: #1399), for ``regex`` patterns.
 
     Raises :class:`SrxError` for an unsupported property token so the caller can
     reject the whole SRX document rather than mis-segment silently."""
@@ -274,7 +313,7 @@ def icu_to_python(pattern: str) -> str:
                     raise SrxError(f"Malformed \\p unicode property near: {pattern[i : i + 8]!r}")
                 negate = m.group(1) == "P"
                 token = m.group(2) if m.group(2) is not None else m.group(3)
-                body = _class_body(token)
+                body = _native_prop(token) if native else _class_body(token)
                 if negate:
                     # Negation is only sound as a standalone class. Inside an
                     # existing [...] a negated property can't be expressed as a
@@ -283,7 +322,9 @@ def icu_to_python(pattern: str) -> str:
                         raise SrxError(
                             f"Negated \\P{{{token}}} inside a character class is not supported."
                         )
-                    out.append("[^" + body + "]")
+                    out.append("\\P{" + body + "}" if native else "[^" + body + "]")
+                elif native:
+                    out.append("\\p{" + body + "}")
                 else:
                     out.append(body if in_class else "[" + body + "]")
                 i = m.end()
@@ -301,6 +342,96 @@ def icu_to_python(pattern: str) -> str:
     return "".join(out)
 
 
+_SRX_MAX_REPEAT = 1000
+_SRX_MAX_PATTERN_UNITS = 20000
+_SRX_MAX_REPEAT_UNITS = 200000
+_QUANTIFIER_RE = re.compile(r"\{\s*([0-9]*)\s*(?:,\s*([0-9]*)\s*)?\}")
+
+
+def _repeat_cost(pattern: str) -> int:
+    """#1543/#1399: the units a counted repeat adds when ``regex`` compiles a pattern.
+
+    regex unrolls a{n} into n copies at compile time (about 400 bytes each while
+    compiling, so a{999999} cost about 400 MiB). This walks the pattern once, sizing each
+    group and multiplying it by its {m,n} bound, nested repeats included: a sequence
+    costs the sum of its atoms, (x){n} costs n times x. Escapes and character classes are
+    one atom. A bound above _SRX_MAX_REPEAT or a pattern above _SRX_MAX_PATTERN_UNITS is
+    refused. Returns the units the repeats add (0 without counted repeats), so parse()
+    can cap them across the whole ruleset; the plain length is bounded by the upload cap.
+    In a pattern containing '#' (a verbose or inline comment can hold '[' without starting
+    a class) every apparent repeat counts, even inside a class: this only errs toward
+    refusing a literal."""
+    if len(pattern) > _SRX_PATTERN_MAX_LEN:
+        raise SrxError(
+            f"SRX pattern is {len(pattern)} chars, above the "
+            f"{_SRX_PATTERN_MAX_LEN}-character limit."
+        )
+    conservative = "#" in pattern
+    frames = [[0, 0]]  # per open group: [size so far, size of the last atom]
+    plain = 0  # the same atoms, each counted once
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            if i - 1 < n and pattern[i - 1] in "pPxNu" and i < n and pattern[i] == "{":
+                close = pattern.find("}", i)
+                i = n if close < 0 else close + 1  # \p{L}, \x{263A}: not a repeat
+            atom = 1
+        elif ch == "[" and not conservative:
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1  # a leading ']' is a literal
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            i += 1
+            atom = 1
+        elif ch == "(":
+            frames.append([0, 0])
+            i += 1
+            continue
+        elif ch == ")" and len(frames) > 1:
+            size = frames.pop()[0]
+            frames[-1][0] += size
+            frames[-1][1] = size
+            i += 1
+            continue
+        elif ch == "|":
+            frames[-1][1] = 0
+            i += 1
+            continue
+        elif ch == "{" and (m := _QUANTIFIER_RE.match(pattern, i)):
+            bound = max(int(m[1] or "0"), int(m[2] or "0"))
+            if bound > _SRX_MAX_REPEAT:
+                raise SrxError(
+                    f"SRX repeat bounds may not exceed {_SRX_MAX_REPEAT}; simplify the pattern."
+                )
+            top = frames[-1]
+            top[0] += top[1] * (max(1, bound) - 1)
+            top[1] *= max(1, bound)
+            if top[0] > _SRX_MAX_PATTERN_UNITS:
+                raise SrxError(
+                    f"SRX pattern repeat expansion exceeds {_SRX_MAX_PATTERN_UNITS}; "
+                    "simplify the pattern."
+                )
+            i = m.end()
+            continue
+        else:
+            atom = 1
+            i += 1
+        plain += atom
+        frames[-1][0] += atom
+        frames[-1][1] = atom
+    size = sum(f[0] for f in frames)
+    if size > _SRX_MAX_PATTERN_UNITS:
+        raise SrxError(
+            f"SRX pattern repeat expansion exceeds {_SRX_MAX_PATTERN_UNITS}; simplify the pattern."
+        )
+    return size - plain
+
+
 def _compile(pattern: str, *, what: str) -> regex.Pattern | None:
     """Translate + compile an SRX rule regex. Empty/None -> None (matches all).
 
@@ -316,7 +447,8 @@ def _compile(pattern: str, *, what: str) -> regex.Pattern | None:
             f"{_SRX_PATTERN_MAX_LEN}-character limit for an SRX rule pattern; "
             "simplify the rule or split it into several rules."
         )
-    translated = icu_to_python(pattern)
+    _repeat_cost(pattern)
+    translated = icu_to_python(pattern, native=True)
     try:
         return regex.compile(translated, regex.UNICODE | regex.DOTALL)
     except regex.error as e:
@@ -403,8 +535,18 @@ class LanguageRule:
 
 @dataclass
 class LanguageMap:
-    pattern: re.Pattern
+    pattern: regex.Pattern
     rulename: str
+    src: str = ""
+
+    def matches(self, locale: str) -> bool:
+        try:
+            return self.pattern.match(locale, timeout=_SRX_MATCH_TIMEOUT_S) is not None
+        except TimeoutError:
+            raise SrxError(
+                f"SRX languagepattern {self.src!r} exceeded the {_SRX_MATCH_TIMEOUT_S}-second "
+                "match limit (possible catastrophic backtracking); fix or remove the languagemap"
+            ) from None
 
 
 @dataclass
@@ -412,13 +554,37 @@ class SrxDocument:
     cascade: bool
     languagerules: dict[str, LanguageRule]
     maprules: list[LanguageMap]
+    # locale -> resolved rule list, or the SrxError message a languagepattern raised.
+    _resolved: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    def resolve_rules(self, locale: str) -> list[Rule]:
-        """The ordered rule list for a source locale, per cascade semantics."""
+    def resolve_rules(self, locale: str, deadline: float | None = None) -> list[Rule]:
+        """The ordered rule list for a source locale, per cascade semantics. Resolved once
+        per locale (a languagepattern match can cost up to _SRX_MATCH_TIMEOUT_S)."""
+        locale = locale or ""
+        if deadline is None:
+            deadline = time.monotonic() + _SRX_PARAGRAPH_BUDGET_S
+        got = self._resolved.get(locale)
+        if got is None:
+            try:
+                got = self._resolve_rules(locale, deadline)
+            except SrxError as e:
+                got = str(e)
+            if len(self._resolved) < 64:
+                self._resolved[locale] = got
+        if isinstance(got, str):
+            raise SrxError(got)
+        return list(got)
+
+    def _resolve_rules(self, locale: str, deadline: float | None = None) -> list[Rule]:
         chosen: list[Rule] = []
         seen_names: set[str] = set()
         for lm in self.maprules:
-            if lm.pattern.match(locale or ""):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SrxError("SRX language resolution exceeded the paragraph budget.")
+            matched = lm.matches(locale)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SrxError("SRX language resolution exceeded the paragraph budget.")
+            if matched:
                 lr = self.languagerules.get(lm.rulename)
                 if lr is None:
                     continue
@@ -469,7 +635,7 @@ class SrxDocument:
                 _MAX_SRX_PARAGRAPH,
             )
             return [(0, n)]
-        rules = self.resolve_rules(locale)
+        rules = self.resolve_rules(locale, deadline)
         if not rules:
             return [(0, n)]
         cuts = [0]
@@ -487,6 +653,12 @@ class SrxDocument:
             left_window = text[max(0, pos - w) : pos]
             right_window = text[pos : pos + w]
             for r in rules:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise SrxError(
+                        f"SRX segmentation of a {n}-character paragraph exceeded the "
+                        f"{budget_s:g}-second budget (a custom rule is too slow); fix or "
+                        "remove the slow rule"
+                    )
                 decision = r.decides_at(left_window, right_window)
                 if decision is None:
                     continue
@@ -554,6 +726,25 @@ def parse(xml: bytes | str) -> SrxDocument:
         cval = (headers[0].get("cascade") or "").strip().lower()
         cascade = cval == "yes"
 
+    n_rules = sum(1 for lr_el in _find_all(root, "languagerule") for _ in _find_all(lr_el, "rule"))
+    if n_rules > _SRX_MAX_RULES:
+        raise SrxError(f"SRX document has {n_rules} rules, above the {_SRX_MAX_RULES}-rule limit.")
+    maps = _find_all(root, "languagemap")
+    if len(maps) > 200:  # #1600: validation must bound locale resolution too
+        raise SrxError("SRX document has more than 200 languagemaps.")
+    # #1543: size every pattern's counted repeats before compiling even the first one
+    # (a beforebreak compiles twice: Rule.__post_init__).
+    cost = 0
+    for el in root.iter():
+        name = _localname(el.tag) if isinstance(el.tag, str) else ""
+        if name in ("beforebreak", "afterbreak", "languagemap"):
+            pat = (el.get("languagepattern") or "") if name == "languagemap" else (el.text or "")
+            cost += _repeat_cost(pat) * (2 if name == "beforebreak" else 1)
+            if cost > _SRX_MAX_REPEAT_UNITS:
+                raise SrxError(
+                    f"SRX ruleset repeats expand past the {_SRX_MAX_REPEAT_UNITS}-unit "
+                    "compilation budget; simplify its {m,n} repeats."
+                )
     languagerules: dict[str, LanguageRule] = {}
     for lr_el in _find_all(root, "languagerule"):
         name = lr_el.get("languagerulename") or ""
@@ -582,18 +773,26 @@ def parse(xml: bytes | str) -> SrxDocument:
         languagerules[name] = lr
 
     maprules: list[LanguageMap] = []
-    for lm_el in _find_all(root, "languagemap"):
+    for lm_el in maps:
         pat = lm_el.get("languagepattern") or ""
         rulename = lm_el.get("languagerulename") or ""
         if not rulename:
             raise SrxError("<languagemap> is missing languagerulename.")
         if rulename not in languagerules:
             raise SrxError(f"<languagemap> references unknown languagerule {rulename!r}.")
+        if len(pat) > _SRX_LANGPATTERN_MAX_LEN:
+            raise SrxError(
+                f"languagepattern is {len(pat)} chars, above the "
+                f"{_SRX_LANGPATTERN_MAX_LEN}-character limit; a languagepattern only matches "
+                "a locale code."
+            )
         try:
-            compiled = re.compile(icu_to_python(pat) if pat else ".*", re.UNICODE)
-        except re.error as e:
+            compiled = regex.compile(
+                icu_to_python(pat, native=True) if pat else ".*", regex.UNICODE
+            )
+        except regex.error as e:
             raise SrxError(f"Invalid languagepattern {pat!r}: {e}") from e
-        maprules.append(LanguageMap(pattern=compiled, rulename=rulename))
+        maprules.append(LanguageMap(pattern=compiled, rulename=rulename, src=pat))
 
     if not languagerules:
         raise SrxError("SRX document defines no <languagerule>.")
@@ -606,6 +805,14 @@ def validate(xml: bytes | str) -> tuple[bool, str]:
 
     Used by the admin upload path to reject an invalid file with a clear reason
     before it is written into the data dir."""
+    if isinstance(xml, str):
+        xml = xml.encode("utf-8")
+    if len(xml) > SRX_MAX_BYTES:  # #1399: every door, /api/admin/srx/validate included
+        return False, f"SRX ruleset is over {SRX_MAX_BYTES // (1024 * 1024)} MB."
+    key = hashlib.sha256(xml).hexdigest()
+    last = _LAST_VALIDATED
+    if last and last[0] == key:  # #1399: a create validates at the door and again inside
+        return last[1]
     try:
         doc = parse(xml)
     except SrxError as e:
@@ -613,11 +820,20 @@ def validate(xml: bytes | str) -> tuple[bool, str]:
     except Exception as e:  # defensive: never let a parser quirk 500 the upload
         return False, f"Could not parse SRX: {e}"
     n_rules = sum(len(lr.rules) for lr in doc.languagerules.values())
-    return True, "OK: %d language rule set(s), %d rule(s), %d map(s)." % (  # noqa: UP031
+    msg = "OK: %d language rule set(s), %d rule(s), %d map(s)." % (  # noqa: UP031
         len(doc.languagerules),
         n_rules,
         len(doc.maprules),
     )
+    out = True, msg
+    _LAST_VALIDATED[:] = [key, out]
+    return out
+
+
+#: The upload cap every SRX door applies (segmentation_profiles.MAX_SRX_BYTES, admin).
+SRX_MAX_BYTES = 1024 * 1024
+# The last ruleset validate() accepted, by sha256 (one entry: the message, not the parse).
+_LAST_VALIDATED: list = []
 
 
 # --------------------------------------------------------------------------- #
@@ -683,7 +899,8 @@ def default_ruleset_bytes() -> bytes:
 # Parsed-document cache keyed by ruleset-sha (P6): a profile's custom blob is parsed
 # once and reused for every paragraph of a document ingested under it, mirroring the
 # file-mtime cache above for on-disk rulesets.
-_BLOB_DOC_CACHE: dict[str, SrxDocument] = {}
+_DOC_CACHE_LIMIT = 8
+_BLOB_DOC_CACHE: OrderedDict[str, SrxDocument] = OrderedDict()
 _BLOB_DOC_CACHE_LOCK = threading.Lock()
 
 
@@ -695,10 +912,14 @@ def document_for_bytes(ruleset: bytes) -> SrxDocument:
     key = _ruleset_hash(ruleset)
     with _BLOB_DOC_CACHE_LOCK:
         doc = _BLOB_DOC_CACHE.get(key)
+        if doc is not None:
+            _BLOB_DOC_CACHE.move_to_end(key)
     if doc is None:
         doc = parse(ruleset)
         with _BLOB_DOC_CACHE_LOCK:
             _BLOB_DOC_CACHE[key] = doc
+            while len(_BLOB_DOC_CACHE) > _DOC_CACHE_LIMIT:
+                _BLOB_DOC_CACHE.popitem(last=False)
     return doc
 
 
@@ -767,8 +988,10 @@ def active_document() -> SrxDocument:
 #                              ingest, before decision 15: no abbreviation rules)
 #   "legacy:2"              -> the legacy regex splitter, version 2 (abbreviation
 #                              rules; what ingest stamps now with srx disabled)
-#   "srx:<12-hex>"          -> the SRX engine with the ruleset whose bytes hash to
-#                              that 12-char sha1 prefix
+#   "srx:<64-hex>"          -> the SRX engine with the ruleset whose bytes hash to
+#                              that sha256 (#1471: what ingest stamps now)
+#   "srx:<12-hex>"          -> the same, by a 12-char sha1 prefix (documents stamped
+#                              before #1471; still resolved, never stamped)
 # The ruleset hash lets export detect a swapped/removed custom ruleset (hash
 # mismatch) and fall back to legacy WITH A WARNING rather than silently
 # mis-segmenting.
@@ -796,7 +1019,17 @@ def active_ruleset_bytes() -> bytes:
 
 
 def _ruleset_hash(data: bytes) -> str:
-    return hashlib.sha1(data, usedforsecurity=False).hexdigest()[:12]  # a cache/display key
+    # #1471: the full digest. The old 48-bit sha1 prefix let an org admin build two
+    # rulesets with one stamp and swap a slow one in at export (and share a cache key).
+    return hashlib.sha256(data).hexdigest()
+
+
+def _hash_matches(data: bytes, want_hash: str) -> bool:
+    """``data`` is the ruleset a stamp names: the full sha256, or a pre-#1471 stamp's
+    12-char sha1 prefix."""
+    if len(want_hash) == 12:
+        return hashlib.sha1(data, usedforsecurity=False).hexdigest()[:12] == want_hash
+    return _ruleset_hash(data) == want_hash
 
 
 def engine_identity(srx_enabled: bool) -> str:
@@ -845,6 +1078,40 @@ def _document_for_hash(want_hash: str) -> SrxDocument | None:
     then the shipped default, then any custom file on disk. Returns None when no
     available ruleset matches the stamped hash (the custom .srx was swapped or
     removed) — the caller then falls back to legacy with a warning."""
+    memo = _EXPORT_RESOLUTION.get()
+    if memo is not None and want_hash in memo:
+        return memo[want_hash]
+    key = (_PROFILE_ORG.get(), want_hash)
+    with _STAMP_DOC_CACHE_LOCK:
+        doc = _STAMP_DOC_CACHE.get(key)
+        if doc is not None:
+            _STAMP_DOC_CACHE.move_to_end(key)
+    if doc is not None:  # #1470: export asks once per paragraph
+        if memo is not None:
+            memo[want_hash] = doc
+        return doc
+    doc = _resolve_hash(want_hash)
+    if memo is not None:
+        memo[want_hash] = doc  # #1599: cache misses for this export, not forever
+    if doc is not None:
+        with _STAMP_DOC_CACHE_LOCK:
+            _STAMP_DOC_CACHE[key] = doc
+            while len(_STAMP_DOC_CACHE) > _DOC_CACHE_LIMIT:
+                _STAMP_DOC_CACHE.popitem(last=False)
+    return doc
+
+
+# #1470: a stamp resolved once is reused for every paragraph of every export (it names
+# fixed ruleset bytes). #1599: misses live only for one export, so restored rulesets
+# are found on the next export.
+_STAMP_DOC_CACHE: OrderedDict[tuple, SrxDocument] = OrderedDict()
+_STAMP_DOC_CACHE_LOCK = threading.Lock()
+_EXPORT_RESOLUTION = contextvars.ContextVar("srx_export_resolution", default=None)
+_UNSCOPED = object()
+_PROFILE_ORG = contextvars.ContextVar("srx_profile_org", default=_UNSCOPED)
+
+
+def _resolve_hash(want_hash: str) -> SrxDocument | None:
     candidates: list[bytes] = []
     try:  # noqa: SIM105
         candidates.append(active_ruleset_bytes())
@@ -867,9 +1134,9 @@ def _document_for_hash(want_hash: str) -> SrxDocument | None:
         except OSError:
             pass
     for data in candidates:
-        if _ruleset_hash(data) == want_hash:
+        if _hash_matches(data, want_hash):
             try:
-                return parse(data)
+                return document_for_bytes(data)
             except SrxError:
                 return None
     # P6: the stamped ruleset may belong to a SegmentationProfile whose custom blob
@@ -893,9 +1160,9 @@ def _document_for_hash(want_hash: str) -> SrxDocument | None:
             data = _PROFILE_BLOB_RESOLVER(want_hash)
         except Exception:
             data = None
-        if data and _ruleset_hash(data) == want_hash:
+        if data and _hash_matches(data, want_hash):
             try:
-                return parse(data)
+                return document_for_bytes(data)
             except SrxError:
                 return None
     return None
@@ -925,6 +1192,12 @@ def segment_spans_for_engine(
     want_hash = engine[len(_ENGINE_SRX_PREFIX) :]
     doc = _document_for_hash(want_hash)
     if doc is None:
+        memo = _EXPORT_RESOLUTION.get()
+        warned = ("warned", want_hash)
+        if memo is not None and warned in memo:
+            return None
+        if memo is not None:
+            memo[warned] = True
         _logger.warning(
             "Segmentation identity lost: stamped SRX ruleset %r is no longer "
             "available (custom .srx swapped or removed). Falling back to the "
@@ -968,6 +1241,10 @@ _FALLBACK_RECORD: contextvars.ContextVar[set | None] = contextvars.ContextVar(
 _FALLBACK_REPLAY: contextvars.ContextVar[frozenset | None] = contextvars.ContextVar(
     "srx_fallback_replay", default=None
 )
+# #1307: seconds of custom-rule segmentation the current ingest has left (a one-item list).
+_DOCUMENT_BUDGET: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "srx_document_budget", default=None
+)
 
 
 def fallback_key(text: str, locale: str) -> str:
@@ -982,19 +1259,34 @@ def record_fallbacks():
     default rules inside this block (the caller stores them on the skeleton)."""
     seen: set = set()
     tok = _FALLBACK_RECORD.set(seen)
+    budget = _DOCUMENT_BUDGET.set([_SRX_DOCUMENT_BUDGET_S])  # #1307
     try:
         yield seen
     finally:
+        _DOCUMENT_BUDGET.reset(budget)
         _FALLBACK_RECORD.reset(tok)
 
 
 @contextlib.contextmanager
-def replay_fallbacks(keys):
+def replay_fallbacks(keys, project_id=None):
     """Export: re-segment with the ingest-time fallback decisions in ``keys``."""
+    org = _UNSCOPED
+    if project_id is not None:
+        from sqlmodel import Session, select
+
+        from app.db import engine
+        from app.models import Project
+
+        with Session(engine) as session:
+            org = session.exec(select(Project.org_id).where(Project.id == project_id)).first()
     tok = _FALLBACK_REPLAY.set(frozenset(keys or ()))
+    memo = _EXPORT_RESOLUTION.set({})
+    scope = _PROFILE_ORG.set(org)
     try:
         yield
     finally:
+        _PROFILE_ORG.reset(scope)
+        _EXPORT_RESOLUTION.reset(memo)
         _FALLBACK_REPLAY.reset(tok)
 
 
@@ -1008,11 +1300,21 @@ def spans_with_default_fallback(doc: SrxDocument, text: str, locale: str) -> lis
     propagates (callers then use the legacy splitter)."""
     replay = _FALLBACK_REPLAY.get()
     budget_s = None
+    left = _DOCUMENT_BUDGET.get()
     if replay is not None:
         if fallback_key(text, locale) in replay:
             return fallback_document().segment_spans(text, locale, budget_s=0)
         budget_s = 0
+    elif left is not None and doc is not fallback_document() and doc is not default_document():
+        # #1307: the ingest's custom-rule time is budgeted as a whole (shipped rules are not)
+        budget_s = min(_SRX_PARAGRAPH_BUDGET_S, left[0])
+    started = time.monotonic()
     try:
+        if budget_s is not None and budget_s <= 0 and replay is None:
+            raise SrxError(
+                f"SRX segmentation used the {_SRX_DOCUMENT_BUDGET_S:g}-second budget of "
+                "this document; the remaining paragraphs use the default rules"
+            )
         return doc.segment_spans(text, locale, budget_s=budget_s)
     except SrxError as e:
         _logger.warning(
@@ -1023,6 +1325,9 @@ def spans_with_default_fallback(doc: SrxDocument, text: str, locale: str) -> lis
         if record is not None:
             record.add(fallback_key(text, locale))
         return fallback_document().segment_spans(text, locale, budget_s=0)
+    finally:
+        if left is not None and replay is None and budget_s is not None:
+            left[0] -= time.monotonic() - started
 
 
 def segment_text(text: str, locale: str) -> list[str]:

@@ -534,6 +534,11 @@ def main() -> None:
     )
     got = cboth.discover_articles()
     assert [p["id"] for p in got] == [s7], ("space + cql scope: nothing from OTHER", got)
+    # #1215: named page ids hold to BOTH too: a same-space page outside the scope CQL is dropped
+    nokb = f7.add_page("HELP", "Internal draft", "<p>private</p>", labels=["internal"])
+    got = cboth.discover_articles(article_ids=[nokb, s7])
+    assert [p["id"] for p in got] == [s7], ("space + cql scope: ids outside the CQL", got)
+    assert any(q.startswith(f"id in ({nokb},{s7}) AND (") for q in f7.cql_seen), f7.cql_seen
     # a translate run with an out-of-scope id writes nothing
     c7 = _mk_conn("Confl scope run")
     ok, msg, r = _tr(c7.id, f7, page_ids=[sec7])

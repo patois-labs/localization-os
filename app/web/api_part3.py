@@ -3,7 +3,7 @@
 Documented in: docs/architecture/surfaces-and-parity.md
 """
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlmodel import Session
 
@@ -30,6 +30,7 @@ from app.web.api_part2 import (
     _conn_gate,
     _conn_in_org,
     _conn_role_block,
+    _conn_write_ring,
     _write_role_block,
 )
 
@@ -47,7 +48,9 @@ async def _article_translate(request: Request, cid: int, translate_fn):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -58,36 +61,49 @@ async def _article_translate(request: Request, cid: int, translate_fn):
     if isinstance(arts, str):
         arts = [arts]
     # #599: a connector run calls the engine and the external system; never on the loop.
+    # #1245: recorded so the run's spend reaches the project meter.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            translate_fn,
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
             cid,
+            translate_fn,
             article_ids=arts,
             target_locales=payload.get("target_locales"),
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
 @router.post("/api/connectors/{cid}/pull")
-def api_pull(cid: int, request: Request):
+async def api_pull(cid: int, request: Request):
     ident, blocked = _conn_gate(request, cid)
     if blocked:
         return blocked
-    ok, msg, doc_id = conn_store.pull_connection(cid, actor=ident["actor"])
+    try:
+        ok, msg, doc_id = await deps.offload_long(
+            request, conn_store.pull_connection, cid, actor=ident["actor"]
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     return JSONResponse(
         {"ok": ok, "message": msg, "document_id": doc_id}, status_code=200 if ok else 400
     )
 
 
 @router.post("/api/connectors/{cid}/push")
-def api_push(cid: int, request: Request):
+async def api_push(cid: int, request: Request):
     ident, blocked = _conn_gate(request, cid)
     if blocked:
         return blocked
-    ok, msg, n = conn_store.push_connection(cid, actor=ident["actor"])
+    try:
+        ok, msg, n = await deps.offload_long(
+            request, conn_store.push_connection, cid, actor=ident["actor"]
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, "pushed": n}, status_code=200 if ok else 400)
 
 
@@ -104,7 +120,9 @@ async def api_sync(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -123,12 +141,13 @@ async def api_sync(cid: int, request: Request):
             body["existing"] = True
         return JSONResponse(body, status_code=202)
     # #599: a connector run calls the engine and the external system; never on the loop.
+    # #823: translate_now_recorded books the run's spend on a Job row (project meter).
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.translate_now, cid, actor=ident["actor"]
+        ok, msg, summary = await deps.offload_long(
+            request, jobs.translate_now_recorded, cid, actor=ident["actor"]
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -142,7 +161,9 @@ async def api_retry(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -195,7 +216,9 @@ async def api_jira_translate(cid: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -223,16 +246,18 @@ async def api_jira_translate(cid: int, request: Request):
         return blocked
     # #599: a connector run calls the engine and the external system; never on the loop.
     try:
-        ok, msg, summary = await deps.offload_blocking(
-            conn_store.jira_translate,
+        ok, msg, summary = await deps.offload_long(
+            request,
+            jobs.connector_run_recorded,
             cid,
+            conn_store.jira_translate,
             issue_keys=keys,
             jql=payload.get("jql"),
             target_locales=payload.get("target_locales"),
             actor=ident["actor"],
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg, **summary}, status_code=200 if ok else 400)
 
 
@@ -322,7 +347,7 @@ def _conn_create_gate(request: Request, predicate):
     return ident, _ident_org_id(ident), None
 
 
-def _conn_cid_gate(request: Request, cid: int, predicate):
+def _conn_cid_gate(request: Request, cid: int, predicate, *, write: bool = False):
     """Preamble for connector {cid} CRUD, RING-BEFORE-ROLE: identity (401) -> unbound-
     shared-token wall -> _conn_in_org (a foreign/missing cid is 404, indistinguishable
     from missing, BEFORE the role gate can turn it into a 403 existence oracle) -> role.
@@ -336,5 +361,6 @@ def _conn_cid_gate(request: Request, cid: int, predicate):
         deps._api_org_block(request, ident)
         or _conn_in_org(ident, cid)
         or _conn_role_block(ident, predicate)
+        or (_conn_write_ring(ident, cid) if write else None)
     )
     return ident, blocked

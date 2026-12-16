@@ -13,7 +13,9 @@ from sqlmodel import Session, select
 from app import config
 from app.db import engine
 from app.filters import adf
+from app.filters.base import InputLimitError
 from app.models import Document, Project, Segment, TransMode
+from app.services import project_budgets as _project_budgets
 from app.services import providers
 from app.services.connectors import egress_guard
 from app.services.connectors.base import (
@@ -302,8 +304,16 @@ _LABEL_PREFIX = "🌐"
 def _adf_text(node) -> str:
     """Plain text out of an ADF value — now the AST walker's `plain_text` (leaf
     text only; code content and opaque-node ids are never surfaced as prose).
-    Kept as a name so read-side callers (title previews) don't churn."""
-    return adf.plain_text(node)
+    Kept as a name so read-side callers (title previews) don't churn.
+
+    #1052: a value nested too deep to walk (InputLimitError / RecursionError) reads as
+    empty, so one hostile comment or field is skipped instead of failing the whole pull
+    or translate run."""
+    try:
+        return adf.plain_text(node)
+    except (InputLimitError, RecursionError) as exc:
+        log.warning("Jira ADF value skipped: %s", exc)
+        return ""
 
 
 def _adf_doc(text: str) -> dict:
@@ -410,7 +420,9 @@ def _jira_verifier(secret: str, body: bytes, headers: dict) -> bool:
     )
 
 
-_ISSUE_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
+# #1108: bounded like a real Jira key (a project key of at most 50 characters, an issue
+# number of at most 12 digits), so a webhook body cannot plant a 200 KB "key".
+_ISSUE_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,49}-\d{1,12}")
 
 
 # A Jira issue key is PROJECTKEY-NUMBER: an alphanumeric project key (starting
@@ -934,6 +946,7 @@ def _jira_translate_attachments(
                 continue
 
             try:
+                _project_budgets.connector_record_gate(doc_id)  # #1135
                 with Session(engine) as s:
                     for loc in todo:
                         translate.pretranslate_document(s, doc_id, loc)

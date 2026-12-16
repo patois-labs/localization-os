@@ -1550,7 +1550,8 @@ def main() -> None:
         assert secret_key not in flaky.blobs, "the successful retry must actually remove the blob"
 
         # Explicit erasures retry on scheduler ticks even without age-based retention.
-        # A replacement upload may reuse the erased row ID, but never its blob key.
+        # A replacement upload never reuses the erased row ID (SQLite AUTOINCREMENT since
+        # run 5; before that it could) and never its blob key.
         from app.services.ingest import ingest_document
 
         for enabled, days in (("0", "30"), ("1", "0")):
@@ -1565,7 +1566,8 @@ def main() -> None:
                 replacement = ingest_document(
                     s, project, "replacement.txt", b"replacement survives", "segmented"
                 )
-                assert replacement.id == old_id, "fixture must exercise SQLite ID reuse"
+                assert replacement.id != old_id, "an erased document's id is never reused"
+                replacement_id = replacement.id
                 new_key = next(k for k, v in flaky.blobs.items() if v == b"replacement survives")
                 assert new_key != old_key, "replacement must not overwrite a pending erasure"
             assert retention.tick()["blob_deletes_pending"] == 1
@@ -1576,8 +1578,8 @@ def main() -> None:
             assert old_key not in flaky.blobs
             assert flaky.get(new_key) == b"replacement survives"
             with Session(engine) as s:
-                assert s.get(Document, old_id) is not None
-                retention.delete_document(s, old_id, cascade_tm=False)
+                assert s.get(Document, replacement_id) is not None
+                retention.delete_document(s, replacement_id, cascade_tm=False)
 
         # A write that succeeds before a later ingest error must keep its cleanup key.
         # (#571: the sentence split now runs BEFORE the blob write, so the failure is

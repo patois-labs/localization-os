@@ -444,7 +444,8 @@ def check_capabilities_route(base_url: str, api_only: str, docs_key: str) -> Non
 
         r = c.get("/api/capabilities/no-such-card", headers={"X-Loc-Token": api_only})
         assert r.status_code == 404, r.status_code
-        assert r.json() == {"ok": False, "error": "Not found."}, r.json()
+        # security run 5 (#1514): the framework's unknown-route body
+        assert r.json() == {"ok": False, "error": "Not Found"}, r.json()
         print("  /api/capabilities/no-such-card: 404 without enumeration hints")
 
         r = c.get("/api/capabilities/llm")
@@ -622,18 +623,21 @@ def check_documents(pid: int, out_dir: str) -> int:
     assert plan["plan"] is True and plan["spent"] is False, plan
     assert plan["tool"] == "submit_translation" and plan["tier"] == "spend", plan
     assert plan["scope"]["locale_count"] == 2, plan["scope"]
-    assert plan["scope"]["source_lines"] == 3, plan["scope"]
+    # #1020: the plan reports the file's size only (it never reads the file). #1191: and only
+    # when the install's upload formats are cached; cold, it does not stat the file at all.
+    cold = "checked when the call runs (file type and size)"
+    assert plan["scope"]["source_bytes"] in (os.path.getsize(src), cold), plan["scope"]
     assert plan["engine"]["resolved"], "the plan did not resolve an engine"
     assert plan["budget"]["readable"] is False and plan["budget"]["note"], plan
     assert "confirm=true" in plan["next_step"], plan["next_step"]
     print(
         "  submit_translation WITHOUT confirm (through the arg model): plan only "  # noqa: UP031
-        "- engine %r, %d locales, %d source lines, and NOTHING written across %d "
+        "- engine %r, %d locales, source bytes %s, and NOTHING written across %d "
         "tables incl. spendledger + auditlog"
         % (
             plan["engine"]["resolved"],
             plan["scope"]["locale_count"],
-            plan["scope"]["source_lines"],
+            plan["scope"]["source_bytes"],
             len(before),
         )
     )
@@ -668,8 +672,13 @@ def check_documents(pid: int, out_dir: str) -> int:
     missing = validated(
         "submit_translation", {"file_path": os.path.join(out_dir, "nope.txt"), "targets": ["de-DE"]}
     )
-    assert missing["plan"] is True and missing["warnings"], missing
-    assert "would fail" in missing["warnings"][0], missing["warnings"]
+    assert missing["plan"] is True, missing
+    # #1191: with the upload formats cached the plan warns on the missing file; cold, it
+    # does not look at the file at all (no existence oracle) and defers the check.
+    if missing["scope"]["source_bytes"] == "checked when the call runs (file type and size)":
+        assert not missing["warnings"], missing["warnings"]
+    else:
+        assert "would fail" in missing["warnings"][0], missing["warnings"]
     # ...and with no project_id the plan must not claim to know where the document
     # lands: routing rules decide the destination AND can override the engine.
     assert "routing rules" in str(missing["scope"]["project"]), missing["scope"]
@@ -678,7 +687,7 @@ def check_documents(pid: int, out_dir: str) -> int:
     )
     assert "UNRESOLVED" in missing["engine"]["note"], missing["engine"]
     print(
-        "  submit_translation plan with no project: warns on the missing file and "
+        "  submit_translation plan with no project: warns on (or defers) the missing file and "
         "says the SERVER's routing rules pick the project and can override the "
         "engine - no confident inbox claim, because /api cannot preview one"
     )

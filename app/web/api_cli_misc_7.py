@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 from app.db import engine
 from app.kernel import (
     content,
+    security,
 )
 from app.web.api_cli_common import _NOT_FOUND, _gate, _int_id, _json
 from app.web.streaming import StreamingResponse
@@ -78,6 +79,12 @@ def _export_owns(ident, row) -> bool:
         return False
     if row.scope_kind == "workspace" and "admin" not in _export_scope_set(ident):
         return False  # admin AT FETCH (DX-01), not only at POST
+    if (
+        row.scope_kind == "workspace"
+        and security.auth_required()
+        and not security.is_admin((ident or {}).get("user"))
+    ):
+        return False  # #825: the admin ROLE too, so a demoted admin's key cannot fetch
     try:
         with Session(engine) as s:
             scope = dx._resolve_scope(
@@ -91,6 +98,8 @@ def _export_owns(ident, row) -> bool:
             )
     except Exception:
         return False
+    if dx.artifact_exceeds_role(scope, row):
+        return False  # #1114: built above the caller's own rank (an MCP OAuth demotion)
     return (scope.scope_kind, scope.scope_ref, dx._org_val(scope), scope.clamp) == (
         row.scope_kind,
         row.scope_ref,
@@ -191,7 +200,7 @@ def api_exports_list(request: Request):
         if org_id is not None:
             stmt = stmt.where(DataExportRun.org_id == org_id)
         rows = s.exec(stmt.order_by(DataExportRun.id.desc()).limit(100)).all()
-        runs = [_export_run_view(r) for r in rows]
+        runs = [_export_run_view(r) for r in rows if _export_owns(ident, r)]  # #1609
     return JSONResponse({"ok": True, "runs": runs})
 
 
@@ -265,6 +274,21 @@ def api_exports_artifact(run_uuid: str, request: Request):
             return JSONResponse(_NOT_FOUND, status_code=404)
         if row.status not in ("ok", "partial") or not row.artifact_key:
             return JSONResponse(_NOT_FOUND, status_code=404)  # only a COMPLETED artifact is served
+        from app.kernel import data_export as _dx
+
+        if "keys" not in _export_scope_set(ident) and _dx.artifact_holds_keys(row):
+            # #1280: the artifact holds the string-key catalogue, which a token without the
+            # keys scope may not read through any other door. #1482: judged on the rows the
+            # walk wrote (a key document or key segment), not on the counts, which a capped
+            # or partial walk leaves without the string_key entry.
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "This export holds string keys; download it with an API key "
+                    "that has the keys scope.",
+                },
+                status_code=403,
+            )
         key = row.artifact_key
         total = int(row.artifact_bytes or 0)
     from app.kernel import data_export as dx

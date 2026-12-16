@@ -282,7 +282,8 @@ def test_invites_scoped():
         assert code == 0, (pay, err)
         own = security.get_invite(pay["token"])
         assert own.created_by == "cli"
-        foreign = security.create_invite("foreign-invite@b.test", "translator", d["b_email"])
+        # #1121: an invitation is live only while its creator is an active admin (or the CLI)
+        foreign = security.create_invite("foreign-invite@b.test", "translator", d["b_admin_email"])
         scope = ["--org", str(d["org_a"])]
         code, pay, err = _cli_json([*scope, "user", "invites"])
         assert code == 0, err
@@ -349,10 +350,13 @@ def test_invite_supersede_scoped():
     d = _seed()
     _gate_on()
     try:
-        foreign = security.create_invite("same-invite@x.test", "translator", d["b_email"])
-        own = security.create_invite("same-invite@x.test", "translator", d["a_email"])
+        # #1121: an invitation is live only while its creator is an active admin (or the CLI)
+        foreign = security.create_invite("same-invite@x.test", "translator", d["b_admin_email"])
+        own = security.create_invite("same-invite@x.test", "translator", "cli", org_id=d["org_a"])
         assert security.get_invite(foreign.token) is not None, "supersede crossed orgs"
-        replacement = security.create_invite(" SAME-INVITE@x.test ", "translator", d["a_email"])
+        replacement = security.create_invite(
+            " SAME-INVITE@x.test ", "translator", "cli", org_id=d["org_a"]
+        )
         assert security.get_invite(own.token) is None
         assert security.get_invite(foreign.token) is not None
         assert security.get_invite(replacement.token) is not None
@@ -362,7 +366,7 @@ def test_invite_supersede_scoped():
                     AuditLog.action == "user.invite.supersede", AuditLog.target == own.email
                 )
             ).all()
-            assert len(events) == 1 and events[0].actor == d["a_email"]
+            assert len(events) == 1 and events[0].actor == "cli"
         # #181: an org-less invitation is now refused outright under the gate, so it can
         # supersede nothing (the stronger form of what this step used to check).
         try:

@@ -16,7 +16,11 @@ email validation, the reserved-actor check, the customer-binding invariant, and 
 stamping are inherited rather than re-implemented. Just-in-time (JIT) account creation and
 the F5 anti-takeover refusal (a federated login may never adopt an existing local-password
 account) are the two behaviours this subsystem shares with that seam, cross-referenced
-below.
+below. No provider adopts an account another provider owns either: OIDC refuses LDAP and
+SAML accounts, and since #840 the SAML and LDAP doors, which match on an email alone,
+refuse an account bound to an OIDC subject (or marked sso) and each other's accounts
+(`app/services/security.py::other_provider_owner`). A SCIM-managed account stays
+adoptable by SAML and LDAP and keeps auth_source scim.
 
 Enablement is a **host-only** decision. The SAML and SCIM enable flags are on the
 immutable-over-the-wire set, so no `/api` config route can flip the perimeter over the API
@@ -35,24 +39,26 @@ define it.
 is the fallback when unset. `app/services/settings.py::external_url` supplies OIDC
 `/auth/oidc/callback`, connector OAuth `/connectors/oauth/callback`, and SCIM `/scim/v2`
 locations, as well as invitations and the Security/Help copyable callback guidance.
-SAML has three-deep precedence: explicit `setting:saml_sp_entity_id` or
-`setting:saml_sp_acs_url`, then app_base_url, then the request base URL.
-`app/services/saml.py::_prepare` derives scheme, host and port from the configured
-base for correct Destination validation behind a TLS-terminating proxy; without
-it the historical Host/ASGI calculations are unchanged. The host includes only a
+SAML never uses the request Host (#827): the SP entityId and ACS URL are explicit
+`setting:saml_sp_entity_id` or `setting:saml_sp_acs_url`, else derived from app_base_url,
+and with neither `app/services/saml.py::_configured_base` raises a clean SamlError, so the
+SAML login, ACS and metadata routes refuse to run. `app/services/saml.py::_prepare` derives
+scheme, host and port from the configured base for correct Destination validation behind a
+TLS-terminating proxy; without app_base_url it takes them from the explicit ACS URL, whose
+path is then the ACS script name. The host includes only a
 non-default configured port; server_port always records the effective port.
 The missing-proxy-trust warning remains independent of app_base_url: proxy trust
 is still required for forwarded client identity and audit attribution.
 When app_base_url is configured, its PATH is the external prefix: script_name is
 that prefix plus `app.web.route_path.route_path(scope)` (passed into the SAML
 service by the web caller), replacing ASGI root_path. When unset,
-script_name retains security.request_path and its historical root_path behavior.
+the ACS script_name is the explicit ACS URL's path.
 A non-empty root_path with a pathless app_base_url triggers a Security-page warning:
 include the public prefix in the base if the app is externally served under it.
 Legacy invalid bases warn once per episode and fall back as if unset; repair on
 `/security` or with `config set app_base_url https://tms.example.com`.
 OneLogin's host parsing does not support IPv6 literals (bracketed or unbracketed);
-use a DNS hostname for SAML. The unset IPv6 http_host form remains unchanged.
+use a DNS hostname for SAML.
 RelayState guards and signature requirements are unchanged.
 
 ## 2. Invariants
@@ -90,14 +96,24 @@ RelayState guards and signature requirements are unchanged.
 - **SAML rejects replayed and clock-skewed assertions.** `app/services/saml.py::process_acs`
   pins a ±5-minute clock-skew window via `app/services/saml.py::_CLOCK_SKEW_SECONDS` (300s,
   set explicitly rather than trusting the library default) and burns a consumed assertion id
-  in the `app/services/saml.py::_REPLAY` cache, so a re-POSTed assertion is refused - pinned
-  by `verify_saml`.
+  through `app/services/saml.py::_remember_assertion` in the shared `sharedstate` table
+  until the assertion's latest NotOnOrAfter plus the skew (10 minutes at least), so a
+  re-POSTed assertion is refused even after a restart; an assertion with no NotOnOrAfter at
+  all is refused (#826) - pinned by `verify_saml` and `verify_shared_state`.
 - **SCIM is org-confined with no cross-org oracle.** A SCIM key resolves to its owner's
   HOME org (`app/services/scim.py::resolve_identity`); every list/get/create/update is
   confined to that org and a cross-org id is a 404, never a 403.
 - **SCIM lifecycle is soft, and never bypasses the last-admin guard.** A SCIM delete or
   `active=false` is a soft deactivation, and the last-active-admin invariant surfaces as a
-  409 - `app/services/scim.py::patch_user`.
+  409 - `app/services/scim.py::patch_user`. SCIM turns an account with a local password
+  back on only when it manages it (created by SCIM or carrying an externalId); any other
+  disabled local-password account, such as an admin a person turned off, is a 409 and an
+  administrator re-enables it (#1304, `app/services/scim.py::_apply_user_fields`). SCIM
+  cannot link an externalId to such a disabled account either, so it cannot make it look
+  managed first (#1467). A passwordless local or SCIM row that has never signed in can
+  still be adopted and turned on. This exception does not cover disabled accounts owned
+  by LDAP, OIDC or SAML (#1597). Moving a token owner to another organization revokes its
+  SCIM tokens atomically with the move (#1530); the CLI reports the count and sync warning.
 - **No federated login takes over a local-password account (F5).** Cross-ref
   `app/services/security.py::get_or_create_saml_user`,
   `app/services/security.py::get_or_create_sso_user`, and the LDAP twin
@@ -118,8 +134,8 @@ RelayState guards and signature requirements are unchanged.
   An IdP that never sends `email_verified` (Entra ID by default): every first link, including
   an existing pre-upgrade SSO account, is refused with "did not confirm this email address"
   and audited `login.sso_refused` ("email not verified by the identity provider") until an
-  admin turns the switch on (Security page, `admin oidc config --trust-unverified-email on --yes`,
-  `POST /api/admin/oidc`). Local password accounts, including the built-in admin, are not
+  admin turns the switch on (Security page or `admin oidc config --trust-unverified-email on --yes`;
+  host-only, refused over `/api` since security run 3). Local password accounts, including the built-in admin, are not
   affected, so an admin can always sign in to do that; with no password admin, the local CLI
   on the host works without signing in. Turn the switch on only when the configured issuer
   is one tenant whose addresses your administrators assign: with it on, anyone who can set

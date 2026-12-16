@@ -493,7 +493,7 @@ async def api_workflows_run_batch(wid: int, request: Request):
 # ============================================================================
 
 
-def _mock_spend_block(provider_name):
+def _mock_spend_block(provider_name, org_id=None):
     """409 when the effective provider would resolve to the keyless OFFLINE MOCK
     (the day-one trust guard; the literal 'mock' is the explicit dev escape hatch).
     Mirrors the document-translate mock-hard-fail on every REAL-engine spend path
@@ -503,7 +503,11 @@ def _mock_spend_block(provider_name):
     from app.kernel import providers
 
     eff = (str(provider_name or "").strip() or config.DEFAULT_PROVIDER or "").lower()
-    if eff != "mock" and not providers.provider_is_live(eff):
+    # #1137: another org's engine:<id> answers like a dead one (the same 409), never as live.
+    from app.kernel import engines as _engines
+
+    foreign = bool(provider_name) and _engines.ref_foreign_to_org(eff, org_id)
+    if eff != "mock" and (foreign or not providers.provider_is_live(eff)):
         return JSONResponse(
             {
                 "ok": False,
@@ -653,7 +657,7 @@ async def api_workflows_author(request: Request):
     provider = str(body.get("provider") or "").strip()
     # SPEND guard: refuse a keyless-mock authoring call before it spends (or produces
     # garbage). The explicit literal 'mock' stays the dev escape hatch.
-    mock = _mock_spend_block(provider)
+    mock = _mock_spend_block(provider, org_id)
     if mock:
         return mock
     from app.kernel import setup_author
@@ -676,7 +680,7 @@ async def api_workflows_author(request: Request):
             status = getattr(exc, "status", 400) or 400
             return JSONResponse(
                 {"ok": False, "error": str(exc)},
-                status_code=status if status in (400, 409, 502) else 400,
+                status_code=status if status in (400, 409, 429, 502) else 400,
             )
         fields = draft["fields"]
         warnings = list(draft.get("warnings") or [])

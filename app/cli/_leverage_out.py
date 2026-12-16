@@ -9,9 +9,8 @@ Documented in: docs/architecture/tm-and-glossary.md
 """
 
 import os
-import sys
 
-from app.cli._common import EXIT_USAGE, CliError
+from app.cli._common import EXIT_USAGE, CliError, write_data_stdout
 
 
 def add_flags(p) -> None:
@@ -32,7 +31,8 @@ def wants_csv(args) -> bool:
 def deliver_csv(args, emit, text: str) -> int:
     out = getattr(args, "out", "") or ""
     if not out:
-        sys.stdout.write(text)
+        # #1413: locale codes and remote text, escaped on a terminal (as the #1254 exports)
+        write_data_stdout(text, text_mode=True)
         return 0
     if os.path.exists(out) and not getattr(args, "force", False):
         raise CliError(f"destination exists: {out} (pass --force to overwrite).", EXIT_USAGE)

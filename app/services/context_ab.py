@@ -252,6 +252,10 @@ class ABError(ValueError):
     segments) — surfaced as a clean error on CLI / web / API, never a 500."""
 
 
+class ABBudgetRefused(ABError):
+    """#1170: the department or project budget is used up; nothing was sent."""
+
+
 def _has_text(source) -> bool:
     """A segment the A/B arms can translate: non-empty and not tags-only (#705 gate: a unit
     with only inline tags / one placeholder is copied on every path, so it would spend two
@@ -371,6 +375,49 @@ def run_ab(
     provider=None,
     max_segments=DEFAULT_MAX_SEGMENTS,
     org_id=None,
+    actor: str = "",
+    department: str | None = None,
+) -> ABResult:
+    """Run the context A/B under the department and project budgets (#1170): the A/B's estimated
+    tokens (estimate_ab, four calls per sampled segment) are reserved under the reservation
+    locks before any provider call, and the row is settled with the cost the ledger booked, so
+    the comparison counts on both meters. `department` None = `actor`'s own. Raises
+    ABBudgetRefused (an ABError) at either cap."""
+    from app.services import ai_optout, jobs
+
+    # refused before the reservation
+    ai_optout.refuse_for_document(session, document, "the context A/B comparison")
+    est = estimate_ab(session, document, locale, provider=provider, max_segments=max_segments)
+    try:
+        with jobs.reserved_call(
+            document.id,
+            "context_ab",
+            est_in=int(est["input_tokens"]),
+            est_out=int(est["output_tokens"]),
+            department=department,
+            actor=actor,
+            org_id=org_id,
+        ):
+            return _run_ab_unbudgeted(
+                session,
+                document,
+                locale,
+                provider=provider,
+                max_segments=max_segments,
+                org_id=org_id,
+            )
+    except jobs.LiveBudgetRefused as exc:
+        raise ABBudgetRefused(str(exc)) from exc
+
+
+def _run_ab_unbudgeted(
+    session: Session,
+    document: Document,
+    locale: str | None = None,
+    *,
+    provider=None,
+    max_segments=DEFAULT_MAX_SEGMENTS,
+    org_id=None,
 ) -> ABResult:
     """Run the context A/B measurement over `document` and return an ABResult.
 
@@ -438,7 +485,13 @@ def run_ab(
     # ref does, which is exactly the case a measurement must refuse rather than silently
     # run on the mock while the caller believes they pinned a live engine.
     try:
-        get_provider(spec.provider)
+        # #914: probe inside the document's AI scope, so the run-time engine ring
+        # (providers_hub._engine_org_refused) answers another org's engine:<id> exactly
+        # like a dead one under multi-org.
+        from app.services import ai_optout as _ring_scope
+
+        with _ring_scope.scope(document_id=document.id, project_id=project.id):
+            get_provider(spec.provider)
     except DeadEngineError as exc:
         raise ABError(
             f"provider '{spec.provider}' is not available for a measurement: {exc}"

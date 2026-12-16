@@ -190,7 +190,9 @@ def _reply(result, source):
         or scaffold.scaffold_echo(text, source)
         or is_json
         or re.match(
-            r"(?is)^(?:sorry[, .]*|i(?:'m| am) sorry[, .]*)?\s*(?:but\s+)?"
+            # #1300: "(?:\s*[,.])*", not "[, .]*": a space allowed by both the class and the
+            # "\s*" after it made "sorry" + a long run of spaces quadratic.
+            r"(?is)^(?:sorry(?:\s*[,.])*|i(?:'m| am) sorry(?:\s*[,.])*)?\s*(?:but\s+)?"
             r"(?:i (?:cannot|can't|am unable to)|as an ai)\b",
             text,
         )

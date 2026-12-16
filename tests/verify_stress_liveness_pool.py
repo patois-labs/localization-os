@@ -3860,6 +3860,7 @@ def test_round7_missing_batch_boundaries():
                     assert "Traceback" not in out + err
                 elif "mcp" in surface:
                     statuses = []
+                    launched = []
 
                     class Relay:
                         async def __aenter__(self):
@@ -3868,10 +3869,17 @@ def test_round7_missing_batch_boundaries():
                         async def __aexit__(self, *args):
                             pass
 
-                        async def request(self, method, url, statuses=statuses, **kwargs):
+                        async def request(
+                            self, method, url, statuses=statuses, launched=launched, **kwargs
+                        ):
                             response = client.request(method, url, **kwargs)
-                            if method == "GET":
+                            # Security run 2 (1e5c2f7f4): the confirmed call re-reads the
+                            # state its plan showed before it launches; only the status GETs
+                            # after the launch POST are the poll under test.
+                            if method == "GET" and launched:
                                 statuses.append(response.status_code)
+                            if method == "POST":
+                                launched.append(response.status_code)
                             if method == "POST" and response.status_code == 200:
                                 # MCP launches asynchronously now: delete between launch
                                 # and the real status GET, rather than a synchronous join.
@@ -3900,6 +3908,7 @@ def test_round7_missing_batch_boundaries():
                         # confirm with the plan_id.
                         run_args = asyncio.run(aplanned_validated(mcp, "run_workflow", run_args))
                         statuses.clear()
+                        launched.clear()
                         try:
                             result = asyncio.run(mcp.mcp.call_tool("run_workflow", run_args))
                         except ToolError as exc:

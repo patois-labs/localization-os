@@ -660,6 +660,25 @@ _gate_decision = qe_autofix.gate_decision
 _STEP_STAGED_RUN_ATTRS = ("context", "used_tm_match", "notes")
 
 
+def _guide_reader_providers(steps) -> list:
+    """The engines that read a run's style guide block: every AI step (llm_agent, lqa) by its
+    own provider, plus a QE judge override when it names a different one. The run renders the
+    block once for all of them, so style_guides.cap_for_providers picks the smallest budget.
+    Never raises; an unreadable step is skipped."""
+    out = []
+    for st in steps or []:
+        try:
+            if st.step_type not in (StepType.LLM_AGENT, StepType.LQA):
+                continue
+            out.append(_spec_for_step(st).provider)
+            if getattr(st, "qe_gate", False) and getattr(st, "qe_provider", None):
+                out.append(st.qe_provider)
+        except Exception as exc:
+            log.debug("guide reader providers: skipped a step: %s", exc)
+            continue
+    return out
+
+
 def _pending_run_attrs(run) -> dict:
     """Snapshot the run state a step has staged but not yet committed.
 
@@ -992,25 +1011,35 @@ def _run_workflow_stream_impl(
         source_locale=src,
         target_locale=locale,
     )
+    # The guide budget follows the engines that read it: the block is rendered once per run and
+    # shared by every AI step, so a workflow with any step on a local engine gets the local
+    # budget (style_guides.cap_for_providers; BODY_CAP_LOCAL).
+    _sg_cap = style_guides.cap_for_providers(_guide_reader_providers(steps))
     # MT formality (#617 item 7, ADR 0062): the register resolved for THIS document + target
     # language (document override > project > customer) joins the style-guide block, so every
     # step that renders {style_guide} (or gets it injected) and the LQA judge carry it. `_fm_record`
     # is stamped on the run below. None -> not a byte changes.
     _formality = formality.resolve_for(session, project=project, document=doc, target_locale=locale)
     _fm_record = _formality.record() if _formality is not None else None
-    _sg_sub = style_guides.style_guide_prefix(_guide, _formality)
+    _sg_sub = style_guides.style_guide_prefix(_guide, _formality, cap=_sg_cap)
     # B3: the SAME resolved guide, rendered as the raw fenced block (no trailing
     # separator) for an LQA step to feed its judge — score_text checks the translation
     # ADHERES to it. "" when no APPROVED guide resolves -> byte-identical LQA judge
     # prompt (the sacred gate). Computed once (a stable doc-level fact), reused by every
     # LQA step this run visits.
-    _sg_render = style_guides.render_style_guide(_guide, _formality)
+    _sg_render = style_guides.render_style_guide(_guide, _formality, cap=_sg_cap)
 
     from app.services import glossary_module as _gm
 
     _gnotes: list = []
     gid = _resolved_glossary_id(
-        session, steps, src, locale, getattr(project, "content_type_id", None), _gnotes
+        session,
+        steps,
+        src,
+        locale,
+        getattr(project, "content_type_id", None),
+        _gnotes,
+        project=project,
     )
     # Only the pin-resolution notes (a skipped pin) are user-facing; build_glossary_plan's
     # own notes (project-pinned / auto-attached trace) stay log-only as they always were.
@@ -1806,7 +1835,7 @@ def _run_workflow_stream_impl(
         # (inline prompt_text > bound PromptTemplate body > DEFAULT_PROMPTS). A dangling/
         # invalid binding falls back to the default with `tmpl_note` (surfaced on the
         # StepRun below) -- never a crashed run.
-        resolved = _resolve_step_template(session, step)
+        resolved = _resolve_step_template(session, step, project)
         template = resolved.text
         tmpl_note = resolved.note
         # AI Tagging 1.1: mask the inline-fidelity ⟦⟧ tokens to opaque «TAG_N» sentinels
@@ -2987,7 +3016,13 @@ def _run_workflow_stream_segmented_impl(
 
     _gnotes: list = []
     gid = _resolved_glossary_id(
-        session, steps, src, locale, getattr(project, "content_type_id", None), _gnotes
+        session,
+        steps,
+        src,
+        locale,
+        getattr(project, "content_type_id", None),
+        _gnotes,
+        project=project,
     )
     # Only the pin-resolution notes (a skipped pin) are user-facing; build_glossary_plan's
     # own notes (project-pinned / auto-attached trace) stay log-only as they always were.
@@ -3022,16 +3057,18 @@ def _run_workflow_stream_segmented_impl(
         source_locale=src,
         target_locale=locale,
     )
+    # The guide budget follows the engines that read it (see the FULL_TEXT path).
+    _sg_cap = style_guides.cap_for_providers(_guide_reader_providers(steps))
     # MT formality (#617 item 7, ADR 0062): the register resolved for THIS document + target
     # language (document override > project > customer) joins the style-guide block, so every
     # step that renders {style_guide} (or gets it injected) and the LQA judge carry it. `_fm_record`
     # is stamped on the run below. None -> not a byte changes.
     _formality = formality.resolve_for(session, project=project, document=doc, target_locale=locale)
     _fm_record = _formality.record() if _formality is not None else None
-    _sg_sub = style_guides.style_guide_prefix(_guide, _formality)
+    _sg_sub = style_guides.style_guide_prefix(_guide, _formality, cap=_sg_cap)
     # B3: the raw fenced block of the SAME resolved guide for an LQA step's adherence
     # judge (see the FULL_TEXT path). "" when nothing resolves -> byte-identical judge.
-    _sg_render = style_guides.render_style_guide(_guide, _formality)
+    _sg_render = style_guides.render_style_guide(_guide, _formality, cap=_sg_cap)
     # Terminology T3 (SPEC §9-T3 / LAW-TERM-15, residue [11]): swap the matcher for the
     # concept selector per segment ONCE PER RUN, and ONLY when some step has the renderer
     # toggle ON. `seg_concepts[j]` (with detached `_concept` metadata) is handed to each
@@ -4837,7 +4874,7 @@ def _run_workflow_stream_segmented_impl(
         # SPEC-prompt-template-runtime: resolve the effective prompt ONCE (inline > bound
         # template > default) via the SAME seam the FULL_TEXT path uses. A dangling/invalid
         # binding falls back to the default with `tmpl_note` (surfaced on the StepRun).
-        resolved = _resolve_step_template(session, step)
+        resolved = _resolve_step_template(session, step, project)
         template = resolved.text
         tmpl_note = resolved.note
         # #343: the step's literal prompt 4-grams for the output-guard instruction-echo check
@@ -8089,6 +8126,40 @@ def _rollback_quietly(session) -> None:
         log.debug("rollback after a failed commit also failed", exc_info=True)
 
 
+def _project_budget_refusal(session: Session, doc_id, created_by: str = "") -> str:
+    """#1047: the refusal message when the document's project budget has no room left for
+    one more run, else "". Call it under _RUN_CREATE_LOCK, just before the run row insert.
+    #1268: also refused when the launcher's department has used up its monthly token budget
+    (a run's step tokens count on the department meter)."""
+    doc = session.get(Document, doc_id)
+    pid = getattr(doc, "project_id", None)
+    if created_by:
+        from app.services import access, budgets
+
+        proj = session.get(Project, pid) if pid is not None else None
+        org = getattr(proj, "org_id", None) if access.multi_org_active() else None
+        dept_msg = budgets.refusal_for_actor(created_by, org_id=org)
+        if dept_msg:
+            return dept_msg
+    if pid is None:
+        return ""
+    from app.services import project_budgets
+
+    if not project_budgets.has_project_cap(pid):
+        return ""
+    # #1297: _RUN_CREATE_LOCK serializes only this process. Take the project's database
+    # reservation lock in the launch session and keep it until the caller commits the run row
+    # (every caller inserts and commits right after this), so launches on other processes
+    # count this one as in flight. The lock must open the transaction on SQLite, so the
+    # launch guards' read transaction ends first (nothing is pending at this point).
+    session.commit()
+    ok, _rem, msg = project_budgets.project_check_locked(session, pid)
+    if not ok:
+        session.rollback()  # release the reservation lock
+        return msg or project_budgets.EXHAUSTED_MESSAGE
+    return ""
+
+
 def queue_runs(
     session: Session,
     plan,
@@ -8194,6 +8265,13 @@ def queue_runs(
                             "reason": str(RunConflictError(rival_run.id, rival_wf, doc_id, locale)),
                         }
                     )
+                    continue
+                # #1047: each member is admitted only while the project budget has room,
+                # checked under the run-create lock after the members queued before it were
+                # committed (they count as in-flight spend), not once for the whole fan-out.
+                _pb_msg = _project_budget_refusal(session, doc_id, created_by)
+                if _pb_msg:
+                    failed.append({**row, "reason": _pb_msg, "code": "project_budget"})
                     continue
                 run = WorkflowRun(
                     workflow_id=wf_id,
@@ -9723,6 +9801,14 @@ def _start_run_admitted(
                 _sweep_stale_at_capacity(session, superseded, workflow_id, doc_id, locale)
             raise refusal
 
+        # #1047: the project budget again, under the run-create lock every launcher (single
+        # run, batch, keys fan-out) holds while it inserts and commits, so parallel launches
+        # each see the runs the others just committed as in-flight spend instead of all
+        # passing the unlocked eager check above.
+        _pb_msg = _project_budget_refusal(session, doc_id, created_by)
+        if _pb_msg:
+            raise ProjectBudgetExhausted(_pb_msg)
+
         run = WorkflowRun(
             workflow_id=workflow_id,
             document_id=doc_id,
@@ -9867,7 +9953,11 @@ def resume_run_async(
             # structured segment text whose internal line endings must stay untouched.
             edited_text = _normalize_resume_text(edited_text)
             try:
-                view = paused_review(session, run_id)
+                # Security (#917): a vendor RETURN resume carries the
+                # vendor's text, not an operator edit. Never capture it as a human RESUME_EDIT
+                # (it would be recorded as the admin's own edit).
+                _is_vendor = (run.context or {}).get("_resume_kind") == "vendor"
+                view = None if _is_vendor else paused_review(session, run_id)
                 if view is not None:
                     parts = edited_text.split(SEG_JOINER)
                     if len(parts) == view["segment_count"]:

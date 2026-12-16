@@ -29,6 +29,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
 from urllib.parse import unquote_plus, urlencode, urlparse
 
@@ -48,6 +49,36 @@ _discovery_cache: dict[str, dict] = {}
 
 # session keys used during the round-trip (single-use, cleared in complete_login)
 _SESSION_KEYS = ("oidc_state", "oidc_nonce", "oidc_verifier", "oidc_next")
+
+#: Security run 4 (#1324): the error codes an authorization server may put in ?error= on a
+#: redirect back (RFC 6749 section 4.1.2.1 and OpenID Connect Core 3.1.2.6). The OIDC and
+#: connector OAuth callbacks name only these; anyone can send a link to a callback, so any
+#: other value (a snake_case sentence included) is never shown as the provider's words.
+OAUTH_ERROR_CODES = frozenset(
+    {
+        "access_denied",
+        "invalid_request",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "interaction_required",
+        "login_required",
+        "consent_required",
+        "account_selection_required",
+        "invalid_request_uri",
+        "invalid_request_object",
+        "request_not_supported",
+        "request_uri_not_supported",
+        "registration_not_supported",
+    }
+)
+
+
+def oauth_error_code(value: str) -> str | None:
+    """The standard OAuth / OIDC error code in a callback's ?error=, else None."""
+    return value if value in OAUTH_ERROR_CODES else None
 
 
 def set_default_transport(transport: httpx.BaseTransport | None) -> None:
@@ -170,7 +201,17 @@ def _b64url(data: bytes) -> str:
 #: srx_msg, engine_warning, ...). ONE definition: app/web/page_guard.py filters and records
 #: exactly these, and _sanitize_next strips them from every post-sign-in target.
 MESSAGE_PARAMS = frozenset(
-    {"err", "error", "msg", "notice", "locale_removed", "jpv", "gl_degraded"}
+    {
+        "err",
+        "error",
+        "msg",
+        "notice",
+        "locale_removed",
+        "jpv",
+        "gl_degraded",
+        "gl_dialect",
+        "gl_why",
+    }
 )
 MESSAGE_PARAM_SUFFIXES = ("_error", "_msg", "_notice", "_warning", "_warn")
 
@@ -178,6 +219,30 @@ MESSAGE_PARAM_SUFFIXES = ("_error", "_msg", "_notice", "_warning", "_warn")
 def is_message_param(name: str) -> bool:
     """True for a query parameter whose value a page renders as a message."""
     return name in MESSAGE_PARAMS or name.endswith(MESSAGE_PARAM_SUFFIXES)
+
+
+#: Per-PAGE message parameters (security review 2026-10 web-02, the rest of #270). These
+#: names are plain flags or filters on other pages (?saved=1, /projects/{id}/keys?deleted=1),
+#: but on these pages the value itself is printed in a success banner, so free text there
+#: must be server-recorded exactly like ?err= / ?msg=. Every one is written by a POST
+#: redirect (recorded automatically), so nothing on the wire changes. They live here, beside
+#: is_message_param, so the post-sign-in `next` sanitizer (#1105) and the web page guard
+#: share one definition without a core -> shell import.
+PAGE_MESSAGE_PARAMS = {
+    "/users": frozenset({"invited", "revoked", "deleted", "erased"}),
+    "/settings/enterprise": frozenset({"saved"}),
+}
+#: The same, for pages whose path carries an id. Gate i430: /projects/{id}/keys prints its
+#: ?ok= flash verbatim in a green banner (keys_common._back writes it after every key-grid
+#: POST, so it is always recorded).
+PAGE_MESSAGE_PATTERNS = ((re.compile(r"/projects/[^/]+/keys"), frozenset({"ok"})),)
+
+
+def is_page_message(path: str, name: str) -> bool:
+    """is_message_param plus the names that carry a message on ``path`` only."""
+    if is_message_param(name) or name in PAGE_MESSAGE_PARAMS.get(path, ()):
+        return True
+    return any(name in names and rx.fullmatch(path) for rx, names in PAGE_MESSAGE_PATTERNS)
 
 
 def is_unsafe_local_target(nxt: str) -> bool:
@@ -203,7 +268,8 @@ def _sanitize_next(nxt: str) -> str:
     also gives '/' (see is_unsafe_local_target).
 
     Security review 2026-09 (gate fix-auth-easy round 1, MEDIUM-1): every message
-    parameter (is_message_param) is removed from the target's query. A sign-in, the
+    parameter (is_message_param, plus the target page's own message names) is removed from
+    the target's query. A sign-in, the
     two-step code, SAML RelayState, the password change and the expired-session return all
     redirect to this value after a real, CSRF-checked POST, so a message in it would read
     as the product's own words (a link to the real sign-in page carrying
@@ -215,10 +281,12 @@ def _sanitize_next(nxt: str) -> str:
     if not sep:
         return nxt
     query, hsep, frag = rest.partition("#")
+    # #1105: also the names that carry a message on THIS page only (/projects/{id}/keys?ok=),
+    # which page_guard records as server-written on a POST redirect just like ?err=.
     kept = [
         seg
         for seg in query.split("&")
-        if seg and not is_message_param(unquote_plus(seg.split("=", 1)[0]))
+        if seg and not is_page_message(path, unquote_plus(seg.split("=", 1)[0]))
     ]
     return path + ("?" + "&".join(kept) if kept else "") + ("#" + frag if hsep else "")
 

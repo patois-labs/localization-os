@@ -23,7 +23,18 @@ _FENCE_TRUNC_BLOCK_RE = re.compile(
 )
 
 
-_FENCE_TAG_RE = re.compile(r"<\s*/?\s*(" + _FENCE_NAMES + r")\b[^>]*>", re.IGNORECASE)
+_FENCE_TAG_RE = re.compile(r"<\s*(?:/\s*)?(" + _FENCE_NAMES + r")\b[^>]*>", re.IGNORECASE)
+
+
+# The three patterns above state WHAT is stripped; refusal_part2 applies them with a
+# linear scanner built from the prefix patterns below, because run as regexes they
+# backtrack quadratically to cubically on crafted output (#857).
+# `<\s*(?:/\s*)?` and never `<\s*/?\s*`: two adjacent `\s*` are quadratic on a whitespace
+# run after `<`.
+_FENCE_OPEN_PREFIX_RE = re.compile(r"<\s*(" + _FENCE_NAMES + r")\b", re.IGNORECASE)
+_FENCE_ANY_PREFIX_RE = re.compile(r"<\s*(?:/\s*)?(" + _FENCE_NAMES + r")\b", re.IGNORECASE)
+_FENCE_CLOSE_PREFIX_RE = re.compile(r"<\s*/\s*(" + _FENCE_NAMES + r")\b", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"<\s*/\s*(" + _FENCE_NAMES + r")\s*>", re.IGNORECASE)
 
 
 _FENCE_TRUNC_RE = re.compile(r"<\s*/?\s*([a-z_]{8,40})[^>\n]{0,200}$", re.IGNORECASE)
@@ -32,7 +43,7 @@ _FENCE_TRUNC_RE = re.compile(r"<\s*/?\s*([a-z_]{8,40})[^>\n]{0,200}$", re.IGNORE
 _TRUNC_TAIL_CAP = 300
 
 
-_SRC_FENCE_RE = re.compile(r"<\s*/?\s*(" + _FENCE_NAMES + r")(?![a-z0-9_])", re.IGNORECASE)
+_SRC_FENCE_RE = re.compile(r"<\s*(?:/\s*)?(" + _FENCE_NAMES + r")(?![a-z0-9_])", re.IGNORECASE)
 
 
 _BLANK_RUN_RE = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")

@@ -226,7 +226,8 @@ doc-truth guard fails if a doc exists that either index omits.
 [quality-lqa-evaluations](docs/architecture/quality-lqa-evaluations.md) ·
 [connectors](docs/architecture/connectors.md) ·
 [project-automation](docs/architecture/project-automation.md) ·
-[surfaces-and-parity](docs/architecture/surfaces-and-parity.md).
+[surfaces-and-parity](docs/architecture/surfaces-and-parity.md) ·
+[tools](docs/architecture/tools.md).
 
 **Extended product domains (the set that closed the coverage ratchet):**
 [terminology](docs/architecture/terminology.md) ·

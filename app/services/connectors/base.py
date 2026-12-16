@@ -16,7 +16,10 @@ Documented in: docs/architecture/connectors.md
 
 from __future__ import annotations
 
+import codecs
 import hashlib
+import json
+import re
 import time
 import zlib
 from abc import ABC, abstractmethod
@@ -49,6 +52,14 @@ MAX_SLEEP = 60.0  # cap any single backoff/Retry-After wait
 MAX_TOTAL_SLEEP = 120.0  # at most two 60 s waits per request
 RESPONSE_MAX_BYTES = 32 * 1024 * 1024
 UNSAVED_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
+# #1214: a JSON body small in bytes can still parse into a huge object graph (32 KB of gzip
+# -> 11M empty objects -> about 0.8 GiB). Every container and element costs ~60-70 bytes once
+# parsed, so the structural tokens ({, [ and ,) of a JSON body are capped before r.json().
+RESPONSE_MAX_JSON_TOKENS = 1_000_000
+# #1375: what json.loads skips before the first value (a UTF-8/16 BOM, JSON whitespace, and
+# the NUL bytes of a UTF-16/32 body), however long the run: a 64-byte head check missed a
+# body padded with whitespace or a BOM. Anchored, one character class: linear.
+_JSON_LEAD = re.compile(rb"(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff)?[\x00 \t\r\n]*")
 RESPONSE_DEADLINE_S = 30.0  # one I/O budget across retries, excluding sleep
 
 # Injectable so tests run instantly (patch base._sleep) and so a mocked transport
@@ -183,7 +194,34 @@ def _read_response(resp, remaining, max_bytes=None):
     except zlib.error as exc:
         raise ConnectorError("Connector response has invalid compressed content.") from exc
     remaining()
-    resp._content = b"".join(chunks)
+    body = b"".join(chunks)
+    ctype = resp.headers.get("content-type", "").lower()
+    # #1531: count the representation each consumer parses. r.json() is json.loads(bytes),
+    # which picks UTF-8/16/32 from the first 4 bytes (BOM or NUL pattern); SSE replies are
+    # read through r.text, which honours the header charset. A UTF-8 body is counted on its
+    # raw bytes as before, so binary downloads are not decoded just to be counted.
+    sse = "event-stream" in ctype
+    enc = json.detect_encoding(body[:4])
+    if enc in ("utf-8", "utf-8-sig"):
+        lead = _JSON_LEAD.match(body).end()
+        if "json" in ctype or sse or body[lead : lead + 1] in (b"{", b"["):
+            tokens = body.count(b"{") + body.count(b"[") + body.count(b",")
+            if tokens > RESPONSE_MAX_JSON_TOKENS:
+                raise ResponseTooLarge("Connector response is too large. Try a smaller request.")
+    else:
+        text = body.decode(enc, errors="replace")
+        if "json" in ctype or text.lstrip("\ufeff \t\r\n").startswith(("{", "[")):
+            check_json_tokens(text)
+    sse_enc = resp.encoding or "utf-8"
+    if sse and codecs.lookup(sse_enc).name != "utf-8":
+        check_json_tokens(body.decode(sse_enc, errors="replace"))
+    resp._content = body
+
+
+def check_json_tokens(text: str) -> None:
+    """Bound structural allocation before JSON parsing, including JSON inside tool text."""
+    if sum(text.count(ch) for ch in ("{", "[", ",")) > RESPONSE_MAX_JSON_TOKENS:
+        raise ResponseTooLarge("Connector response is too large. Try a smaller request.")
 
 
 def to_int(v, default):
@@ -192,6 +230,34 @@ def to_int(v, default):
         return int(str(v).strip())
     except Exception:
         return default
+
+
+def flag_on_by_default(v) -> bool:
+    """A default-on config flag (include_subfolders): blank or unset is on, and anything but
+    0/false/no/off is on. The connectors and the narrow-only scope check
+    (project_automation._widens, #1390) read the flag through this one parser."""
+    return str(v or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+class _EmailShape:
+    """The field auto-selection email test (contentful, sanity, drupal, hubspot, strapi): the
+    shape of the old r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$" in linear time (#1377). That pattern
+    backtracked quadratically on a CMS value like 'a@' + '.' * n + '@'. A value longer than
+    any real address (320) is not email-shaped."""
+
+    _SHAPE = re.compile(r"[^@\s]+@([^@\s]+)")  # disjoint classes around '@': linear
+
+    def match(self, value):
+        v = str(value or "")
+        if v.endswith("\n"):  # '$' in the old pattern also matched before a final newline
+            v = v[:-1]
+        if len(v) > 320:
+            return None
+        m = self._SHAPE.fullmatch(v)
+        return m if m and "." in m.group(1)[1:-1] else None
+
+
+EMAIL_SHAPE = _EmailShape()
 
 
 def fetch_cap(requested=None, default: int | None = None) -> int:
@@ -316,6 +382,7 @@ class PulledItem:
     field: str
     text: str
     title: str = ""
+    source_text: str = ""  # #1573: source allowance for output guards on generic push
 
 
 class ConnectorError(Exception):
@@ -585,6 +652,10 @@ class Connector(ABC):
                 # A non-idempotent write may have committed before the transport
                 # error surfaced — never resend it; re-raise so it fails once.
                 if not idempotent:
+                    raise
+                # #1269: an unresolvable name is terminal, like a blocked one (no backoff,
+                # so the two take the same time)
+                if egress.resolve_failed(e):
                     raise
                 last_exc = e
                 if attempt < RETRY_MAX - 1:

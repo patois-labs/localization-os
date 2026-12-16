@@ -221,7 +221,10 @@ def test_apikey_multi_org_without_a_pinned_org_is_refused(env, monkeypatch):
 def test_apikey_multi_org_pinned_org_must_match(env, monkeypatch):
     monkeypatch.setenv("VSTUDIO_ORG_ID", "2")
     settings.reload()
-    _c, r = _key_login(monkeypatch, {"ok": True, "role": "admin", "multi_org": True, "org_id": 2})
+    _c, r = _key_login(
+        monkeypatch,
+        {"ok": True, "role": "admin", "multi_org": True, "org_id": 2, "sees_all_projects": True},
+    )
     assert r.status_code == 303
     _c, r = _key_login(monkeypatch, {"ok": True, "role": "admin", "multi_org": True, "org_id": 9})
     assert r.status_code == 403

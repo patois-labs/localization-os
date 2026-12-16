@@ -1025,6 +1025,11 @@ def test_scheduler_tick_polls_only_opted_in_vendors():
     try:
         scheduler.tick()
     finally:
+        # #1602: network sweeps now run off-thread. Keep the mock installed until
+        # both bounded workers finish, then inspect the admitted return.
+        for lock in scheduler._VENDOR_SWEEP_LOCKS.values():
+            assert lock.acquire(timeout=20), "vendor sweep did not finish"
+            lock.release()
         vendor_dispatch.set_test_transport(None)
     with Session(engine) as s:
         assert s.get(VendorDispatch, opted_leg).status == VendorDispatchStatus.RETURNED, (
@@ -1713,9 +1718,46 @@ def test_exactly_once_completing_return_is_a_guarded_compare_and_set():
     assert resumes == [run_id], (
         "F-HIGH: the run was resumed %d time(s) by concurrent returns" % len(resumes)  # noqa: UP031
     )
+    # Part C (security, #983): a PARTIAL return prepared from a leg
+    # read before a concurrent COMPLETING return committed must be DROPPED, leaving the
+    # RETURNED leg's ledger, actual cost and segments as the completing return left them.
+    env = _seed()
+    run_id, leg_id, claim = _dispatch(env)
+    ids = _seg_ids(env["doc_id"])
+    s1, s2 = Session(engine), Session(engine)
+    err = None
+    try:
+        leg1 = vendor_return.leg_for_claim(s1, claim)
+        leg2 = vendor_return.leg_for_claim(s2, claim)
+        s1.get(WorkflowRun, run_id)
+        s2.get(WorkflowRun, run_id)
+        full = _payload(ids, GOOD, claim=claim)
+        full["actual_cost_usd"] = 500
+        out1 = vendor_return.admit_return(s1, leg1, full, transport="webhook", resume="none")
+        before = _targets(env["doc_id"])
+        part = _payload(ids[:1], ["late partial text"], claim=claim)
+        part["actual_cost_usd"] = 1
+        try:
+            vendor_return.admit_return(s2, leg2, part, transport="webhook", resume="none")
+        except Exception as exc:
+            err = exc
+    finally:
+        s1.close()
+        s2.close()
+    assert out1["complete"] is True
+    assert isinstance(err, vendor_return.ReturnStateError), (
+        "#983: a stale PARTIAL return was admitted over a RETURNED leg",
+        err,
+    )
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        assert leg.status == VendorDispatchStatus.RETURNED
+        assert vendor_return.outstanding_ids(leg) == [], vendor_return.outstanding_ids(leg)
+        assert float(leg.actual_cost_usd) == 500.0, leg.actual_cost_usd
+    assert _targets(env["doc_id"]) == before, "the stale partial rewrote a segment"
     print(
         "  [F-HIGH] exactly-once: a concurrent duplicate completing return is DROPPED, "
-        "one resume: OK"
+        "one resume; a stale partial after completion is DROPPED (#983): OK"
     )
 
 

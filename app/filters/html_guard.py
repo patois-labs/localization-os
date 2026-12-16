@@ -247,15 +247,29 @@ def _read_tag(text: str, p: int, view: BrowserView | None):
             attrs.append((aname, value))
 
 
-def _comment_end(text: str, p: int) -> int:
-    """`p` just after `<!--`: index after the comment as HTML5 ends it."""
+def _comment_end(text: str, p: int, memo: dict | None = None) -> int:
+    """`p` just after `<!--`: index after the comment as HTML5 ends it. `memo` (one dict per
+    scan of `text`, positions only grow) keeps each terminator's last search: #866, a page
+    with many comments and no `--!>` (or no `-->`) searched to the end of the file for every
+    comment."""
     n = len(text)
     if text.startswith(">", p):
         return p + 1  # <!--> abrupt closing
     if text.startswith("->", p):
         return p + 2  # <!---> abrupt closing
-    a = text.find("-->", p)
-    b = text.find("--!>", p)
+    memo = {} if memo is None else memo
+
+    def first(term: str) -> int:
+        # the first `term` at or after a position <= p is also the first at or after p,
+        # when it is not before p; "none after it" stays true for any later p
+        hit = memo.get(term)
+        if hit is None or hit[0] > p or (hit[1] != -1 and hit[1] < p):
+            hit = (p, text.find(term, p))
+            memo[term] = hit
+        return hit[1]
+
+    a = first("-->")
+    b = first("--!>")
     ends = [x + 3 for x in (a,) if x != -1] + [x + 4 for x in (b,) if x != -1]
     return min(ends) if ends else n
 
@@ -275,15 +289,47 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
     stack: list[list] = []  # [name, ns, ip_kind, body_start or -1]
     select_open = False
     i = 0
+    comment_memo: dict = {}  # #866
+
+    # #1036: where each name sits on the stack, so an end tag finds its element (or learns
+    # there is none) without walking the whole stack: '<b>' * k + '</i>' * k was quadratic.
+    named: dict[str, list[int]] = {}  # name -> stack indices, any namespace
+    html_named: dict[str, list[int]] = {}  # name -> stack indices of HTML elements
+    html_at: list[int] = []  # stack indices of HTML elements
+    barriers: list[int] = []  # stack indices of integration points
+    # #1202: open foreign script/style elements. A nested one's body lies inside its open
+    # ancestor's body, which is recorded and compared whole, so only the outermost is kept;
+    # a slice per nesting level was quadratic memory ('<svg>' + '<script>' * k).
+    open_bodies = [0]
+
+    def push(entry: list) -> None:
+        k = len(stack)
+        stack.append(entry)
+        if entry[3] >= 0:
+            open_bodies[0] += 1
+        named.setdefault(entry[0], []).append(k)
+        if entry[1] == "html":
+            html_named.setdefault(entry[0], []).append(k)
+            html_at.append(k)
+        if entry[2] != _IP_NONE:
+            barriers.append(k)
 
     def foreign_top() -> bool:
         return bool(stack) and stack[-1][1] != "html"
 
     def pop_to(idx: int, at: int) -> None:
         while len(stack) > idx:
-            name, _ns, _ip, body = stack.pop()
+            name, ns, ip, body = stack.pop()
+            named[name].pop()
+            if ns == "html":
+                html_named[name].pop()
+                html_at.pop()
+            if ip != _IP_NONE:
+                barriers.pop()
             if body >= 0:
-                view.bodies.append((name, body, text[body:at]))
+                open_bodies[0] -= 1
+                if not open_bodies[0]:
+                    view.bodies.append((name, body, text[body:at]))
 
     def html_mode_for_start(name: str, attrs) -> bool:
         if not stack:
@@ -310,12 +356,11 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
         nonlocal select_open
         if name == "select":
             select_open = False
-        for k in range(len(stack) - 1, -1, -1):
-            if stack[k][1] == "html" and stack[k][0] == name:
-                pop_to(k, at)
-                return
-            if stack[k][2] != _IP_NONE:
-                return  # a special (integration point) element stops the search
+        # The nearest HTML element of that name, unless a special (integration point)
+        # element sits above it: that stops the search. Integration points are never HTML.
+        found = html_named.get(name)
+        if found and found[-1] > (barriers[-1] if barriers else -1):
+            pop_to(found[-1], at)
 
     while i < n:
         lt = text.find("<", i)
@@ -327,7 +372,7 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
         c = text[i + 1]
         if c == "!":
             if text.startswith("--", i + 2):
-                i = _comment_end(text, i + 4)
+                i = _comment_end(text, i + 4, comment_memo)
             elif text[i + 2 : i + 9].lower() == "doctype":
                 e = text.find(">", i + 9)
                 i = n if e == -1 else e + 1
@@ -362,17 +407,14 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
                     pop_foreign(i)
                     html_end(name, i)
                 else:  # "in foreign content", any other end tag
-                    k = len(stack) - 1
-                    while True:
-                        if stack[k][0] == name:
-                            pop_to(k, i)
-                            break
-                        k -= 1
-                        if k < 0:
-                            break
-                        if stack[k][1] == "html":
-                            html_end(name, i)
-                            break
+                    # The nearest element of that name above the nearest HTML element (every
+                    # entry above it is foreign), else the HTML rules from that element down.
+                    top_html = html_at[-1] if html_at else -1
+                    found = named.get(name)
+                    if found and found[-1] > top_html:
+                        pop_to(found[-1], i)
+                    elif top_html >= 0:
+                        html_end(name, i)
             else:
                 html_end(name, i)
             i = end
@@ -405,16 +447,15 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
                 view.starts.append(StartTag(name, ns, start, end, attrs))
                 if not sc:
                     body = end if name in ("script", "style") else -1
-                    stack.append([name, ns, ip, body])
+                    push([name, ns, ip, body])
                 break
             # HTML insertion modes
             if legacy_select and select_open and name not in _SELECT_KEEP:
                 if name in _SELECT_CLOSE:
                     select_open = False
-                    for k in range(len(stack) - 1, -1, -1):
-                        if stack[k][0] == "select" and stack[k][1] == "html":
-                            pop_to(k, start)
-                            break
+                    found = html_named.get("select")
+                    if found:
+                        pop_to(found[-1], start)
                     if name == "select":
                         break
                 else:
@@ -422,7 +463,7 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
             if name in ("svg", "math"):
                 view.starts.append(StartTag(name, name, start, end, attrs))
                 if not sc:
-                    stack.append([name, name, _IP_NONE, -1])
+                    push([name, name, _IP_NONE, -1])
                 break
             if name == "image":
                 name = "img"
@@ -446,7 +487,7 @@ def browser_view(text: str, *, scripting: bool = True, legacy_select: bool = Fal
             elif name == "plaintext":
                 i = n
             elif name not in _VOID:
-                stack.append([name, "html", _IP_NONE, -1])
+                push([name, "html", _IP_NONE, -1])
             break
     pop_to(0, n)
     return view
@@ -549,23 +590,31 @@ def meta_text_style(attrs) -> str | None:
     )
 
 
-def _free(tag_name: str, attr: str, attrs, extra: frozenset) -> bool:
+def _meta_content_free(tag_name: str, attrs) -> bool:
+    """True when the `content` of this element is a translated value: a <meta> naming
+    Content-Language, or one whose content is page text (#733). Worked out once per
+    element (#1362: once per attribute was quadratic in a tag's attributes)."""
+    if tag_name != "meta":
+        return False
+    equiv = next((v for a, v in attrs if a == "http-equiv"), None) or ""
+    if equiv.strip().lower() == "content-language":
+        return True
+    return meta_text_style(attrs) is not None
+
+
+def _free(tag_name: str, attr: str, extra: frozenset, meta_free: bool) -> bool:
     if attr in _FREE_ATTRS or (tag_name, attr) in extra:
         return True
-    if tag_name == "meta" and attr == "content":
-        equiv = next((v for a, v in attrs if a == "http-equiv"), None) or ""
-        if equiv.strip().lower() == "content-language":
-            return True
-        return meta_text_style(attrs) is not None  # #733
-    return False
+    return meta_free and attr == "content"
 
 
 def _signature(st: StartTag, extra: frozenset):
+    meta_free = _meta_content_free(st.name, st.attrs)
     return (
         st.ns,
         st.name,
         tuple(
-            sorted((a, "\0free" if _free(st.name, a, st.attrs, extra) else v) for a, v in st.attrs)
+            sorted((a, "\0free" if _free(st.name, a, extra, meta_free) else v) for a, v in st.attrs)
         ),
     )
 
@@ -617,12 +666,15 @@ def _xml_view(text: str, extra: frozenset):
     from app.filters.xml_guard import check_tag_budget
 
     check_tag_budget(text, what="This file")  # #792 gate: before lxml, fail closed
+    # #1362: parse the text as the UTF-8 it is encoded to here, whatever its XML
+    # declaration says: a declared UTF-7 showed lxml markup the budget never counted.
     parser = etree.XMLParser(
         resolve_entities="internal",
         no_network=True,
         load_dtd=False,
         huge_tree=False,
         recover=False,
+        encoding="utf-8",
     )
     try:
         root = etree.fromstring(text.encode("utf-8"), parser)
@@ -635,11 +687,12 @@ def _xml_view(text: str, extra: frozenset):
         local = etree.QName(el).localname.lower()
         attrs = [(etree.QName(k).localname.lower(), v) for k, v in el.attrib.items()]
         names = list(el.attrib)
+        meta_free = _meta_content_free(local, attrs)
         sig = (
             el.tag,
             tuple(
                 sorted(
-                    (k, "\0free" if _free(local, a, attrs, extra) else v)
+                    (k, "\0free" if _free(local, a, extra, meta_free) else v)
                     for k, (a, v) in zip(names, attrs, strict=True)
                 )
             ),

@@ -176,6 +176,7 @@ class FakeConfluence:
             atoms.append(mt.group(0))
             return f"__A{len(atoms) - 1}__"
 
+        expr = re.sub(r"\bid\s+in\s*\([\d,\s]*\)", atom, expr)
         expr = re.sub(r"(space|label|title|type)\s*(=|~)\s*(\"[^\"]*\"|'[^']*'|\w+)", atom, expr)
         expr = re.sub(r"\bAND\b", " and ", expr, flags=re.I)
         expr = re.sub(r"\bOR\b", " or ", expr, flags=re.I)
@@ -183,6 +184,9 @@ class FakeConfluence:
         def ev(p):
             res = []
             for a in atoms:
+                if a.startswith("id"):
+                    res.append(p["id"] in re.findall(r"\d+", a))
+                    continue
                 k, _op, v = re.match(r"(\w+)\s*(=|~)\s*(.*)", a).groups()
                 v = v.strip("\"'")
                 if k == "type":

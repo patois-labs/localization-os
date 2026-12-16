@@ -211,6 +211,9 @@ restrict direct access. `verify_ingress_boundary` owns the regressions.
   from a `trusted_proxy_ips` peer. Doors: Security page (Access control), `config set`,
   /api config, MCP `manage_install set_config` (#411). The synthetic reauthentication
   account bucket enforces each account's budget without aggregating unrelated accounts.
+  The same per-account budget is also counted in the shared `sharedstate` store
+  (`reauth:<user id>`, a fixed 15-minute window), so several web processes or a restart
+  do not multiply or reset it (#1140).
   Rotating names cannot buy unbounded work (#384). The sign-in form refuses
   a typed name longer than 254 characters (EMAIL_MAX_LEN) with the ordinary
   invalid-credentials answer, before any lookup, reservation or verifier touches it
@@ -224,7 +227,10 @@ restrict direct access. `verify_ingress_boundary` owns the regressions.
   creation is capped at 100 per source address per day and 10,000 global admissions
   per day. Over-quota unknown names still run ordinary password verification and
   receive the identical failed-sign-in status/body and Argon2 work as a wrong password
-  for a real account (apart from echoed name and CSRF token), without creating a row.
+  for a real account (apart from echoed name and CSRF token), without creating a row
+  of their own: they count and lock in one of 65,536 shared hashed overflow rows, so
+  20 failures lock an over-quota unknown name exactly like a real account (#957; a
+  hash collision can only lock too much) while the table stays bounded.
   Local users and directory-resolved canonical identities always receive a row,
   regardless of creation quotas. LDAP aliases reserve the canonical budget before bind.
   The scheduler purges expired probe rows and admission buckets. Real accounts retain escalation.
@@ -261,6 +267,22 @@ restrict direct access. `verify_ingress_boundary` owns the regressions.
   when there is one); the sign-in wall in
   `app/main.py` then sends every page to `/auth/password-change` until
   `app/web/auth.py::password_change_post` succeeds (or the person signs out).
+- **Seeded default passwords only work on a plain local install (#828).** The local dev seed
+  creates admin, linguist and user1 with their own names as passwords and a forced change.
+  `app/services/security_client_ip_one_authority_.py::authenticate` refuses such an
+  unchanged default, with the ordinary invalid-credentials answer, whenever
+  `app/services/security_client_ip_one_authority_.py::default_logins_allowed` is false: a
+  declared server or embedded install, a non-loopback HOST, or a set
+  `security_allowed_hosts` or `app_base_url`. Otherwise the first caller to reach the sign-in
+  page would choose the new password. The operator sets one on the host with
+  `python -m app.cli user reset-password <name>`.
+- **A local install answers loopback peers only (#873).** Local posture comes from the HOST
+  env var, not the socket the ASGI server bound, so a bare `uvicorn --host 0.0.0.0` with HOST
+  unset still looks local and seeds the default accounts. `app/main.py::HostBoundaryMiddleware`
+  therefore refuses (400) any request whose socket peer is a non-loopback address while
+  `config.local_host_pin()` holds, whatever Host it sends, and logs once how to serve remotely
+  (HOST set to the bound address plus LOC_TMS_SERVER=1). `scripts/qa_server.py` (test mode,
+  wall off) pins Host to the loopback names through LOC_TMS_SECURITY_ALLOWED_HOSTS (#925).
 - **No session exists before the second factor (TOTP).** Every
   password door (the sign-in form for local and LDAP accounts, and the setup wizard) ends in
   `app/web/auth_mfa.py::finish_password_step`. When two-step sign-in is on for the account,
@@ -639,5 +661,8 @@ never ask for it.
 - **Trust-host-auth trusts the host boundary.** Its source secret is configured through the
   `LOC_TMS_TRUST_HEADER_SECRET` environment variable (or the plural
   `LOC_TMS_TRUST_HEADER_SECRETS` rotation accept-list, which takes precedence) - *not* a
-  settings key; when unset, the door trusts any peer that reaches the port and only a boot
-  warning marks it, so the network perimeter is load-bearing there.
+  settings key; when unset, the door trusts any peer that reaches the port with a Host of
+  localhost, a loopback address or a `security_allowed_hosts` name and no browser headers (a
+  DNS-rebinding page sends its own name, #1071; another IP literal is not trusted, because
+  the install's own connector egress can reach its private address, #1479), and only a boot warning marks it, so the
+  network perimeter is load-bearing there.

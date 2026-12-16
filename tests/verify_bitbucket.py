@@ -980,7 +980,11 @@ def _more(cap) -> None:
     ]
     n0 = len(fake.log)
     for extra in bad_cfgs:
-        cx = _conn("bad", dict({"target_locales": "fr-FR"}, **extra))
+        try:
+            cx = _conn("bad", dict({"target_locales": "fr-FR"}, **extra))
+        except Exception as exc:  # #1413: a non-language source_locale is refused when saved
+            assert "language codes" in str(exc) and "source_locale" in extra, (extra, exc)
+            continue
         ok, msg, res = _run(cx, fake)
         assert not ok and len(fake.log) == n0, ("hostile config reached the wire", extra, msg)
     # there is no URL field: a base_url smuggled into the config goes nowhere
@@ -1321,6 +1325,13 @@ def _review(cap) -> None:
 
     # ---- (28) workflow_id: the workflow path replaces the direct pretranslate and reports
     fake = FakeBitbucket(_repo_files())
+    # The run refuses a missing workflow id (#903), so the stub id names a real row.
+    from app.models import Workflow
+
+    with Session(engine) as s:
+        if s.get(Workflow, 42) is None:
+            s.add(Workflow(id=42, name="wf-42"))
+            s.commit()
     c = _conn("wf", {"target_locales": "fr-FR", "workflow_id": "42"})
     real_launch = keys_svc.launch_translation
     real_pre = translate.pretranslate_document

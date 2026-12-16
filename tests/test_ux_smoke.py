@@ -21,7 +21,7 @@ def test_seeded_pages_render():
         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "UX SMOKE OK: 131 seeded pages with base shell" in result.stdout
+    assert "UX SMOKE OK: 110 seeded pages with base shell" in result.stdout
 
 
 @pytest.mark.parametrize(

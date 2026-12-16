@@ -69,7 +69,9 @@ class XmlFilterError(ValueError):
 # --- decode + hardened parse --------------------------------------------------------------
 
 _XML_DECL_ENC = re.compile(r"""(<\?xml[^>]{0,200}?\bencoding\s*=\s*["'])([^"']{1,40})(["'])""")
-_INTERNAL_SUBSET = re.compile(r"""<!DOCTYPE\b(?:[^>\["']|"[^"]*"|'[^']*')*\[""", re.IGNORECASE)
+_DOCTYPE_OPEN = re.compile(r"<!DOCTYPE\b", re.IGNORECASE)
+# '<' is a plain DOCTYPE character too; it ends a run here only so it can be a memo point.
+_DOCTYPE_PLAIN = re.compile(r"""[^<>\["']*""")
 _DOCTYPE = re.compile(r"""<!DOCTYPE\b(?:[^>\["']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
 
 
@@ -107,11 +109,56 @@ def _parser() -> etree.XMLParser:
         remove_comments=False,
         remove_pis=False,
         recover=False,
+        # #1372: the text is parsed as the UTF-8 it is encoded to, whatever its declaration
+        # says (a declared UTF-7 hid its markup from check_xml_budget).
+        encoding="utf-8",
     )
 
 
+def _has_internal_subset(text: str) -> bool:
+    """True when any `<!DOCTYPE` is followed, after plain characters and quoted literals,
+    by a '['. The same answer as the regex search
+    `<!DOCTYPE\\b(?:[^>\\["']|"[^"]*"|'[^']*')*\\[`, but in linear time (#854): that search
+    rescanned to the end of the file from every `<!DOCTYPE` with no '>' (quadratic, GIL
+    held). The walk from a position is deterministic, so each position's outcome is
+    remembered and a later `<!DOCTYPE` stops as soon as it reaches one already walked."""
+    memo: dict[int, bool] = {}
+    n = len(text)
+    for m in _DOCTYPE_OPEN.finditer(text):
+        i, path = m.end(), []
+        while True:
+            if i in memo:
+                found = memo[i]
+                break
+            path.append(i)
+            j = _DOCTYPE_PLAIN.match(text, i).end()
+            if j != i:
+                i = j
+                continue
+            if i >= n or text[i] == ">":
+                found = False
+                break
+            c = text[i]
+            if c == "[":
+                found = True
+                break
+            if c == "<":
+                i += 1
+                continue
+            close = text.find(c, i + 1)  # a quoted literal
+            if close < 0:
+                found = False
+                break
+            i = close + 1
+        for p in path:
+            memo[p] = found
+        if found:
+            return True
+    return False
+
+
 def _parse_tree(text: str, what: str = "This XML file"):
-    if _INTERNAL_SUBSET.search(text):
+    if _has_internal_subset(text):
         raise XmlFilterError(
             f"{what} declares a DTD internal subset; refused (it is where entities are "
             "declared, an entity-expansion / XXE vector). Remove the [ ... ] block."
@@ -339,6 +386,22 @@ _QUADRATIC_AXIS = re.compile(r"following|preceding")
 # A "/" that starts a location path (absolute) rather than continuing one.
 _ABSOLUTE_IN_PREDICATE = re.compile(r"(?:^|[\[(,=<>|+\s])\s*/")
 _DEEP_POINTER = re.compile(r"//|descendant")
+# #1373: each descendant step after another one re-walks the subtrees it already found
+# (//*//* at 100 deep and 10k leaves took seconds; eight such steps, minutes), so one
+# path branch outside predicates may take at most one.
+_DESCENDANT_STEP = re.compile(r"//|\bdescendant(?:-or-self)?\s*::")
+# What may come before that one descendant step: nothing (the root), or the root element.
+_ONE_CONTEXT = re.compile(r"(?:\s*/\s*(?:child\s*::\s*)?[\w.:*-]+\s*/?)?\s*")
+# #1212: outside its predicates a selector or pointer must be a path to nodes. A value
+# computed at the top level (concat(/,/,...), / = /, / div /) builds whole-document string
+# values per evaluation that no predicate budget sees. Node tests and id() are paths.
+_TOP_NODE_TEST = re.compile(r"\b(?:node|text|comment|processing-instruction|id)\s*\(\s*\)")
+_TOP_VALUE = re.compile(
+    r"[=<>!+,()$]"  # comparisons, arithmetic, function calls, variables
+    r"|(?:[\w)*.]\s+|[)*.]\s*)(?:and|or|div|mod)\b"  # an operator word after an operand
+    r"|(?<![\w.])-|-(?![\w.])"  # minus, not a hyphen inside a name
+    r"|[\w).]\s*\*"  # multiply, not a wildcard step
+)
 
 
 def _check_xpath(expr: str, what: str, *, pointer: bool = False) -> None:
@@ -352,12 +415,14 @@ def _check_xpath(expr: str, what: str, *, pointer: bool = False) -> None:
     depth = 0
     inner: list[str] = []
     outer: list[str] = []  # the whole expression with string literals blanked
+    top: list[str] = []  # outside predicates only, literals blanked (#1212)
     quote = ""
     for ch in expr:
         if quote:
             if ch == quote:
                 quote = ""
             outer.append(" ")
+            top.append(" ")
             if depth:
                 inner.append(" ")
             continue
@@ -374,9 +439,30 @@ def _check_xpath(expr: str, what: str, *, pointer: bool = False) -> None:
             inner.append(ch)
         else:
             inner.append("\n")
+        top.append(ch if not depth and ch not in "[]\"'" else " ")
     code = "".join(outer)
+    if _TOP_VALUE.search(_TOP_NODE_TEST.sub(" ", "".join(top))):
+        raise XmlFilterError(
+            f"{what}: must be a path that selects elements or attributes (such as //p or "
+            "@note), not an expression that computes a value."
+        )
     if _QUADRATIC_AXIS.search(code):
         raise XmlFilterError(f"{what}: following and preceding axes are not allowed.")
+    # #1528: libxml2 merges node sets with a quadratic duplicate check, for a union and
+    # for a descendant step run from many context nodes (*//*). So no top-level '|', and
+    # one descendant step, run from the document root or the root element (/doc//p).
+    top_path = "".join(top).strip()
+    steps = list(_DESCENDANT_STEP.finditer(top_path))
+    if (
+        "|" in code
+        or len(steps) > 1
+        or (steps and not _ONE_CONTEXT.fullmatch(top_path[: steps[0].start()]))
+    ):
+        raise XmlFilterError(
+            f"{what}: unions are not allowed, and a path may search the tree ('//' or a "
+            "descendant axis) only once, from the root or the root element, such as //p, "
+            "/doc//p or //table/tr/td."
+        )
     if pointer and (code.lstrip().startswith("/") or _DEEP_POINTER.search(code)):
         raise XmlFilterError(
             f"{what}: a pointer must be relative to the selected element, without '//' or "
@@ -388,6 +474,66 @@ def _check_xpath(expr: str, what: str, *, pointer: bool = False) -> None:
             f"{what}: '//', '..', an absolute path and descendant/ancestor/parent/following/"
             "preceding axes are not allowed inside a predicate."
         )
+
+
+# #1044: what a predicate may read cheaply. An attribute, a text() node, a number or a
+# literal costs little; the string value of an element (`.`, a child name, `*`, node(),
+# string() with no argument) is its whole subtree's text, rebuilt for every element the
+# predicate runs on, so contains(., 'x') over deep nesting cost rules x terms x depth x text.
+_LITERAL = re.compile(r""""[^"]*"|'[^']*'""")
+_CONTEXT_STRING = re.compile(r"\b(?:string|string-length|normalize-space|number)\s*\(\s*\)")
+_CHEAP_REF = re.compile(
+    r"(?:@|attribute\s*::\s*)(?:[\w.-]+:)?(?:[\w.-]+|\*)"
+    r"|\btext\s*\(\s*\)"
+    # a function name, not the node() test (its arguments are judged on their own)
+    r"|\b(?!node\s*\()[\w-]+\s*\("
+    r"|(?<![\w.])\d+(?:\.\d*)?|(?<![\w.])\.\d+"
+)
+# #1211: and/or/div/mod are operators only right after an operand; elsewhere they are
+# element names (contains(div, 'x') reads the div child's text).
+_OPERATOR_WORD = re.compile(r"((?:[\w)*.]\s+|[)*.]\s*))(?:and|or|div|mod)\b")
+# #1211: any XML name start character, not only ASCII letters.
+_NODE_VALUE = re.compile(r"\.|\*|[^\W\d][\w.-]*(?::[\w.-]+)?")
+#: Characters of element string value all rules may read in one document (about half a
+#: second of libxml2 XPath work), counted before any rule runs.
+MAX_STRING_VALUE_WORK = 150_000_000
+
+
+def _string_work(expr: str) -> int:
+    """How many element string values one evaluation of `expr`'s predicates may build
+    (0 = only attributes, text() and literals). An over-estimate: an existence test such
+    as [title] counts too."""
+    code = _LITERAL.sub(" 0 ", expr)  # an operand, so an operator word after it is seen
+    depth = 0
+    pred: list[str] = []
+    for ch in code:
+        if ch == "[":
+            depth += 1
+            pred.append(" ")
+            continue
+        if ch == "]":
+            depth = max(0, depth - 1)
+            pred.append(" ")
+            continue
+        pred.append(ch if depth else " ")
+    text = _OPERATOR_WORD.sub(r"\1 ", "".join(pred))
+    work = len(_CONTEXT_STRING.findall(text))
+    text = _CHEAP_REF.sub(" ", _CONTEXT_STRING.sub(" ", text))
+    return work + len(_NODE_VALUE.findall(text))
+
+
+def _string_value_size(root) -> int:
+    """The total length of every element's string value: each text node counts once per
+    element that contains it. One pass, before any rule runs."""
+    depth = {root: 1}
+    total = len(root.text or "")
+    for el in root.iterdescendants():
+        d = depth[el.getparent()] + 1
+        if isinstance(el.tag, str):
+            depth[el] = d
+            total += len(el.text or "") * d
+        total += len(el.tail or "") * (d - 1)
+    return total
 
 
 def _compile(expr: str, nsmap: dict, what: str, *, pointer: bool = False):
@@ -530,6 +676,19 @@ def _eval_props(root, els: list, nodes: list[Node], dialect: RuleSet | None, ext
         raise InputLimitError(
             "This XML file is too large for the number of ITS rules it carries "
             f"({len(rules)} rules, {len(els)} elements). Split it into smaller files."
+        )
+    # #1044: and the element string values the rules' predicates read.
+    # #1212: a locNotePointer's predicates run once per selected element, so they count too.
+    work = sum(
+        _string_work(getattr(rule.xpath, "path", "") or "")
+        + _string_work(getattr(rule.pointer, "path", "") or "")
+        for rule in rules
+    )
+    if work and work * _string_value_size(root) > MAX_STRING_VALUE_WORK:
+        raise InputLimitError(
+            "This XML file is too large for the ITS rules it carries: their selectors read "
+            "the text of whole elements (for example contains(., ...)) in a deeply nested or "
+            "large document. Select by element name or attribute instead, or split the file."
         )
     for rule in rules:
         try:

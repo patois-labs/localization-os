@@ -37,6 +37,16 @@ MAX_WARM_MODELS = 3
 #: Per-request budget. `models/load` returns at once (loading is asynchronous), so this only
 #: bounds a dead or slow host; the thread is a daemon and never blocks a run.
 WARM_TIMEOUT_S = 8
+#: #1387: the TOTAL wall-clock budget of one engine's warm-up client (the model list plus up to
+#: MAX_WARM_MODELS load requests), so a trickled reply cannot hold the thread for the 1800 s
+#: provider ceiling. Replies are read under the model-list byte and JSON-token caps.
+WARM_TOTAL_S = 30.0
+#: #1387: at most this many warm-up threads at once install-wide, and at most one per engine;
+#: a run start that finds no free slot (or its engines already warming) skips the warm-up.
+MAX_WARM_THREADS = 4
+_WARM_SLOTS = threading.BoundedSemaphore(MAX_WARM_THREADS)
+_IN_FLIGHT: set[int] = set()
+_IN_FLIGHT_LOCK = threading.Lock()
 
 #: Test hook, like `_transport` on the providers: an httpx transport used INSTEAD of the
 #: network (and instead of the tailnet proxy), so the wire shape is verifiable offline.
@@ -90,7 +100,7 @@ def collect_targets(steps) -> list[tuple[int, str]]:
     ordered by first use (step order) and cut at MAX_WARM_MODELS. Only `engine:<id>`
     refs qualify: cloud kinds, built-in slots and registered test providers are skipped."""
     from app.services import engines
-    from app.services.providers_hub import _OVERRIDES
+    from app.services.providers_hub import _OVERRIDES, _engine_org_refused
 
     seen: set[tuple[int, str]] = set()
     out: list[tuple[int, str]] = []
@@ -104,6 +114,8 @@ def collect_targets(steps) -> list[tuple[int, str]]:
                 continue
             prof = engines.get_profile(pid)
             if prof is None or not prof.enabled or prof.kind != "local":
+                continue
+            if _engine_org_refused(prof):
                 continue
             model = (model or "").strip() or (prof.model or "").strip()
             if not model or (pid, model) in seen:
@@ -120,8 +132,23 @@ def _client(prof, root: str) -> httpx.Client:
     tailnet SOCKS proxy for a tailnet host. No redirects, so the key cannot follow a 30x
     to another origin."""
     from app.services.providers import local_engine_client_kwargs
+    from app.services.providers_common import (
+        ENGINE_LIST_MAX_BYTES,
+        ENGINE_LIST_MAX_TOKENS,
+        tenant_egress,
+    )
+    from app.services.providers_hub import _is_tenant_profile
 
-    kwargs = local_engine_client_kwargs(root, timeout=WARM_TIMEOUT_S, transport=_transport)
+    # #1065: an org-owned engine under multi-org warms under the tenant (public) policy.
+    with tenant_egress(_is_tenant_profile(prof)):
+        kwargs = local_engine_client_kwargs(
+            root,
+            timeout=WARM_TIMEOUT_S,
+            transport=_transport,
+            total_s=WARM_TOTAL_S,
+            max_bytes=ENGINE_LIST_MAX_BYTES,
+            max_tokens=ENGINE_LIST_MAX_TOKENS,
+        )
     kwargs["follow_redirects"] = False
     return httpx.Client(**kwargs)
 
@@ -210,6 +237,19 @@ def warm_targets(targets: list[tuple[int, str]]) -> list[tuple[int, str, str]]:
     return done
 
 
+def _release(claimed: set[int]) -> None:
+    with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT.difference_update(claimed)
+    _WARM_SLOTS.release()
+
+
+def _warm_and_release(targets, claimed: set[int]) -> None:
+    try:
+        warm_targets(targets)
+    finally:
+        _release(claimed)
+
+
 def start_for_run(steps, *, is_resume: bool = False, run_id=None) -> threading.Thread | None:
     """The run-start hook. Snapshot the targets from `steps` on the caller's thread (plain
     attribute reads), then warm them on a daemon thread. Returns the thread (or None when
@@ -219,16 +259,25 @@ def start_for_run(steps, *, is_resume: bool = False, run_id=None) -> threading.T
     try:
         if not enabled():
             return None
-        targets = collect_targets(steps)
-        if not targets:
-            return None
-        thread = threading.Thread(
-            target=warm_targets,
-            args=(targets,),
-            name=f"model-warmup-run-{run_id}",
-            daemon=True,
-        )
-        thread.start()
+        targets = collect_targets(steps)[:MAX_WARM_MODELS]
+        with _IN_FLIGHT_LOCK:
+            # #1387: one warm-up per engine at a time, and a small install-wide cap.
+            targets = [t for t in targets if t[0] not in _IN_FLIGHT]
+            if not targets or not _WARM_SLOTS.acquire(blocking=False):
+                return None
+            claimed = {pid for pid, _model in targets}
+            _IN_FLIGHT.update(claimed)
+        try:
+            thread = threading.Thread(
+                target=_warm_and_release,
+                args=(targets, claimed),
+                name=f"model-warmup-run-{run_id}",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            _release(claimed)
+            raise
         return thread
     except Exception as exc:
         log.info("model warm-up not started (%s)", type(exc).__name__)

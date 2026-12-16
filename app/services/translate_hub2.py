@@ -47,6 +47,62 @@ llmemory = _extensions.use("memory")
 _logger = logging.getLogger("loc_tms.translate")
 
 
+_DOC_GONE = "The document was deleted while it was being translated; the run stopped."
+
+
+class DocumentGoneError(RuntimeError):
+    """The run's document (or one of its segments) went away mid-run (#1058)."""
+
+
+def _sa_inspect(obj):
+    from sqlalchemy import inspect
+
+    return inspect(obj)
+
+
+def _segment_still_in(session, seg_id, doc_pin, seg_pin, *, pin: bool = False) -> bool:
+    """Is Segment `seg_id` still the row this run loaded: same document (id, project and
+    creation time, since SQLite reuses Document ids too), same source text and locale? `pin`
+    checks with a no-op UPDATE in the caller's transaction, so the answer holds until its
+    commit (security, #1058)."""
+    if seg_id is None or seg_id not in seg_pin:
+        return False
+    doc_id, project_id, created_at = doc_pin
+    source_text, target_locale = seg_pin[seg_id]
+    same_doc = select(Document.id).where(
+        Document.id == doc_id,
+        Document.project_id == project_id,
+        Document.created_at == created_at,
+    )
+    cond = (
+        Segment.id == seg_id,
+        Segment.document_id.in_(same_doc),
+        Segment.source_text == source_text,
+        Segment.target_locale == target_locale,
+    )
+    if pin:
+        from sqlalchemy import update
+
+        res = session.execute(
+            update(Segment)
+            .where(*cond)
+            .values(document_id=doc_id)
+            .execution_options(synchronize_session=False)
+        )
+        return res.rowcount == 1
+    return session.exec(select(Segment.id).where(*cond)).first() is not None
+
+
+def _cache_prefix(prompt: str, front: str | None) -> int | None:
+    """#843 follow-up: how many leading characters of `prompt` are the run's stable head (the
+    context package, style guide and brief), for run_completion's cache_prefix. None when there
+    is no head or the prompt does not start with it."""
+    if not front or not prompt:
+        return None
+    head = front + "\n\n"
+    return len(head) if prompt.startswith(head) and len(prompt) > len(head) else None
+
+
 def _build_piece(src, locale, terms, piece, **blocks):
     """#683: one piece of a chunked segment, rendered like the whole segment would be."""
     return build_prompt(piece, src, locale, terms, **blocks)
@@ -99,6 +155,7 @@ def _pretranslate_stream_impl(
     doc = session.get(Document, doc_id)
     if doc is None:
         raise DocumentNotFound(f"no such document: {doc_id}")
+    _doc_pin = (doc_id, doc.project_id, doc.created_at)  # #1058: ids are reused on SQLite
     # #617 item 4 (gate): a run parked on a human_review step holds this locale's text; plain
     # MT now would be overwritten by (or fight) the resume. Raised before any provider call.
     from app.services import segment_review
@@ -171,10 +228,28 @@ def _pretranslate_stream_impl(
         target_locale=locale,
     )
     _run_cache[run_cache_mod.style_guide_key(*_sg_scope)] = run_cache_mod.snapshot(_sg)
-    _sg_block = style_guides.render_style_guide(_sg, _formality)
+    # The guide budget follows the run's engine: a local engine gets style_guide_body_cap_local.
+    _sg_cap = style_guides.body_cap(getattr(spec, "provider", None))
+    _sg_block = style_guides.render_style_guide(_sg, _formality, cap=_sg_cap)
     stats = _new_stats()
     if _formality is not None:
         stats["formality"] = _formality.record()
+    if _sg is not None:
+        # #843: a guide longer than the prompt budget is cut head-first; say so in the job result
+        # (the key is absent when nothing was cut, so other results are unchanged).
+        _fit = style_guides.body_fit(getattr(_sg, "body", "") or "", cap=_sg_cap)
+        if _fit["truncated"]:
+            stats["style_guide_truncated"] = {
+                "guide": getattr(_sg, "name", ""),
+                "chars": _fit["chars"],
+                "sent_chars": _fit["cap"],
+            }
+            _logger.warning(
+                "style guide %r is %d chars; prompts get the first %d (style guide body cap)",
+                getattr(_sg, "name", ""),
+                _fit["chars"],
+                _fit["cap"],
+            )
     if stats_sink is not None:
         # The caller watches the running totals (the web live stream settles its budget
         # Job from them when the client cuts off before the summary). Same dict, updated
@@ -199,6 +274,25 @@ def _pretranslate_stream_impl(
         ).all(),
         key=lambda s: s.order_index,
     )
+    _seg_pin = {s.id: (s.source_text, s.target_locale) for s in segments}
+
+    def _still_ours(seg) -> None:
+        # #1240: the #1058 check for every write outside _emit (the full-text body and the
+        # phase-1 tags-only copy, TM fill and too-long routing): an engine call (the body,
+        # or glossary sense selection) can outlive the document's delete, and SQLite hands
+        # the freed Segment id to the next insert. Checked before the row is read again.
+        if not _segment_still_in(session, _sa_inspect(seg).identity[0], _doc_pin, _seg_pin):
+            raise DocumentGoneError(_DOC_GONE)
+
+    def _commit_ours(seg) -> None:
+        # the pinned no-op UPDATE takes the writer lock with the row's write, so the check
+        # and the commit see the same row (as in _emit)
+        if not _segment_still_in(
+            session, _sa_inspect(seg).identity[0], _doc_pin, _seg_pin, pin=True
+        ):
+            session.rollback()
+            raise DocumentGoneError(_DOC_GONE)
+        session.commit()
 
     # Glossary AUTO-ATTACH (SPEC-content-types §3.4): this plain-MT path historically
     # saw only the project's LEGACY per-project entries and NEVER any module glossary.
@@ -344,6 +438,7 @@ def _pretranslate_stream_impl(
                     brief_block=ft_brief,
                     head_override=_mt_head,
                 )
+                _still_ours(seg)
                 if pii_map:
                     res["text"] = pii.restore(res["text"], pii_map)
                 if tag_map:
@@ -374,11 +469,12 @@ def _pretranslate_stream_impl(
                         locale,
                         segment=seg,
                     )
-                session.commit()
+                _ft_target = seg.target_text
+                _commit_ours(seg)
                 yield {
                     "type": "segment",
                     "index": 0,
-                    "target": seg.target_text,
+                    "target": _ft_target,
                     "source": res["provider_used"] or "error",
                 }
         yield {"type": "summary", **stats}
@@ -526,6 +622,7 @@ def _pretranslate_stream_impl(
     pending = []
     applied_tm_ids: list[int] = []  # SegmentTM entries whose target we APPLIED
     for seg in segments:
+        _still_ours(seg)
         if seg.target_text:
             if fb is not None:
                 s, t = _fb_seed_pair(seg.source_text, seg.target_text)
@@ -544,7 +641,7 @@ def _pretranslate_stream_impl(
             # translation through the commit seam (its tag gates still run); no engine call,
             # never seeds TM.
             outcome = _tags_only.commit_copy(session, seg)
-            session.commit()
+            _commit_ours(seg)
             if outcome.flagged:
                 stats["errors"] += 1
             else:
@@ -600,7 +697,7 @@ def _pretranslate_stream_impl(
             # NEEDS_REVIEW — honour whatever status the seam set. Stamp TM provenance.
             seg.tm_match_pct = exact["match_pct"]
             session.add(seg)
-            session.commit()
+            _commit_ours(seg)
             if exact.get("id") is not None:
                 applied_tm_ids.append(exact["id"])
             stats["from_segment_tm"] += 1
@@ -655,8 +752,9 @@ def _pretranslate_stream_impl(
         if _plan.unfit:
             # No safe cut fits the engine's output budget: nothing is sent; the segment goes
             # to review with the reason (the job carries on; this is not an engine error).
+            _still_ours(seg)
             mt_chunking.route_unfit(session, seg, _plan.unfit_reason)
-            session.commit()
+            _commit_ours(seg)
             stats["needs_review"] += 1
             stats["too_long_for_mt"] = stats.get("too_long_for_mt", 0) + 1
             yield {
@@ -720,7 +818,14 @@ def _pretranslate_stream_impl(
                 memory_block=_mem or None,
                 head_override=_mt_head,
             )
-            item.update({"system": system, "prompt": prompt, "payload": payload})
+            item.update(
+                {
+                    "system": system,
+                    "prompt": prompt,
+                    "payload": payload,
+                    "cache_prefix": _cache_prefix(prompt, _brief),
+                }
+            )
             if _plan.chunked:
                 # #683: each piece is rendered exactly as the whole segment would be.
                 item["build"] = functools.partial(
@@ -767,6 +872,12 @@ def _pretranslate_stream_impl(
     # anyway (no extra cost). Skipped when there's only one segment.
     def _emit(item, res):
         seg = item["seg"]
+        # #1058: the document may be deleted while an engine call is open, and SQLite reuses
+        # the freed Segment ids for the next insert (another project's, another org's). Never
+        # load or write the row unless it is still a segment of THIS document.
+        seg_id = _sa_inspect(seg).identity[0]
+        if not _segment_still_in(session, seg_id, _doc_pin, _seg_pin):
+            raise DocumentGoneError(_DOC_GONE)
         if item["pii_map"]:
             res["text"] = pii.restore(res["text"], item["pii_map"])
         if item.get("tag_map"):
@@ -784,6 +895,12 @@ def _pretranslate_stream_impl(
         # building the event does not re-load the segment it just wrote (one SELECT a
         # segment). They are the values the commit writes.
         index, target = seg.order_index, seg.target_text
+        item["fb_source"], item["fb_target"] = seg.source_text, target
+        # the pinned no-op UPDATE takes the writer lock with the row's write, so the check
+        # and the commit see the same row
+        if not _segment_still_in(session, seg_id, _doc_pin, _seg_pin, pin=True):
+            session.rollback()
+            raise DocumentGoneError(_DOC_GONE)
         session.commit()
         return {
             "type": "segment",
@@ -823,8 +940,14 @@ def _pretranslate_stream_impl(
     def _run_item(item):
         # #683: a chunked segment goes piece by piece; every other item is the one call.
         if item.get("plan") is not None:
+            # Every piece starts with the same head as the whole segment, so the same cut works.
             return mt_chunking.complete_pieces(
-                spec, item["plan"], item["build"], run=run_completion, tap_meta=item["tap_meta"]
+                spec,
+                item["plan"],
+                item["build"],
+                run=run_completion,
+                tap_meta=item["tap_meta"],
+                cache_prefix=item.get("cache_prefix"),
             )
         return run_completion(
             spec,
@@ -833,6 +956,7 @@ def _pretranslate_stream_impl(
             task="translate",
             payload=item["payload"],
             tap_meta=item["tap_meta"],
+            cache_prefix=item.get("cache_prefix"),
         )
 
     if pending and fb is None:
@@ -845,10 +969,21 @@ def _pretranslate_stream_impl(
             # AI opt-out (DPAI-08): carry the AI scope into each MT thread.
             from app.services import ai_optout as _ai_optout
 
-            with ThreadPoolExecutor(max_workers=_mt_workers()) as pool:
+            pool = ThreadPoolExecutor(max_workers=_mt_workers())
+            futures = {}
+            emitted = set()
+            try:
                 futures = {_ai_optout.submit(pool, _run_item, item): item for item in rest}
                 for fut in as_completed(futures):
+                    emitted.add(fut)
                     yield _emit(futures[fut], fut.result())
+            finally:
+                # #1601: closing the generator cancels queued paid calls. Save the
+                # already-running calls after they finish, without yielding on close.
+                pool.shutdown(wait=True, cancel_futures=True)
+                for fut, item in futures.items():
+                    if fut not in emitted and not fut.cancelled() and fut.exception() is None:
+                        _emit(item, fut.result())
     elif pending:
         # F2.1 ON: ORDERED processing so each segment's feedback block is
         # DETERMINISTIC (segment order, never thread-completion order). Pending
@@ -913,6 +1048,7 @@ def _pretranslate_stream_impl(
                     ),
                     run=run_completion,
                     tap_meta=item["tap_meta"],
+                    cache_prefix=_cache_prefix(prompt, _brief),
                 )
             else:
                 res = run_completion(
@@ -922,6 +1058,7 @@ def _pretranslate_stream_impl(
                     task="translate",
                     payload=payload,
                     tap_meta=item["tap_meta"],
+                    cache_prefix=_cache_prefix(prompt, _brief),
                 )
             # Capture the engine's OWN output BEFORE _emit restores PII in place —
             # this (never the restored, real-PII text) is what the buffer must be
@@ -941,7 +1078,7 @@ def _pretranslate_stream_impl(
             # withheld by commit_mt_output still lives in engine_text - seeding it
             # made the hedge a confirmed few-shot example for every later segment.
             if item["pii_map"]:
-                if (item["seg"].target_text or "").strip():
+                if (item["fb_target"] or "").strip():
                     # MED-5: the buffer feeds a LATER segment's prompt - it must
                     # carry RESTORED ⟦⟧ (or nothing), never a «TAG_N» sentinel. Keep
                     # PII masked (correct for the buffer) but tag-restore both legs.
@@ -951,7 +1088,7 @@ def _pretranslate_stream_impl(
                         fb_o = ai_tagging.restore(fb_o, item["tag_map"])[0]
                     fb.add(fb_s, fb_o)
             else:
-                fb.add(item["seg"].source_text, item["seg"].target_text or "")
+                fb.add(item["fb_source"], item["fb_target"] or "")
             yield ev
 
     yield {"type": "summary", **stats}

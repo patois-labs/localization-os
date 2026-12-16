@@ -51,7 +51,7 @@ from app.main import app
 from app.models import AuditLog, Role, User
 from app.services import apikeys, audit, security, settings
 from tests._cli_runner import run_cli
-from tests._csrf import session_data
+from tests._csrf import csrf_for, session_data
 
 ADMIN = "lockadmin@example.com"
 PW = "Lock-Admin-Pass-2026-x"  # pregate: allow-secret throwaway fixture login
@@ -84,6 +84,7 @@ def _login() -> TestClient:
     )
     assert r.status_code == 303, r.status_code
     c.get("/security")
+    csrf_for(c)  # under multi-org /security is a host view (403) and mints no token
     return c
 
 
@@ -370,12 +371,17 @@ def test_7_api_doors_require_confirm(hdr):
     cases = (
         ("/api/admin/retention/config", {"enabled": True, "days": 1}, "retention_enabled"),
         ("/api/admin/config", {"settings": {"audit_chain_verify_hours": "0"}}, None),
-        ("/api/admin/config", {"settings": {"sso_default_role": "admin"}}, None),
         ("/api/admin/config", {"settings": {"retention_days": "1"}}, None),
-        ("/api/admin/ldap", {"ldap_host": "ldaps://evil.example.test"}, None),
-        ("/api/admin/ldap", {"ldap_default_role": "admin"}, None),
-        ("/api/admin/oidc", {"sso_issuer": "https://evil.example.test"}, None),
-        ("/api/admin/oidc", {OIDC_CRED_FIELD: "x-rotated-1"}, None),
+        ("/api/admin/oidc", {"sso_provider": "Evil"}, None),
+    )
+    # Security run 3 (#1068, #1158): the LDAP keys and the OIDC trust anchor are host-only,
+    # so these are refused LOCAL-ONLY with or without confirm.
+    host_only = (
+        ("/api/admin/config", {"settings": {"sso_default_role": "admin"}}),
+        ("/api/admin/ldap", {"ldap_host": "ldaps://evil.example.test"}),
+        ("/api/admin/ldap", {"ldap_default_role": "admin"}),
+        ("/api/admin/oidc", {"sso_issuer": "https://evil.example.test"}),
+        ("/api/admin/oidc", {OIDC_CRED_FIELD: "x-rotated-1"}),
     )
     snapshot = {
         k: settings.get(k)
@@ -388,30 +394,31 @@ def test_7_api_doors_require_confirm(hdr):
             "ldap_default_role",
             "sso_issuer",
             "sso_client_secret",
+            "sso_provider",
         )
     }
     for path, body, _k in cases:
         r = api.post(path, headers=hdr, json=body)
         assert r.status_code == 400, (path, body, r.status_code, r.text[:200])
         assert "confirm" in r.json().get("error", ""), r.text
+    for path, body in host_only:
+        for confirm in (None, True):
+            sent = dict(body, confirm=True) if confirm else body
+            r = api.post(path, headers=hdr, json=sent)
+            assert r.status_code == 400, (path, sent, r.status_code, r.text[:200])
+            assert "LOCAL-ONLY" in r.json().get("error", ""), r.text
     now = {k: settings.get(k) for k in snapshot}
     assert now == snapshot, f"an unconfirmed write landed: {now} vs {snapshot}"
     # With confirm the same writes land (retention stays disarmed: days only).
     r = api.post("/api/admin/retention/config", headers=hdr, json={"days": 30, "confirm": True})
     assert r.status_code == 200 and settings.get("retention_days") == "30", r.text
     r = api.post(
-        "/api/admin/ldap",
-        headers=hdr,
-        json={"ldap_default_role": "viewer", "confirm": ["ldap_default_role"]},
-    )
-    assert r.status_code == 200 and settings.get("ldap_default_role") == "viewer", r.text
-    r = api.post(
         "/api/admin/oidc",
         headers=hdr,
-        json={"sso_issuer": "https://idp.example.test", "confirm": True},
+        json={"sso_provider": "Corp IdP", "confirm": ["sso_provider"]},
     )
-    assert r.status_code == 200 and settings.get("sso_issuer") == "https://idp.example.test"
-    settings.set_many({"retention_days": "0", "ldap_default_role": "translator", "sso_issuer": ""})
+    assert r.status_code == 200 and settings.get("sso_provider") == "Corp IdP", r.text
+    settings.set_many({"retention_days": "0", "sso_provider": snapshot["sso_provider"]})
     print("  [7] #280 retention, config, ldap and oidc doors refuse unconfirmed security writes")
 
 
@@ -463,7 +470,11 @@ def test_8_multi_org_install_wide_is_host_only(hdr):
             {"settings": {"api_rate_limit_per_minute": "0"}, "confirm": True},
         ):
             r = api.post("/api/admin/config", headers=hdr, json=body)
-            assert r.status_code == 403, (body, r.status_code, r.text[:200])
+            # security run 4 (#1236): smtp_host and app_base_url are host-only on every
+            # install now, so the immutable law (400 LOCAL-ONLY) answers before the
+            # multi-org refusal; either way nothing is written.
+            want = 400 if set(body["settings"]) & settings.REMOTE_IMMUTABLE_KEYS else 403
+            assert r.status_code == want, (body, r.status_code, r.text[:200])
         r = api.post(
             "/api/admin/smtp",
             headers=hdr,
@@ -476,9 +487,12 @@ def test_8_multi_org_install_wide_is_host_only(hdr):
         assert "lsk_" not in r.text and settings.get("connector_api_token") == token_before
         assert settings.get("smtp_host") != "smtp.attacker.example.test"
         assert settings.get("connector_token_org_id") != "999"
-        # A non-security setting is unaffected on /api.
+        # #830: every install-wide setting is host-only under multi-org, not only the
+        # security groups (the install name is shown to every org).
+        name_before = settings.get("org_name")
         r = api.post("/api/admin/config", headers=hdr, json={"settings": {"org_name": "Org X"}})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 403, r.text
+        assert settings.get("org_name") == name_before
         assert settings.get("retention_enabled") == "0" and settings.get("retention_days") == "0"
         # Web: retention and a security field on the Security page are refused ...
         c = _login()
@@ -512,14 +526,20 @@ def test_8_multi_org_install_wide_is_host_only(hdr):
         )
         assert r.status_code == 403, r.status_code
         assert settings.get("data_export_enabled") == before_flag
-        # ... while a non-security field on the same page still saves.
+        # ... and so is a non-security install-wide field (#830: the accessibility contact
+        # is shown to every org) ...
+        contact_before = settings.get("accessibility_contact")
         r = c.post(
             "/security",
             data=_security_form(c, accessibility_contact="help@example.org"),
             follow_redirects=False,
         )
-        assert r.status_code == 303 and "saved=1" in r.headers.get("location", ""), r.headers
-        assert settings.get("accessibility_contact") == "help@example.org"
+        assert r.status_code == 403, r.status_code
+        assert settings.get("accessibility_contact") == contact_before
+        # ... and so is re-posting the page unchanged (security run 5, #1481: the save is
+        # refused before any stored value is read, so its answer never tells the posture).
+        r = c.post("/security", data=_security_form(c), follow_redirects=False)
+        assert r.status_code == 403, r.status_code
     finally:
         settings.set_many({"multi_org_enabled": "0", "remote_admin_enabled": "0"})
     print("  [8] #281 under multi-org, install-wide security settings are host-only")

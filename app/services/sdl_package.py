@@ -22,6 +22,7 @@ from uuid import uuid4
 from sqlmodel import Session, select
 
 from app.filters import sdl_package as pkg
+from app.filters import zip_guard
 from app.filters.base import InputLimitError
 from app.models import Document, TargetLocale
 
@@ -115,6 +116,7 @@ def ingest_package(
                 mode,
                 created_by=created_by,
                 context=context,
+                sdl_member=True,
             )
             skel = dict(doc.skeleton or {})
             meta = dict(skel.get("sdl_package") or {})
@@ -272,6 +274,25 @@ def build_return_package(
             "this project holds documents from more than one Trados package; name one: "
             + ", ".join(sorted(g or "(no GUID)" for g in groups))
         )
+    # #1235: a package member is delivered from exactly one document. Two documents that
+    # claim the same member path (the package imported twice, or an upload that names
+    # itself part of this package) are refused, never resolved by "last one wins", so an
+    # upload can never replace the reviewed SDLXLIFF in the client's return package.
+    # #1395: paths are compared as zip_guard compares member names (a '.' or empty
+    # component dropped, '\' as '/', ASCII case folded): 'de-DE/./a.sdlxliff' and
+    # 'de-DE//a.sdlxliff' name the same file as 'de-DE/a.sdlxliff'. #1633 additionally
+    # compares Unicode case and trims trailing dots/spaces for Windows extraction.
+    claimed: dict = {}
+    for doc in docs:
+        member = ((doc.skeleton or {}).get("sdl_package") or {}).get("member") or ""
+        key = zip_guard.name_key(member, windows=True)
+        if key in claimed:
+            raise ValueError(
+                f"documents {claimed[key]} and {doc.id} both claim {member or 'the same file'} "
+                "of this Trados package (the package was imported more than once, or a file "
+                "names itself part of it); delete the extra document and export again"
+            )
+        claimed[key] = doc.id
     proj_part = None
     members: dict = {}
     comment = ""
@@ -306,14 +327,20 @@ def build_return_package(
         if proj_part is None:
             proj_part, comment = proj, built_comment
         for m_info, m_bytes in rest:
-            members[m_info.filename] = (m_info, m_bytes)
+            key = zip_guard.name_key(m_info.filename, windows=True)
+            if key in members and members[key][2] != doc.id:
+                raise ValueError(  # #1395: never "last one wins" between two documents
+                    f"two documents of this Trados package rebuild {m_info.filename}; "
+                    "delete the extra document and export again"
+                )
+            members[key] = (m_info, m_bytes, doc.id)
     if proj_part is None:
         raise ValueError(
             "nothing to return: every document of this package is held or quarantined ("
             + "; ".join(f"{s['filename']}: {s['reason']}" for s in skipped)
             + ")"
         )
-    parts = [proj_part] + [members[k] for k in sorted(members, key=lambda n: n.lower())]
+    parts = [proj_part] + [members[k][:2] for k in sorted(members)]
     data = pkg.write_package(parts, comment)
     stem = os.path.splitext(package_name)[0] if package_name else f"project-{project_id}"
     return data, f"{delivery._safe(stem)}.sdlrpx", skipped

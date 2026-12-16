@@ -194,6 +194,12 @@ def api_audit_verify(request: Request):
     b = _admin_block(ident)
     if b:
         return b
+    from app.kernel import access
+
+    if access.multi_org_active():
+        # #1322: the chain spans every org (row count, first broken id); under multi-org
+        # it is a host read, like /metrics (#1177). The host CLI keeps `admin audit verify`.
+        return JSONResponse({"ok": False, "error": access.INSTALL_CONFIG_HOST_ONLY}, 403)
     ok, checked, first_bad = audit.verify_chain()
     body = {"ok": True, "valid": bool(ok), "checked": checked, "first_bad_id": first_bad}
     if not ok:
@@ -326,14 +332,15 @@ async def api_connector_secret_set(request: Request, cid: int):
             {"ok": False, "error": "body must carry a non-empty `secret` object."}, status_code=400
         )
     try:
-        ok, msg = await deps.offload_blocking(
+        ok, msg = await deps.offload_long(
+            request,
             conn_store.rotate_secret,
             _int_id(cid),
             {str(k): v for k, v in secret.items()},
             actor=ident.get("actor", ""),
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
 

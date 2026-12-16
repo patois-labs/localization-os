@@ -115,6 +115,9 @@
 {% call m.card(layout_key='model_view') %}
   <h2 id="guidance-4">What reaches the model</h2>
   <p class="help">The exact fenced, sanitized, budget-capped block injected into the prompt when this guide resolves ({{ summary.body_chars }} body chars authored).</p>
+  {% if summary.prompt_truncated %}
+  <p class="notice notice-warn" role="status">{{ summary.warning }}</p>
+  {% endif %}
   {% if rendered %}
   <pre class="code" style="white-space:pre-wrap; overflow-x:auto">{{ rendered }}</pre>
   {% else %}

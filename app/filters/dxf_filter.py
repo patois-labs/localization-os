@@ -108,6 +108,18 @@ def _malformed(msg: str):
 
 # One group: code line, newline, value line, newline (or end of file).
 _PAIR_RE = re.compile(rb"[ \t]*(-?\d{1,4})[ \t]*(\r\n|\n|\r)([^\r\n]*)(\r\n|\n|\r|\Z)")
+
+
+def _line_start(data: bytes, code_start: int) -> int:
+    """The start of the line holding a group code: only blanks precede the code on its line
+    (_PAIR_RE), so step back over them. #1083: rfind of a CR from the file start found
+    nothing in an LF-only file and scanned it all again for every MTEXT chunk."""
+    i = code_start
+    while i > 0 and data[i - 1] in (0x20, 0x09):
+        i -= 1
+    return i
+
+
 _TRAIL_RE = re.compile(rb"[ \t\r\n\x1a\x00]*\Z")
 
 _TEXTISH = {"TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION", "MULTILEADER", "MLEADER"}
@@ -621,8 +633,7 @@ class DxfFilter(Filter):
                 continue
             # MTEXT: re-chunk, written where the first chunk stood; other chunks removed
             first = min(u.pairs, key=lambda q: q[1])
-            line_start = data.rfind(b"\n", 0, first[1]) + 1
-            line_start = max(line_start, data.rfind(b"\r", 0, first[1]) + 1)
+            line_start = _line_start(data, first[1])
             template = data[line_start : first[2]]
             nl1 = data[first[2] : first[3]].lstrip(b" \t")
             nl2 = data[first[4] : first[5]] or nl1
@@ -636,8 +647,7 @@ class DxfFilter(Filter):
             for q in u.pairs:
                 if q is first:
                     continue
-                ls = max(data.rfind(b"\n", 0, q[1]), data.rfind(b"\r", 0, q[1])) + 1
-                edits.append((ls, q[5], b""))
+                edits.append((_line_start(data, q[1]), q[5], b""))
         if not edits:
             return data
         out, pos = [], 0

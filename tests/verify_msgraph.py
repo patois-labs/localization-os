@@ -74,6 +74,23 @@ SITE_ID = "contoso.sharepoint.com,11111111-aaaa-bbbb-cccc-000000000001,11111111-
 # ============================================================================
 # Fake Microsoft Graph tenant.
 # ============================================================================
+
+
+def _legacy_locales(cid, value):
+    """#1413: plant a target_locales value saved before the write check (a create or
+    config edit refuses it now), to test the run-time rejection that still guards it."""
+    from sqlmodel import Session as _S
+
+    from app.db import engine as _engine
+    from app.models import Connection as _C
+
+    with _S(_engine) as s:
+        row = s.get(_C, cid)
+        row.config = {**(row.config or {}), "target_locales": value}
+        s.add(row)
+        s.commit()
+
+
 def _b64(data: bytes) -> str:
     return base64.b64encode(hashlib.sha256(data).digest()[:20]).decode()
 
@@ -1521,7 +1538,8 @@ def main() -> None:
     # ---- (16) locales: canonical folder names, rejection, source dropped ---------------
     fk22 = FakeGraph()
     fk22.put_file("Source/a.docx", mk_docx("A"))
-    c22 = _conn("locales", {"target_locales": "fr-FR, ../x, en-US, de-DE"})
+    c22 = _conn("locales", {"target_locales": "fr-FR, en-US, de-DE"})
+    _legacy_locales(c22.id, "fr-FR, ../x, en-US, de-DE")
     ok, msg, s22 = _run(c22.id, fk22)
     assert ok and set(s22["locales"]) == {"fr-fr", "de-de"} and s22["rejected"] == ["../x"], s22
     assert s22["dropped_source"] == ["en-us"], s22

@@ -915,22 +915,24 @@ def group_c():
         _fail("[C] security headers missing on a streamed response")
     print("  [C] unhandled error -> 500 + headers + no row; streamed body intact OK")
 
-    # feature gate: 404 BEFORE auth, and a signed-in mutating probe leaves a trail
+    # feature gate: with the wall on and users present, an anonymous probe of a switched-off
+    # feature gets the wall's 303 like any walled page (security run 4, #1349), so it cannot
+    # tell which features are off; a signed-in mutating probe still gets 404 and a trail
     settings.set_many({"routing_enabled": "0"})
     settings.invalidate_cache()
     r = anon.get("/routing", follow_redirects=False)
-    if r.status_code != 404:
-        _fail(f"[C] feature gate must answer 404 before auth: {r.status_code}")
+    if r.status_code != 303:
+        _fail(f"[C] anonymous probe of an off feature must get the wall: {r.status_code}")
     before = _audit_count()
     r = anon.post("/routing/x", data={}, follow_redirects=False)
-    if r.status_code != 404 or _audit_count() != before:
+    if r.status_code not in (303, 403) or _audit_count() != before:
         _fail(f"[C] anonymous gated probe: {r.status_code}, rows {before}->{_audit_count()}")
     r = client.post("/routing/x", data={"csrf_token": tok}, follow_redirects=False)
     if r.status_code != 404 or audit.recent()[0].action != "POST /routing/x":
         _fail(f"[C] signed-in probe of a gated feature: {r.status_code} {audit.recent()[0].action}")
     settings.set_many({"routing_enabled": "1"})
     settings.invalidate_cache()
-    print("  [C] feature gate: 404 before auth; signed-in probe audited, anonymous one not OK")
+    print("  [C] feature gate: wall for anonymous, 404 + audit for signed-in OK")
 
     # liveness paths never need the database and still answer
     r = anon.get("/health")

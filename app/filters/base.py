@@ -27,6 +27,56 @@ class InputLimitError(ValueError):
     clean refusal (413 on /api, a page message on the web, an error line in the CLI)."""
 
 
+#: A key whose parent path (every segment but the last) is longer than this is refused.
+#: Nested resource formats (YAML, JSON5, JS modules, PHP arrays, TOML, desktop groups)
+#: copy the whole parent path into the key of every value below it, so one huge parent
+#: key made about 1 GB of key names from a 250 KB file (#887).
+#: Real parent paths are far shorter; a LEAF key may still be a long source sentence.
+MAX_KEY_PARENT_PATH_CHARS = 1024
+
+
+def check_key_path(path) -> None:
+    """Raise InputLimitError when the parent part of `path` (a sequence of key segments)
+    is longer than MAX_KEY_PARENT_PATH_CHARS. Stops counting at the limit, so it is cheap
+    on any depth. Call it before the key string is built."""
+    total = 0
+    for seg in path[:-1]:
+        total += len(str(seg)) + 1
+        if total > MAX_KEY_PARENT_PATH_CHARS:
+            raise InputLimitError(
+                "This file nests too deeply to import: keys sit under a path longer than "
+                f"{MAX_KEY_PARENT_PATH_CHARS} characters (it starts {str(path[0])[:60]!r}). "
+                "Shorten it."
+            )
+
+
+#: Deepest JSON nesting (dicts and lists) a rich-text value from a remote CMS may have
+#: (#1026). Contentful Rich Text, Jira ADF and Sanity Portable Text are walked recursively
+#: (and deep-copied), so a value nested about 1,000 levels raised RecursionError and aborted
+#: the whole connector run. Real rich text stays far below this.
+MAX_RICH_TEXT_DEPTH = 200
+
+
+def check_json_depth(value, what: str, limit: int = MAX_RICH_TEXT_DEPTH) -> None:
+    """Raise InputLimitError when `value` nests dicts/lists deeper than `limit` levels.
+    Iterative, so it is safe on any depth."""
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        if depth > limit:
+            raise InputLimitError(
+                f"This {what} is nested more than {limit} levels deep and was not "
+                "translated. Flatten its lists or embedded objects."
+            )
+        stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
+
+
 def check_segment_cap(count: int) -> None:
     """Refuse a document that holds more than config.MAX_DOCUMENT_SEGMENTS units or
     segments (#571). Called while a filter walks its input and again while ingest
@@ -193,6 +243,29 @@ def _looks_binary(data: bytes) -> bool:
         return True
     bad = len(data) - len(data.translate(None, _BINARY_CONTROLS))  # C speed on big files
     return bad > 2 + len(data) // 100
+
+
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def fold_breaks(s: str, rep: str, merge: str = "") -> str:
+    """Each line break of `s`, with the blanks (space, tab) on both sides of it, replaced by
+    `rep`, in linear time (#927: the regexes this replaces rescanned a long run of blanks from
+    every position). `merge`: "blank" folds breaks with only blanks between them into one
+    `rep` (the regex `(?:[ \\t]*NL)+[ \\t]*`); "empty" folds only adjacent breaks
+    (`[ \\t]*NL+[ \\t]*`); "" folds every break on its own (`[ \\t]*NL[ \\t]*`)."""
+    if "\n" not in s and "\r" not in s:
+        return s
+    parts = _LINE_BREAK.split(s)
+    last = len(parts) - 1
+    out = [parts[0].rstrip(" \t")]
+    for i in range(1, last + 1):
+        p = parts[i]
+        if i < last and ((merge == "blank" and not p.strip(" \t")) or (merge == "empty" and not p)):
+            continue
+        out.append(rep)
+        out.append(p.strip(" \t") if i < last else p.lstrip(" \t"))
+    return "".join(out)
 
 
 def check_line_budget(text: str) -> None:

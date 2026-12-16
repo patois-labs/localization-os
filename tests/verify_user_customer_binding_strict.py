@@ -41,7 +41,8 @@ with Session(engine) as s:
     s.refresh(cust)
     cid = cust.id
 bound = security.create_user("cb-bound@x.com", "Bound", Role.TRANSLATOR, _PW, customer_id=cid)
-_row, raw = apikeys.create_key(admin.id, "cb", scopes="api docs")
+# #1161: clearing a binding needs the admin scope.
+_row, raw = apikeys.create_key(admin.id, "cb", scopes="api docs admin")
 H = {"X-Loc-Token": raw}
 c = TestClient(app)
 

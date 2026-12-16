@@ -754,8 +754,13 @@ def test_account_onboarding_parity():
     before = c.get("/api/account", headers=hdr).json()
     pre_existing_keys = {"ok", "email", "name", "role", "ui_locale"}
     # ADR 0063 (2026-10-08) adds ui_theme, the per-account appearance; #751 adds
-    # scopes, the calling key's own grants.
-    assert set(before.keys()) == pre_existing_keys | {"onboarding", "ui_theme", "scopes"}, (
+    # scopes, the calling key's own grants; #919 adds sees_all_projects (Vendor Studio).
+    assert set(before.keys()) == pre_existing_keys | {
+        "onboarding",
+        "ui_theme",
+        "scopes",
+        "sees_all_projects",
+    }, (
         "onboarding must be ADDITIVE only - no pre-Phase-3 key added/removed",
         before.keys(),
     )

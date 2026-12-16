@@ -274,7 +274,10 @@ def _as_tree(doc) -> etree._ElementTree:
     if isinstance(doc, etree._ElementTree):
         return doc
     if isinstance(doc, (bytes, bytearray)):
-        return etree.ElementTree(etree.fromstring(bytes(doc)))
+        from app.filters.xml_guard import make_hardened_parser
+
+        # #1237: no huge tree, no entities, no DTD, no network (the caller budgets markup)
+        return etree.ElementTree(etree.fromstring(bytes(doc), make_hardened_parser()))
     if isinstance(doc, etree._Element):
         return etree.ElementTree(doc)
     raise TypeError(f"unsupported doc type for TBX evaluation: {type(doc)!r}")
@@ -287,8 +290,21 @@ def evaluate(doc) -> list[Finding]:
     root = tree.getroot()
     ids = set(root.xpath("//*/@id"))
     findings: list[Finding] = []
+    partners = None
     for ctx, asserts in _rules():
         for test, msg in asserts:
+            if ctx in _SIBLING_RULES:
+                # As XPath, the sibling axis rescans every sibling for every <sc>/<ec>:
+                # quadratic, minutes of CPU for a sub-MB strict upload (#897). Same node
+                # set in the same document order, from one linear pass.
+                if partners is None:
+                    partners = _sc_ec_partners(root)
+                tag, wanted = _SIBLING_RULES[ctx]
+                failed = etree.XPath(f"not({_xlate(test)})", namespaces=_NS)
+                for node in root.iter(f"{{{TBX_NS}}}{tag}"):
+                    if partners.get(node, False) == wanted and failed(node):
+                        findings.append(Finding("schematron", ctx, msg, _locator(node)))
+                continue
             m = _MATCHES_RE.match(test.strip())
             if m:
                 # rule *[@target]: valid iff URI-shaped OR an in-document IDREF.
@@ -308,6 +324,40 @@ def evaluate(doc) -> list[Finding]:
     return findings
 
 
+# The four .sch rule contexts with a sibling axis: context -> (element, partner wanted).
+_SIBLING_RULES = {
+    "tbx:sc[following-sibling::tbx:ec]": ("sc", True),
+    "tbx:ec[preceding-sibling::tbx:sc]": ("ec", True),
+    "tbx:sc[not(following-sibling::tbx:ec)]": ("sc", False),
+    "tbx:ec[not(preceding-sibling::tbx:sc)]": ("ec", False),
+}
+
+
+def _sc_ec_partners(root) -> dict:
+    """{element: partner?} for every tbx:sc (an <ec> sibling follows it) and tbx:ec (an <sc>
+    sibling precedes it): one pass over each parent's children. The dict holds the element
+    proxies, so root.iter() hands back the same (hashable) objects for the lookup."""
+    sc_tag, ec_tag = f"{{{TBX_NS}}}sc", f"{{{TBX_NS}}}ec"
+    out: dict = {}
+    for parent in root.iter():
+        kids = [c for c in parent if c.tag == sc_tag or c.tag == ec_tag]
+        if not kids:
+            continue
+        seen_sc = False
+        for kid in kids:
+            if kid.tag == ec_tag:
+                out[kid] = seen_sc
+            else:
+                seen_sc = True
+        seen_ec = False
+        for kid in reversed(kids):
+            if kid.tag == sc_tag:
+                out[kid] = seen_ec
+            else:
+                seen_ec = True
+    return out
+
+
 def _locator(node) -> str:
     tag = getattr(node, "tag", None)
     if isinstance(tag, str):
@@ -317,9 +367,78 @@ def _locator(node) -> str:
     return f"@{getattr(node, 'attrname', '?')} on {pn}"
 
 
-def relaxng_findings(doc) -> list[str]:
-    """Structural findings from the official TBX core RELAX NG (element set + nesting)."""
+#: #1069: the most error-path work RELAX NG may do inside the app process. lxml records the
+#: node path of every validation error, and libxml2 builds it by counting each ancestor's
+#: preceding siblings, so a document whose every element is wrong costs the sum, over its
+#: elements, of those counts (about 1.5 s at this bound; 40,000 bad siblings took a minute).
+#: Above it the document is validated in a child process with a wall-clock limit.
+RNG_INPROCESS_PATH_WORK = 20_000_000
+
+
+def _error_path_work(root, limit: int) -> int:
+    """Sum over elements of their ancestors' (and their own) preceding-sibling counts: what
+    libxml2 would count to name every element in an error. Stops once past `limit`."""
+    total = 0
+    stack = [(root, 0)]
+    while stack:
+        el, cost = stack.pop()
+        for i, child in enumerate(el):
+            c = cost + i
+            total += c
+            if total > limit:
+                return total
+            if len(child):
+                stack.append((child, c))
+    return total
+
+
+def _relaxng_in_child(data: bytes) -> list[str]:
+    """RELAX NG error strings from a child process (#1069), killed at
+    config.TBX_STRICT_RNG_TIMEOUT_S."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from app import config
+    from app.services import _tbx_rng_worker
+
+    timeout = config.TBX_STRICT_RNG_TIMEOUT_S
+    cmd = [
+        sys.executable,
+        "-I",
+        os.path.abspath(_tbx_rng_worker.__file__),
+        str(_require(RNG_NAME)),
+        str(timeout + 5),
+    ]
+    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
+    try:
+        # Fixed argv: this interpreter, -I, the bundled worker script, the schema and a number.
+        done = subprocess.run(  # noqa: S603
+            cmd, input=data, capture_output=True, timeout=timeout, check=False, **kw
+        )
+    except subprocess.TimeoutExpired:
+        return [
+            f"RELAX NG validation stopped after {timeout} seconds: the document has too many "
+            "structural errors to check. Fix them, or import it without strict validation."
+        ]
+    try:
+        errors = json.loads(done.stdout or b"null")
+    except ValueError:
+        errors = None
+    if done.returncode != 0 or not isinstance(errors, list):
+        return ["RELAX NG validation could not be completed for this document."]
+    return [str(e) for e in errors]
+
+
+def relaxng_findings(doc, data: bytes | None = None) -> list[str]:
+    """Structural findings from the vendored TBX core RELAX NG (element set + nesting).
+    `data`: the bytes `doc` was parsed from, if the caller has them (same line numbers)."""
     tree = _as_tree(doc)
+    if _error_path_work(tree.getroot(), RNG_INPROCESS_PATH_WORK) > RNG_INPROCESS_PATH_WORK:
+        if data is None:
+            data = bytes(doc) if isinstance(doc, (bytes, bytearray)) else etree.tostring(tree)
+        return _relaxng_in_child(data)
     rng = _relaxng()
     if rng.validate(tree):
         return []
@@ -332,7 +451,9 @@ def validate(doc) -> list[Finding]:
     carries our private namespace (see :func:`non_los_findings`)."""
     tree = _as_tree(doc)
     findings = list(evaluate(tree))
-    for msg in relaxng_findings(tree):
+    # The original bytes, when given, so a child validator reports the same line numbers.
+    raw = bytes(doc) if isinstance(doc, (bytes, bytearray)) else None
+    for msg in relaxng_findings(tree, raw):
         findings.append(Finding("relaxng", "", msg, ""))
     return findings
 

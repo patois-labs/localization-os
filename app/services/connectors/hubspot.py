@@ -181,6 +181,7 @@ import re
 
 from app.services.connectors import base, flow, harvest, webhooks  # noqa: F401
 from app.services.connectors.base import (
+    EMAIL_SHAPE,
     Connector,
     ConnectorError,
     ConnectorSpec,
@@ -338,7 +339,7 @@ _NEVER_SUFFIXES = ("_id", "_url", "_src", "_href", "_class", "_css", "_path", "_
 # which is not recoverable by re-translating. The NAME allowlist still overrides the name
 # heuristic, which is what an operator actually wants it for.
 _HUBL_SPAN_RE = HUBL_SPANS
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = EMAIL_SHAPE  # linear, length-capped (#1377)
 _URL_RE = re.compile(r"^(?:https?|ftp)://|^//[^/]|^www\.", re.I)
 _DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
@@ -1970,8 +1971,9 @@ def _hubspot_build_payload(prep, loc, seg0_target, mapping):
     sources = {str(u.p_index): u.text for u in prep.body_units}
     sources["title"] = prep.title_text
 
-    def _restore(key, value):
-        """(restored, reason|None). None reason = usable."""
+    def _restore(key, value, plain=False):
+        """(restored, reason|None). None reason = usable. #1428 ``plain``: a field written as
+        it is (the name, a meta property), where markup the source lacks is written as text."""
         from app.services.segment import ph_point
 
         spans = masks.get(key) or []
@@ -1979,6 +1981,10 @@ def _hubspot_build_payload(prep, loc, seg0_target, mapping):
         for i, span in enumerate(spans, start=1):
             source = source.replace(ph_point("h", i), span)
         out, ok = unmask_hubl(value, spans, source)
+        if ok and plain:
+            from app.filters.html_filter import escape_added_markup
+
+            return escape_added_markup(source, out, _HUBL_SPAN_RE), None
         if ok:
             return out, None
         log.warning(
@@ -1999,7 +2005,7 @@ def _hubspot_build_payload(prep, loc, seg0_target, mapping):
             "translatable text - not translated"
         )
     elif seg0_target is not None:
-        val, reason = _restore("title", seg0_target)
+        val, reason = _restore("title", seg0_target, plain=True)
         if reason:
             held["name"] = reason
         else:
@@ -2012,7 +2018,7 @@ def _hubspot_build_payload(prep, loc, seg0_target, mapping):
         if key not in mapping:
             held[prop] = "awaiting review (NEEDS_REVIEW)"
             continue
-        val, reason = _restore(key, mapping[key])
+        val, reason = _restore(key, mapping[key], plain=True)
         if reason:
             held[prop] = reason
         else:

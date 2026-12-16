@@ -278,6 +278,165 @@ def prepare_private_file(path: Path) -> None:
     os.close(fd)
 
 
+def shared_staging_dir_refusal(directory: str) -> str | None:
+    """Security run 5 (#1508): why `directory` is unsafe for staging a plaintext copy of the
+    database, or None when it is safe. #1553 extends this to every ancestor. A private 0700
+    temp directory made inside it is reopened by name, and any account that may write a
+    component (it is group- or
+    world-writable without the sticky bit) or that owns it can rename that temp directory
+    away and plant its own file before SQLite writes. No-op where there are no uids
+    (Windows)."""
+    import stat
+
+    if not hasattr(os, "getuid"):
+        return None
+    # #1553: SQLite resolves the full path again. Validate every component of both
+    # the spelled and resolved paths, including symlink ownership.
+    pending = [os.path.abspath(directory), os.path.realpath(directory)]
+    checked = set()
+    while pending:
+        component = pending.pop()
+        if component in checked:
+            continue
+        checked.add(component)
+        st = os.lstat(component)
+        if st.st_uid not in (0, os.getuid()):
+            return f"{component} belongs to another account"
+        if stat.S_ISLNK(st.st_mode):
+            pending.append(os.path.realpath(component))
+        elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+            return f"{component} is writable by other accounts and has no sticky bit"
+        parent = os.path.dirname(component)
+        if parent != component:
+            pending.append(parent)
+    return None
+
+
+class UnsafeStagingError(RuntimeError):
+    """A plaintext staging area failed its placement or identity check; nothing published."""
+
+
+class PrivateStage:
+    """Security run 5 (#1508): a private place beside `dst` to write a plaintext copy of the
+    database, then publish it as `dst`. Used by `db backup` and by the SQLCipher converter
+    (`db encrypt`/`decrypt`, scripts/convert_db_encryption.py).
+
+    The parent must pass shared_staging_dir_refusal. A fresh 0700 directory is made in it
+    and, on POSIX, held open (O_DIRECTORY|O_NOFOLLOW); the file is created relative to that
+    descriptor (O_EXCL|O_NOFOLLOW, 0600) and its device and inode are pinned. SQLite cannot
+    be handed a descriptor, so it opens `path` by name: `check()` runs before that open and
+    again before publishing, and refuses unless the directory entry still names the held
+    directory and the file in it is the pinned, owner-only, single-link file. Publishing
+    links or renames relative to the held descriptor, never through the name. Where there
+    are no uids or no dir_fd support (Windows) the old by-name behaviour is kept."""
+
+    def __init__(self, dst: str, prefix: str, name: str = "out.db"):
+        import tempfile
+
+        parent = os.path.dirname(os.path.abspath(dst))
+        why = shared_staging_dir_refusal(parent)
+        if why:
+            raise UnsafeStagingError(f"refusing to stage a plaintext copy there: {why}")
+        self.name = name
+        self.dir = tempfile.mkdtemp(prefix=prefix, dir=parent)
+        self.path = os.path.join(self.dir, name)
+        self._dfd = None
+        self._dir_id = self._file_id = None
+        self._pinned = (
+            hasattr(os, "getuid")
+            and {os.open, os.stat, os.link, os.rename, os.unlink} <= os.supports_dir_fd
+            and os.listdir in os.supports_fd
+        )
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            if self._pinned:
+                self._dfd = os.open(
+                    self.dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+                )
+                st = os.fstat(self._dfd)
+                self._dir_id = (st.st_dev, st.st_ino)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+                fd = os.open(name, flags, 0o600, dir_fd=self._dfd)
+                try:
+                    st = os.fstat(fd)
+                finally:
+                    os.close(fd)
+                self._file_id = (st.st_dev, st.st_ino)
+                self.check()  # before SQLite opens it by name
+            else:
+                os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600))
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def check(self) -> None:
+        """Raise UnsafeStagingError unless the staged directory and file are still ours."""
+        import stat
+
+        if not self._pinned:
+            st = os.lstat(self.path)
+            if not stat.S_ISREG(st.st_mode):
+                raise UnsafeStagingError(f"the staged file {self.path} is not a regular file")
+            return
+        st = os.lstat(self.dir)
+        held = os.fstat(self._dfd)
+        if (st.st_dev, st.st_ino) != self._dir_id or (
+            held.st_uid != os.getuid() or held.st_mode & 0o077
+        ):
+            raise UnsafeStagingError(f"the staging directory {self.dir} was replaced; not used")
+        fs = os.stat(self.name, dir_fd=self._dfd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(fs.st_mode)
+            or (fs.st_dev, fs.st_ino) != self._file_id
+            or fs.st_uid != os.getuid()
+            or fs.st_mode & 0o077
+            or fs.st_nlink != 1
+        ):
+            raise UnsafeStagingError(f"the staged file {self.path} is not private to this user")
+
+    def publish(self, dst: str, *, replace: bool) -> None:
+        """Check again, then make the staged file `dst`. replace=False never replaces
+        (FileExistsError if anything sits at dst); replace=True swaps the entry (a symlink
+        or foreign file at dst is replaced, never written)."""
+        self.check()
+        if self._pinned:
+            if replace:
+                os.rename(self.name, dst, src_dir_fd=self._dfd)
+            else:
+                os.link(self.name, dst, src_dir_fd=self._dfd, follow_symlinks=False)
+            return
+        if replace:
+            os.replace(self.path, dst)
+            return
+        try:
+            os.link(self.path, dst)
+        except FileExistsError:
+            raise
+        except OSError:
+            if os.name != "nt":
+                raise
+            os.rename(self.path, dst)  # no hard links here (FAT, some shares); never clobbers
+
+    def cleanup(self) -> None:
+        import shutil
+
+        if self._dfd is None:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            return
+        try:
+            for entry in os.listdir(self._dfd):
+                with contextlib.suppress(OSError):
+                    os.unlink(entry, dir_fd=self._dfd)
+            st = os.lstat(self.dir)
+            if (st.st_dev, st.st_ino) == self._dir_id:  # never remove what was planted there
+                os.rmdir(self.dir)
+        except OSError:
+            pass
+        finally:
+            os.close(self._dfd)
+            self._dfd = None
+
+
 # --- Connection pool + run admission (GitHub #99 / #100) ----------------------
 # THE CAPACITY TRIANGLE. These three settings are one design point, not three
 # independent knobs, and the 2026-09-06 night-stress flood is what makes that concrete:
@@ -831,8 +990,11 @@ LOCAL_OUTAGE_RETRIES = int(_get("LOCAL_OUTAGE_RETRIES", "5"))
 # stable system prefix (e.g. a big self-hosted instruction block); it is not a
 # reliable saver for stock segment translation. OpenAI (>1024-tok prompts) and
 # Gemini cache implicitly (no opt-in) — we only capture their reported cached-token
-# counts. Set PROMPT_CACHING=0 to drop the explicit Anthropic marker (cached-token
-# usage capture is unaffected).
+# counts. Plain MT with a style guide, context package or brief (#843 follow-up): that stable
+# head of the USER message is sent as its own cache_control block (run_completion
+# cache_prefix), so a head above the model's minimum (512 tokens on the 5.5 models) is
+# cache-read on every segment after the warm-up call. Set PROMPT_CACHING=0 to drop the
+# explicit Anthropic markers (cached-token usage capture is unaffected).
 PROMPT_CACHING = _get("PROMPT_CACHING", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Per-model MAX output-token ceiling, used to (a) size max_tokens from the input
@@ -1155,6 +1317,11 @@ REQUEST_MAX_ANON_BODY_BYTES = int(_get("REQUEST_MAX_ANON_BODY_BYTES", str(1024 *
 REQUEST_MAX_BODY_BYTES = int(
     _get("REQUEST_MAX_BODY_BYTES", str(MAX_UPLOAD_BYTES * 4 // 3 + 1024 * 1024))
 )
+#   * REQUEST_MAX_JSON_BODY_BYTES (#1246) caps a signed-in caller's body that is not a
+#     multipart upload on every route outside the base64 import list in
+#     app/web/body_limit.py: such a body is parsed whole (json.loads costs about 24 times its
+#     size in memory), so only the import routes that carry a file in JSON get the upload cap.
+REQUEST_MAX_JSON_BODY_BYTES = _get_num("REQUEST_MAX_JSON_BODY_BYTES", 4 * 1024 * 1024, minimum=1)
 
 # Security review 2026-09 (#224): zip-bomb guard for the OOXML formats (DOCX, XLSX). The
 # upload cap bounds the COMPRESSED file only; python-docx and openpyxl inflate every part
@@ -1252,6 +1419,10 @@ PDF_TOTAL_TIMEOUT_S = _get_num("PDF_TOTAL_TIMEOUT_S", 150, minimum=1)
 PDF_WORKER_MEMORY_MB = _get_num("PDF_WORKER_MEMORY_MB", 1024, minimum=256)
 PDF_WORKERS = _get_num("PDF_WORKERS", 4, minimum=1)
 PDF_ISOLATE = _get("PDF_ISOLATE", "1") != "0"
+# #1069: a strict TBX import whose RELAX NG errors could cost minutes in the app process (see
+# tbx_conformance.RNG_INPROCESS_PATH_WORK) is validated in a child process killed after this
+# many seconds; a valid document of any size validates in well under it.
+TBX_STRICT_RNG_TIMEOUT_S = _get_num("TBX_STRICT_RNG_TIMEOUT_S", 20, minimum=1)
 # Image localization (#546/#589): total-pixel cap per uploaded image, checked from the header
 # before decode (the per-side MAX_PIXEL_DIM guard alone allows 64 MP, about 256 MB of RGBA).
 IMAGE_MAX_TOTAL_PIXELS = max(int(_get("IMAGE_MAX_TOTAL_PIXELS", "25000000")), 1)

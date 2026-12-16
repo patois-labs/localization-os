@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from datetime import datetime
 
@@ -47,6 +48,7 @@ from app.services.connectors.store_common_leaf import (
     delete,
     get,
     list_connections,
+    target_safe,
 )
 
 __all__ = [
@@ -197,10 +199,12 @@ def _looks_like_auth_error(msg: str) -> bool:
 def _set_status(cid: int, status: str, message: str, *, tested=False, synced=False) -> None:
     with Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        from app.services.connectors import run_ctx
+
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1216 #1275: not a reused-id row
             return
         conn.status = status
-        conn.last_message = message[:300]
+        conn.last_message = target_safe(message, cid)[:300]
         if tested:
             conn.last_test = datetime.utcnow()
         if synced:
@@ -209,13 +213,20 @@ def _set_status(cid: int, status: str, message: str, *, tested=False, synced=Fal
         s.commit()
 
 
-def config_locales(cfg: dict | None, default: str = "fr-FR") -> list[str]:
+def config_locales(cfg: dict | None, default: str = "fr-FR", org_id=None) -> list[str]:
     """The locales a connection CONFIG names: its selected Language Set, else its free-text
-    target_locales, else its single target_locale, else `default` ("" gives an empty list)."""
-    from app.services import languages
+    target_locales, else its single target_locale, else `default` ("" gives an empty list).
+
+    `org_id` is the connection's org: a set of ANOTHER org reads as missing (security run 2),
+    so a row that already names one never leaks or fans out to that org's locales. A set
+    with no org, and a connection with no org, are unaffected."""
+    from app.services import access, languages
 
     cfg = cfg or {}
     ls = languages.get(cfg.get("language_set_id"))
+    org = access.org_scope_value(org_id)
+    if ls is not None and org is not None and getattr(ls, "org_id", None) not in (None, org):
+        ls = None
     if ls and ls.target_locales:
         return list(ls.target_locales)
     return languages.parse_locales(cfg.get("target_locales") or cfg.get("target_locale") or default)
@@ -270,7 +281,7 @@ def _config_locales(conn, override=None) -> list[str]:
 
     if override:
         return languages.parse_locales(override)
-    return config_locales(conn.config or {})
+    return config_locales(conn.config or {}, org_id=getattr(conn, "org_id", None))
 
 
 def bound_project_locales(conn) -> list[str] | None:
@@ -358,10 +369,50 @@ def _add_missing_locales(s: Session, project_id: int, locales) -> None:
         for tl in s.exec(select(TargetLocale).where(TargetLocale.project_id == project_id)).all()
     }
     for loc in locales:
+        if not locale_shape_ok(loc):
+            continue  # #1413: a stored config from before the write check; never a row
         key = languages_catalog.normalize(loc)
         if key and key not in existing:
             s.add(TargetLocale(project_id=project_id, locale=loc))
             existing.add(key)
+
+
+# #1413: the shape of a language code a connection may name (BCP 47 subtags, or a wire
+# spelling with "_"): letters, digits, "-" and "_" only, so no control character, markup or
+# path can be stored as a language and later reach a terminal, a page or a file name
+_LOCALE_SHAPE = re.compile(r"[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8}){0,8}")
+_LOCALE_TEXT = re.compile(r"[A-Za-z0-9_\-, \t\r\n]*")
+CONFIG_LOCALE_KEYS = ("target_locales", "target_locale", "source_locale")
+
+
+def locale_shape_ok(code) -> bool:
+    return isinstance(code, str) and _LOCALE_SHAPE.fullmatch(code.strip()) is not None
+
+
+def refuse_bad_config_locales(cfg, previous=None) -> None:
+    """#1413: a connection's language settings (target_locales, target_locale,
+    source_locale), as a comma/space list or a list, hold only language codes. A value
+    equal to the stored one is not re-checked (a legacy row stays editable). Raises
+    ConnectorError (400) without echoing the value."""
+    from app.services.connectors.base import ConnectorError
+
+    for key in CONFIG_LOCALE_KEYS:
+        if key not in (cfg or {}):
+            continue
+        value = cfg[key]
+        if value is None or (previous is not None and value == previous.get(key)):
+            continue
+        parts = list(value) if isinstance(value, (list, tuple)) else [str(value)]
+        ok = all(isinstance(p, str) and _LOCALE_TEXT.fullmatch(p) for p in parts) and all(
+            locale_shape_ok(code) for p in parts for code in p.replace(",", " ").split()
+        )
+        if not ok:
+            err = ConnectorError(
+                f"{key} must list language codes such as fr-FR or pt_BR (letters, digits, "
+                "'-' or '_', separated by commas or spaces)."
+            )
+            err.status = 400
+            raise err
 
 
 def _latest_doc(s: Session, conn: Connection) -> Document | None:
@@ -508,6 +559,14 @@ def _airtable_retarget_error(
 # straight to content readers see (live edit), per kind. ServiceNow and Notion shipped
 # with it (review gates 2026-10-10); Jira jql and Confluence space_key joined on 2026-10-11
 # (#419 residual, the maintainer's B-scope decision).
+_GIT_SCOPE_ADMIN = (
+    "base_branch",
+    "locale_style",
+    "plural_style",
+    "source_locale",
+    "source_language",
+    "branch_pattern",
+)
 SCOPE_ADMIN_FIELDS = {
     "servicenow": ("knowledge_base", "kb_category"),
     # Notion: the root decides which shared pages the stored token reads and writes under
@@ -516,15 +575,190 @@ SCOPE_ADMIN_FIELDS = {
     # #419 (2026-10-11 B-scope): the Jira JQL and the Confluence space key are the
     # declared scope every caller request is ANDed against; blank means "anything the
     # stored token can read", so clearing one widens it as much as changing it.
-    "jira": ("jql",),
+    # Run 2 (#877): target_mode / target_field pick which issue
+    # field a Jira push overwrites (a summary or description is the customer's source).
+    "jira": ("jql", "target_mode", "target_field"),
     # Confluence cql (gate 2026-10-11): a scope CQL with no space key is the whole scope,
     # so it is as wide a lever as space_key.
     "confluence": ("space_key", "cql"),
+    # Run 2 (#877, #878, #879): the remaining fields that pick which part of an account-wide
+    # credential's reach a run reads and writes. The Salesforce api_version is a path
+    # segment of every call the stored token makes.
+    "zendesk": ("section_id", "category_id", "label_names"),
+    "zoho": ("org_id", "department_id", "category_id"),
+    "helpscout": ("collection_map",),
+    # Run 5 (#1433): the language field and i18n model decide which document or field slot
+    # is the source; the source itself (source_locale, else the first language) is checked
+    # as a whole in scope_admin_error (SOURCE_OF).
+    "sanity": ("dataset", "document_types", "language_field", "i18n_model"),
+    "wordpress": ("source_status", "post_types", "source_category", "source_tag"),
+    "sitecore": ("root_path", "source_locale"),
+    # Run 3 (#1050): the Salesforce username is the JWT subject the stored key signs as, and
+    # record_type_id / space_id / environment / folder, category and help-centre ids pick
+    # which part of the account a stored token reaches (blank means the whole account).
+    # Run 3 (#1107): source_locale decides which remote slot is the source; changing it
+    # turns the real source slot into a write target.
+    "salesforce": ("api_version", "username", "record_type_id"),
+    "contentful": ("space_id", "environment", "source_locale"),
+    "intercom": ("help_center_id",),
+    "strapi": ("source_locale",),
+    "akeneo": ("source_locale",),
+    # Run 5 (#1432): the OAuth scope the stored client credentials mint a token for, and the
+    # user a password grant signs in as.
+    "drupal": ("source_locale", "oauth_scope", "username", "api_prefix"),
+    # Run 4 (#1220): which branch a git run reads from and opens its PR against, the locale
+    # spelling its path patterns resolve with, and the working branch name. source_paths is
+    # narrow-only (NARROW_KEYS, checked below). Run 5 (#1498): git_core.load_settings also
+    # reads locale_style and plural_style on every git kind (declared or not), and the sync
+    # project takes its source from the source_language alias.
+    "github": _GIT_SCOPE_ADMIN,
+    "gitlab": _GIT_SCOPE_ADMIN,
+    "bitbucket": _GIT_SCOPE_ADMIN,
+    # Run 4 (#1222): which source attribute is written into which LIVE product attribute
+    # (Plytix has no draft); skus is narrow-only.
+    "plytix": ("attribute_map", "source_locale"),
+    # Run 4 (#1271, #1272): the source language decides which remote slot is the source,
+    # the #1107 rule for the kinds it missed.
+    "document360": ("category_id", "project_version_id", "source_lang"),
+    "freshdesk": ("folder_id", "category_id", "source_lang"),
+    "mcp_cms": ("source_locale", "locales", "fields"),
+    "hubspot": ("source_language",),
+    # Run 4 (#1276): which column is the source and which columns a run PATCHes live.
+    "airtable": ("source_field", "target_field", "naming_pattern"),
 }
 # Fields compared exactly (only outer whitespace ignored): a JQL string literal or a
 # Confluence personal space key (~accountid) / CQL literal is not safe to fold to lower case.
-SCOPE_CASE_SENSITIVE = {("jira", "jql"), ("confluence", "space_key"), ("confluence", "cql")}
-LIVE_EDIT_ADMIN_FIELDS = {"servicenow": ("update_published",)}
+SCOPE_CASE_SENSITIVE = {
+    ("jira", "jql"),
+    ("confluence", "space_key"),
+    ("confluence", "cql"),
+    ("jira", "target_field"),
+    ("zendesk", "label_names"),
+    ("helpscout", "collection_map"),
+    ("sanity", "dataset"),
+    ("sanity", "document_types"),
+    ("sitecore", "root_path"),
+    ("salesforce", "api_version"),
+    ("salesforce", "record_type_id"),
+    ("contentful", "space_id"),
+    ("contentful", "environment"),
+    ("intercom", "help_center_id"),
+    ("document360", "category_id"),
+    ("document360", "project_version_id"),
+    ("wordpress", "source_category"),
+    ("wordpress", "source_tag"),
+    ("github", "base_branch"),
+    ("gitlab", "base_branch"),
+    ("bitbucket", "base_branch"),
+    ("github", "branch_pattern"),
+    ("gitlab", "branch_pattern"),
+    ("bitbucket", "branch_pattern"),
+    ("plytix", "attribute_map"),
+    ("mcp_cms", "fields"),
+    ("airtable", "source_field"),
+    ("airtable", "target_field"),
+    ("airtable", "naming_pattern"),
+    ("drupal", "oauth_scope"),
+    ("drupal", "api_prefix"),
+    ("sanity", "language_field"),
+}
+
+
+def _sanity_source(cfg: dict) -> str:
+    """sanity._source_locale on a config: source_locale resolved against the languages
+    (case-insensitive, to the configured spelling), else the first language."""
+    from app.services.connectors.sanity import _parse_names
+
+    langs = _parse_names(cfg.get("languages"))
+    src = str(cfg.get("source_locale") or "").strip()
+    if src:
+        return {x.lower(): x for x in langs}.get(src.lower(), src)
+    return langs[0] if langs else ""
+
+
+# Run 5 (#1433): kinds whose source slot comes from more than one key: a non-admin edit of
+# a credentialed connection may not change the source they resolve to together.
+SOURCE_OF = {"sanity": (("source_locale", "languages"), _sanity_source)}
+# Run 4 (#1220): list keys whose items are case-sensitive paths (a narrowing must keep the
+# exact spelling of a stored pattern).
+_GIT_KINDS = ("github", "gitlab", "bitbucket")
+# Run 2 (#878): every flag that makes a run write straight to content readers see.
+LIVE_EDIT_ADMIN_FIELDS = {
+    "jira": ("translate_comments",),  # #1568: replies are live content
+    "servicenow": ("update_published",),
+    "wordpress": ("publish",),
+    "helpscout": ("publish",),
+    "freshdesk": ("publish",),
+    "intercom": ("publish",),
+    "zoho": ("publish",),
+    "salesforce": ("publish", "refresh_online"),
+    "document360": ("publish",),
+    "mcp_cms": ("publish_after_write",),
+    # Run 3 (#1051): Drupal edit_published rewrites PUBLISHED translations in place.
+    "drupal": ("edit_published",),
+}
+# Run 3 (#1051): live-edit switches shaped as a value, not a flag: setting the key to one of
+# these values (after strip + lower) is the admin-only change. HubSpot content_state=published
+# reads, probes and writes the live page or post instead of its draft.
+LIVE_EDIT_ADMIN_VALUES = {"hubspot": {"content_state": ("published",)}}
+# Inverted live-edit flags: ON (the default) keeps writes as drafts, so turning it OFF is the
+# admin-only change. Zendesk reads "0" / "false" / "no" as off (zendesk.py).
+LIVE_EDIT_OFF_ADMIN_FIELDS = {"zendesk": ("draft",)}
+
+# Config keys only a run (or the server itself) writes: id maps, content hashes, webhook
+# registrations, child-page maps, the private-lane markers. A caller who plants one steers the
+# next run with the stored credential (#855 confluence_children -> PUT any page, #858
+# airtable_webhook -> DELETE any Airtable path, #880 lane_of / lane_project_id -> adopted as
+# another project's run lane). A non-admin may not write them through any config writer.
+SERVER_OWNED_KEYS = frozenset(
+    {
+        "airtable_field_ids",
+        "airtable_pending_records",
+        "airtable_webhook",
+        "confluence_children",
+        "contentful_blocked",
+        "contentful_blocked_src",
+        "gdocs_seen",
+        "hubspot_variants",
+        "jira_pending",
+        "jira_pending_dropped",
+        "lane_cred_sig",
+        "last_sync",
+        "lane_of",
+        "lane_project_id",
+        "notion_edited_src",
+        "plytix_patch_semantics",
+        "servicenow_numbers",
+        "servicenow_parked",
+        "servicenow_parked_why",
+        "sf_field_map",
+        "shopify_registered",
+        "sync_next_at",
+        "sync_actor",  # #1596: only the schedule service chooses its budget owner
+        "wordpress_polylang_mode",
+    }
+)
+SERVER_OWNED_SUFFIXES = (
+    "_hashes",
+    "_watermark",
+    "_written",
+    "_branch_state",
+    "_target_tags",
+    "_target_prints",
+    "_children",
+    "_pending",
+    "_edited_src",
+    "_cursor",
+)
+SERVER_OWNED_REFUSED = (
+    "{key!r} is run state the server keeps for this connection; only an admin can set it."
+)
+
+
+def is_server_owned_key(key) -> bool:
+    k = str(key or "")
+    return k in SERVER_OWNED_KEYS or k.endswith(SERVER_OWNED_SUFFIXES)
+
 
 SCOPE_CHANGE_REFUSED = (
     "Only an admin can change the {label} of a {name} connection that holds a saved "
@@ -534,10 +768,57 @@ LIVE_EDIT_REFUSED = (
     "Only an admin can turn on {label}: with it on, a run edits content readers see at once, "
     "with no review step."
 )
+SCOPE_WIDEN_REFUSED = (
+    "Only an admin can widen the {label} of a {name} connection that holds a saved "
+    "credential (it decides what that credential reads and writes). You can narrow it: "
+    "a subset of the list, a lower number, the same id."
+)
+LIVE_EDIT_OFF_REFUSED = (
+    "Only an admin can turn off {label}: with it off, a run edits content readers see at once, "
+    "with no review step."
+)
 
 
 def _truthy_cfg(v) -> bool:
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _off_cfg(v) -> bool:
+    """An explicit off value of a default-on flag (unset or blank means on)."""
+    return v is not None and str(v).strip().lower() in ("0", "false", "no")
+
+
+def _narrow_keys(kind: str) -> tuple:
+    from app.services.project_automation import NARROW_KEYS
+
+    return NARROW_KEYS.get(kind, ())
+
+
+def _widens_scope(kind: str, key: str, new, old) -> bool:
+    """project_automation._widens: one comparator for the connection screens and the project
+    bind path (run 5 #1462 moved the exact git source_paths rule of #1220 into it)."""
+    from app.services.project_automation import _widens
+
+    return _widens(key, new, old, kind)
+
+
+def undeclared_config_keys(conn, new_cfg) -> list:
+    """Config keys in `new_cfg` that the connection's kind does not declare as a non-secret
+    setting and whose value differs from the stored one (run 5 hardening after #1390 /
+    #1498: connectors read some undeclared aliases). Server-owned run state is left to
+    scope_admin_error, which refuses it with its own message."""
+    if conn is None or not isinstance(new_cfg, dict):
+        return []
+    from app.services import connectors as _reg
+
+    sp = _reg.spec(conn.kind)
+    declared = {f.name for f in (sp.config_fields if sp else []) if not f.secret}
+    old = conn.config or {}
+    return [
+        str(k)
+        for k, v in new_cfg.items()
+        if k not in declared and not is_server_owned_key(k) and v != old.get(k)
+    ]
 
 
 def scope_admin_error(
@@ -557,7 +838,11 @@ def scope_admin_error(
     * SCOPE_ADMIN_FIELDS: on an existing connection that holds a credential, a non-admin
       may not change the value at all (no own-credential escape: a partial re-entry would
       merge over the stored secret). Creating a connection with your own credential is
-      unaffected."""
+      unaffected.
+    * LIVE_EDIT_OFF_ADMIN_FIELDS: the same rule for a draft flag that is on by default:
+      turning it OFF is admin only.
+    * Server-owned run state (is_server_owned_key): a non-admin may not set or change it on
+      create or update (the same value posted back unchanged is allowed)."""
     if caller_is_admin or not isinstance(new_cfg, dict):
         return ""
     from app.services import connectors as _reg
@@ -567,9 +852,22 @@ def scope_admin_error(
     name = sp.name if sp else kind
     old = (getattr(conn, "config", None) or {}) if conn is not None else {}
     refusal = ""
-    for key in LIVE_EDIT_ADMIN_FIELDS.get(kind, ()):
+    for key in new_cfg:
+        if is_server_owned_key(key) and new_cfg.get(key) != old.get(key):
+            refusal = SERVER_OWNED_REFUSED.format(key=str(key))
+            break
+    for key in () if refusal else LIVE_EDIT_ADMIN_FIELDS.get(kind, ()):
         if key in new_cfg and _truthy_cfg(new_cfg.get(key)) and not _truthy_cfg(old.get(key)):
             refusal = LIVE_EDIT_REFUSED.format(label=repr(labels.get(key, key)))
+            break
+    for key, live in () if refusal else LIVE_EDIT_ADMIN_VALUES.get(kind, {}).items():
+        new_v = str(new_cfg.get(key) or "").strip().lower()
+        if key in new_cfg and new_v in live and str(old.get(key) or "").strip().lower() != new_v:
+            refusal = LIVE_EDIT_REFUSED.format(label=repr(labels.get(key, key)))
+            break
+    for key in () if refusal else LIVE_EDIT_OFF_ADMIN_FIELDS.get(kind, ()):
+        if key in new_cfg and _off_cfg(new_cfg.get(key)) and not _off_cfg(old.get(key)):
+            refusal = LIVE_EDIT_OFF_REFUSED.format(label=repr(labels.get(key, key)))
             break
     if not refusal and conn is not None:
         from app.services.connectors.store_part2 import _has_credential
@@ -582,6 +880,23 @@ def scope_admin_error(
                     new_v, old_v = new_v.lower(), old_v.lower()
                 if key in new_cfg and new_v != old_v:
                     refusal = SCOPE_CHANGE_REFUSED.format(
+                        label=labels.get(key, key).lower(), name=name
+                    )
+                    break
+            src_keys, source_of = SOURCE_OF.get(kind, ((), None))
+            if (
+                not refusal
+                and source_of is not None
+                and any(k in new_cfg for k in src_keys)
+                and source_of({**old, **new_cfg}) != source_of(old)
+            ):
+                refusal = SCOPE_CHANGE_REFUSED.format(label="source language", name=name)
+            # Run 4 (#1221, #1220, #1222): the keys a manager may only NARROW on a project
+            # lane (project_automation.NARROW_KEYS) are narrow-only here too, with the same
+            # widening test, so the connection screens are no wider than the bind path.
+            for key in () if refusal else _narrow_keys(kind):
+                if key in new_cfg and _widens_scope(kind, key, new_cfg.get(key), old.get(key)):
+                    refusal = SCOPE_WIDEN_REFUSED.format(
                         label=labels.get(key, key).lower(), name=name
                     )
                     break

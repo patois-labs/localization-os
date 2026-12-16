@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import func
 from sqlmodel import Session, select
 
+from app import config
 from app.models import (
     Glossary,
     GlossaryConcept,
@@ -462,12 +462,86 @@ def to_v1(session: Session, glossary_id: int) -> dict:
     return doc
 
 
+class ContentMatchIndex:
+    """#1226/#1379: every stored term of the glossary, read in one query, for
+    :func:`_match_doc_concept_by_content`. A key is (casefolded surface, homonym group, base
+    language of the term's locale; "" for a blank locale, which only matches a blank one, as
+    ``_lang_base_match`` does). Each key keeps its concept ids in ascending order, overall and
+    per domain and per definition, so a match is the first id not yet claimed by this import:
+    a read pointer skips claimed ids once, never again (the claimed set only grows). No
+    per-candidate ``session.get``: domain and definition are in the snapshot. A snapshot is
+    enough: a concept the import changes is claimed from then on, so later lookups never need
+    its new state."""
+
+    def __init__(self, rows):
+        self._all: dict = {}
+        self._by_domain: dict = {}
+        self._by_definition: dict = {}
+        self._head: dict = {}
+        for cid, tloc, tterm, chg, domain, definition in rows:
+            key = ((tterm or "").casefold(), chg or "", _base_lang_key(tloc))
+            ids_ = self._all.setdefault(key, [])
+            if ids_ and ids_[-1] == cid:
+                continue  # rows arrive ordered by concept id: one entry per concept and key
+            ids_.append(cid)
+            self._by_domain.setdefault((key, domain or ""), []).append(cid)
+            self._by_definition.setdefault((key, definition or ""), []).append(cid)
+
+    def _first(self, table: dict, key, exclude: set[int]) -> int | None:
+        ids_ = table.get(key)
+        if not ids_:
+            return None
+        slot = (id(table), key)
+        i = self._head.get(slot, 0)
+        while i < len(ids_) and ids_[i] in exclude:
+            i += 1
+        self._head[slot] = i
+        return ids_[i] if i < len(ids_) else None
+
+    def best(self, keys, domain: str, definition: str, exclude: set[int]) -> int | None:
+        """The lowest unclaimed id with the same domain, else the same definition, else any."""
+        for table, extra in ((self._by_domain, domain), (self._by_definition, definition)):
+            if not extra:
+                continue
+            found = [self._first(table, (k, extra), exclude) for k in keys]
+            found = [c for c in found if c is not None]
+            if found:
+                return min(found)
+        found = [self._first(self._all, k, exclude) for k in keys]
+        found = [c for c in found if c is not None]
+        return min(found) if found else None
+
+
+def _base_lang_key(loc) -> str:
+    return (loc or "").lower().split("-")[0]
+
+
+def content_match_index(session: Session, glossary_id: int) -> ContentMatchIndex:
+    """#1226: the :class:`ContentMatchIndex` of the glossary, built in one query per import."""
+    return ContentMatchIndex(
+        session.exec(
+            select(
+                GlossaryConcept.id,
+                GlossaryTerm.locale,
+                GlossaryTerm.term,
+                GlossaryConcept.homonym_group,
+                GlossaryConcept.domain,
+                GlossaryConcept.definition,
+            )
+            .join(GlossaryTerm, GlossaryTerm.concept_id == GlossaryConcept.id)
+            .where(GlossaryConcept.glossary_id == glossary_id)
+            .order_by(GlossaryConcept.id, GlossaryTerm.id)
+        ).all()
+    )
+
+
 def _match_doc_concept_by_content(
     session: Session,
     glossary_id: int,
     cdoc: dict,
     hg_doc: str,
     exclude: set[int],
+    index: ContentMatchIndex | None = None,
 ) -> GlossaryConcept | None:
     """Content-identity reconcile for an id-less / id-changed re-import (H-4/H-5, T2 hand-off
     #3/#4). Resolve a document concept to the STORED concept of the same identity so three
@@ -482,7 +556,11 @@ def _match_doc_concept_by_content(
       just created in its own first pass. Among the remaining candidates in the doc concept's
       homonym group, an exact ``domain`` then ``definition`` discriminator wins; failing that the
       lowest-id candidate (group ordinal) is a deterministic match. When NO candidate remains the
-      caller mints a NEW concept rather than stealing one."""
+      caller mints a NEW concept rather than stealing one.
+
+    ``index`` (#1226, #1379): :func:`content_match_index`, built once per import, and passed
+    with the SAME growing ``exclude`` set on every call. Without it the match is built from
+    this glossary's terms on each call (small callers and tests only)."""
     doc_terms = [
         ((t.get("locale") or ""), t.get("term"))
         for t in (cdoc.get("terms") or [])
@@ -490,47 +568,20 @@ def _match_doc_concept_by_content(
     ]
     if not doc_terms:
         return None
-    cand_ids: list[int] = []
-    seen: set[int] = set()
-    for loc, surf in doc_terms:
-        want = (surf or "").casefold()
-        for cid, tloc, tterm, chg in session.exec(
-            select(
-                GlossaryConcept.id,
-                GlossaryTerm.locale,
-                GlossaryTerm.term,
-                GlossaryConcept.homonym_group,
-            )
-            .join(GlossaryTerm, GlossaryTerm.concept_id == GlossaryConcept.id)
-            .where(
-                GlossaryConcept.glossary_id == glossary_id,
-                func.lower(GlossaryTerm.term) == (surf or "").lower(),
-            )
-        ).all():
-            if cid in exclude or cid in seen:
-                continue
-            if (chg or "") != (hg_doc or ""):
-                continue
-            if (tterm or "").casefold() != want:
-                continue
-            if (tloc or "") == (loc or "") or _lang_base_match(tloc or "", loc or ""):
-                cand_ids.append(cid)
-                seen.add(cid)
-    if not cand_ids:
-        return None
-    doc_domain = _sanitize(cdoc.get("domain", ""))
-    doc_def = _sanitize(cdoc.get("definition", ""))
-    if doc_domain:
-        for cid in cand_ids:
-            c = session.get(GlossaryConcept, cid)
-            if c is not None and (c.domain or "") == doc_domain:
-                return c
-    if doc_def:
-        for cid in cand_ids:
-            c = session.get(GlossaryConcept, cid)
-            if c is not None and (c.definition or "") == doc_def:
-                return c
-    return session.get(GlossaryConcept, min(cand_ids))
+    if index is None:
+        index = content_match_index(session, glossary_id)
+    keys = list(
+        dict.fromkeys(
+            ((surf or "").casefold(), hg_doc or "", _base_lang_key(loc)) for loc, surf in doc_terms
+        )
+    )
+    cid = index.best(
+        keys,
+        _sanitize(cdoc.get("domain", "")),
+        _sanitize(cdoc.get("definition", "")),
+        exclude,
+    )
+    return session.get(GlossaryConcept, cid) if cid is not None else None
 
 
 def _refuse_doc_source_surface_collisions(session: Session, glossary_id: int, doc: dict) -> None:
@@ -552,15 +603,34 @@ def _refuse_doc_source_surface_collisions(session: Session, glossary_id: int, do
             if t.get("term") and _valid_status(t.get("status")) in TermStatus.USABLE
         }
 
-    def _concept_source_map(cdoc: dict) -> dict[tuple[str, str], set[str]]:
-        """(source_locale, surface) -> {target locales} for one doc concept. M-7 (LT3-1): when
+    # #1056: the target locales of an inferred source term are its concept's locales minus
+    # its own. Building that set per term made one concept of N terms at N locales cost N^2
+    # time and memory (10k terms, about 380 KB, took several GB). Each key now holds
+    # (raw locales, exact): exact=False means "raw minus the key's own locale", and raw is the
+    # concept's one shared set. Work on colliding keys (the only place sets are combined)
+    # is counted and capped.
+    work = 0
+    work_cap = 10 * config.MAX_DOCUMENT_ROWS
+
+    def charge(n: int) -> None:
+        nonlocal work
+        work += n
+        if work > work_cap:
+            raise ConceptError(
+                "This glossary file repeats the same source terms across too many concepts "
+                "and locales to check. Nothing was imported. Split it into smaller files."
+            )
+
+    def _concept_source_map(cdoc: dict) -> dict[tuple[str, str], tuple[set[str], bool]]:
+        """(source_locale, surface) -> ({target locales}, exact) for one doc concept; with
+        exact False the key's own source locale is not a target. M-7 (LT3-1): when
         the concept carries an explicit ``bindings`` block use IT (the actual source surfaces +
         their target locales), so a both-directions glossary -- where a term is a SOURCE in one
         concept and a TARGET in another -- is not read as a collision (its bindings occupy
         DIFFERENT (source_locale, target_locale) keys, LAW-TERM-18). Fall back to inferring from
         the term locales only for a pre-T1b document that carries no bindings."""
         blist = cdoc.get("bindings")
-        out: dict[tuple[str, str], set[str]] = {}
+        out: dict = {}
         if isinstance(blist, list) and blist:
             for b in blist:
                 if not isinstance(b, dict):
@@ -572,35 +642,48 @@ def _refuse_doc_source_surface_collisions(session: Session, glossary_id: int, do
                 tl = b.get("target_locale") or ""
                 if src_locs and sl not in src_locs:
                     continue
-                out.setdefault((sl, st), set()).add(tl)
+                out.setdefault((sl, st), (set(), True))[0].add(tl)
             return out
         usable = [
             t
             for t in (cdoc.get("terms") or [])
             if t.get("term") and _valid_status(t.get("status")) in TermStatus.USABLE
         ]
+        locales = {(tt.get("locale") or "") for tt in usable}  # once per concept
         for t in usable:
             loc, surface = (t.get("locale") or ""), t.get("term")
             if loc not in src_locs:
                 continue
-            tgt_locs = {
-                (tt.get("locale") or "") for tt in usable if (tt.get("locale") or "") != loc
-            }
-            out.setdefault((loc, surface), set()).update(tgt_locs)
+            out.setdefault((loc, surface), (locales, False))
         return out
 
-    # (source_locale, surface) -> (concept_index, homonym_group, {target locales})
-    seen: dict[tuple[str, str], tuple[int, str, set]] = {}
+    def targets_empty(loc: str, raw: set, loc_real: bool) -> bool:
+        if len(raw) > 1:
+            return False
+        return not raw or (loc in raw and not loc_real)
+
+    def targets_meet(loc: str, a: set, a_real: bool, b: set, b_real: bool) -> bool:
+        small, big = (a, b) if len(a) <= len(b) else (b, a)
+        charge(len(small))
+        both_real = a_real and b_real
+        return any(t in big for t in small if t != loc or both_real)
+
+    # (source_locale, surface) -> (concept_index, homonym_group, {raw target locales},
+    # whether the source locale itself is a real target, whether the set is our own copy)
+    seen: dict[tuple[str, str], tuple] = {}
     for idx, cdoc in enumerate(concepts):
         hg = (cdoc.get("homonym_group") or "").strip()
-        for (loc, surface), tgt_locs in _concept_source_map(cdoc).items():
+        for (loc, surface), (raw, exact) in _concept_source_map(cdoc).items():
+            real = exact and loc in raw
             prev = seen.get((loc, surface))
             if prev is None:
-                seen[(loc, surface)] = (idx, hg, tgt_locs)
+                seen[(loc, surface)] = (idx, hg, raw, real, False)
                 continue
-            prev_idx, prev_hg, prev_tgts = prev
+            prev_idx, prev_hg, prev_raw, prev_real, owned = prev
             same_group = hg and prev_hg and hg == prev_hg
-            conflict = bool(tgt_locs & prev_tgts) or (not tgt_locs and not prev_tgts)
+            conflict = targets_meet(loc, raw, real, prev_raw, prev_real) or (
+                targets_empty(loc, raw, real) and targets_empty(loc, prev_raw, prev_real)
+            )
             if not same_group and conflict:
                 raise ConceptError(
                     f"the document has two concepts (#{prev_idx} and #{idx}) that would "
@@ -608,7 +691,12 @@ def _refuse_doc_source_surface_collisions(session: Session, glossary_id: int, do
                     "group them with a shared homonym_group, or reduce them to one concept."
                 )
             # disjoint target locales: the normal multi-language case — merge the target set.
-            seen[(loc, surface)] = (prev_idx, prev_hg, prev_tgts | tgt_locs)
+            if not owned:
+                charge(len(prev_raw))
+                prev_raw = set(prev_raw)
+            charge(len(raw))
+            prev_raw |= raw
+            seen[(loc, surface)] = (prev_idx, prev_hg, prev_raw, prev_real or real, True)
 
 
 def _apply_doc_bindings(
@@ -625,6 +713,37 @@ def _apply_doc_bindings(
             if isinstance(b, dict) and (b.get("target_term") or "").strip():
                 counters["sibling_targets_skipped"] += 1
         return
+    # #1534: one indexed view of the concept, not growing table scans per binding.
+    terms = {
+        (t.locale, t.term): t
+        for t in session.exec(
+            select(GlossaryTerm).where(GlossaryTerm.concept_id == concept.id)
+        ).all()
+    }
+    entries = {
+        (e.term_id, e.target_locale): e
+        for e in session.exec(
+            select(GlossaryEntry).where(
+                GlossaryEntry.glossary_id == glossary_id, GlossaryEntry.concept_id == concept.id
+            )
+        ).all()
+    }
+
+    def term_for(locale, surface):
+        key = (locale, surface)
+        if key not in terms:
+            from app.services.glossary_concepts_part5 import MAX_CONCEPT_TERMS
+
+            if len(terms) >= MAX_CONCEPT_TERMS:
+                raise ConceptError("A glossary concept has too many terms. Nothing was imported.")
+            term = GlossaryTerm(
+                concept_id=concept.id, locale=locale, term=surface, status=TermStatus.ADMITTED
+            )
+            session.add(term)
+            session.flush()
+            terms[key] = term
+        return terms[key]
+
     for b in blist:
         if not isinstance(b, dict):
             continue
@@ -634,39 +753,17 @@ def _apply_doc_bindings(
         sl = b.get("source_locale") or ""
         tl = b.get("target_locale") or ""
         tt = (b.get("target_term") or "").strip()
-        src = session.exec(
-            select(GlossaryTerm).where(
-                GlossaryTerm.concept_id == concept.id,
-                GlossaryTerm.locale == sl,
-                GlossaryTerm.term == st,
-            )
-        ).first()
-        if src is None:
-            src = _upsert_term(session, concept.id, sl, st, status=TermStatus.ADMITTED)
+        src = term_for(sl, st)
         ttid = None
         if tt:
-            tgt = session.exec(
-                select(GlossaryTerm).where(
-                    GlossaryTerm.concept_id == concept.id,
-                    GlossaryTerm.locale == tl,
-                    GlossaryTerm.term == tt,
-                )
-            ).first()
-            if tgt is None:
-                tgt = _upsert_term(session, concept.id, tl, tt, status=TermStatus.ADMITTED)
+            if (tl, tt) not in terms:
                 counters["terms_created_from_bindings"] += 1
+            tgt = term_for(tl, tt)
             ttid = tgt.id
         ov = b.get("meta_overrides")
         if not isinstance(ov, dict):
             ov = None
-        e = session.exec(
-            select(GlossaryEntry).where(
-                GlossaryEntry.glossary_id == glossary_id,
-                GlossaryEntry.concept_id == concept.id,
-                GlossaryEntry.term_id == src.id,
-                GlossaryEntry.target_locale == tl,
-            )
-        ).first()
+        e = entries.get((src.id, tl))
         if e is None:
             e = GlossaryEntry(
                 glossary_id=glossary_id,
@@ -684,6 +781,7 @@ def _apply_doc_bindings(
                 meta_overrides=ov,
             )
             session.add(e)
+            entries[(src.id, tl)] = e
         else:
             e.target_term_id = ttid
             if "dnt" in b:

@@ -245,20 +245,24 @@ def _org_context_card(request):
         return context_pkg.profile_row(prof) if prof is not None else None
 
 
-def customer_service_list():
+def customer_service_list(org_id=None):
     """Customers for the profile-scope <select> (tiny helper so settings_page stays
-    readable; profiles are global when no customer is picked)."""
+    readable; profiles are global when no customer is picked). `org_id` is the caller's
+    `_my_org_id(request)`: under multi-org only that org's customers (#831); None (gate off)
+    lists every customer, as before."""
     from sqlmodel import Session, select
 
     from app.db import engine as _engine
+    from app.kernel import access
     from app.models import Customer
 
+    if access.org_scope_blocked(org_id):
+        return []
     with Session(_engine) as s:
         # SPEC-customer-archive: the profile-scope <select> is a PICKER — archived
         # customers are retired from it (never offered for a new profile scope). A
         # profile already scoped to a now-archived customer keeps working.
-        return list(
-            s.exec(
-                select(Customer).where(Customer.archived_at.is_(None)).order_by(Customer.name)
-            ).all()
-        )
+        stmt = select(Customer).where(Customer.archived_at.is_(None))
+        if org_id is not None:
+            stmt = stmt.where(Customer.org_id == org_id)
+        return list(s.exec(stmt.order_by(Customer.name)).all())

@@ -463,6 +463,7 @@ def _sg_ab(args, emit) -> int:
                     else style_ab.DEFAULT_MAX_SEGMENTS
                 ),
                 org_id=org_id,
+                actor=getattr(args, "actor", None) or "cli",  # #1170: reserved on the budgets
             )
         except ABError as exc:
             raise CliError(str(exc), EXIT_USAGE) from exc

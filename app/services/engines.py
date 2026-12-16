@@ -415,12 +415,23 @@ def get_by_name(name: str) -> EngineProfile | None:
         return s.exec(select(EngineProfile).where(EngineProfile.name == name)).first()
 
 
-def name_taken(name: str, exclude_id: int | None = None) -> bool:
-    row = get_by_name(name)
-    return bool(row and row.id != exclude_id)
+def name_taken(name: str, exclude_id: int | None = None, org_id=None) -> bool:
+    """Is `name` used by another profile? Under multi-org an org's profile is checked only
+    against its own org's and the host's (org-less) profiles, so a create or rename never
+    tells a tenant whether another org uses a name, and no tenant can squat another's names
+    (security, #1284). A host profile (org None) checks every org."""
+    from app.services import access
+
+    with Session(engine) as s:
+        stmt = select(EngineProfile.id).where(EngineProfile.name == name)
+        if exclude_id is not None:
+            stmt = stmt.where(EngineProfile.id != exclude_id)
+        if access.multi_org_active() and org_id is not None:
+            stmt = stmt.where((EngineProfile.org_id == org_id) | (EngineProfile.org_id.is_(None)))
+        return s.exec(stmt).first() is not None
 
 
-def _validate_base_url(base_url: str, *, deadline: float | None = None) -> str:
+def _validate_base_url(base_url: str, *, deadline: float | None = None, tenant: bool = True) -> str:
     """Run the local-engine egress door on a profile's base URL (#144).
 
     The settings registry has always validated `local_base_url` at every WRITE door
@@ -457,8 +468,65 @@ def _validate_base_url(base_url: str, *, deadline: float | None = None) -> str:
         # unbounded check.
         egress.validate_local_engine_target(raw, deadline=deadline)
     except egress.EgressBlocked as exc:
+        if tenant and tenant_door_active(raw):  # #1285: no resolver/address detail
+            _log.info("tenant engine target refused: %s", exc)
+            raise EngineTargetBlocked(TENANT_TARGET_REFUSED) from exc
         raise EngineTargetBlocked(str(exc)) from exc
+    # #817: after the fixed deny set (whose own wording wins for metadata addresses).
+    if tenant:
+        refused = tenant_target_refused(raw)
+        if refused:
+            raise EngineTargetBlocked(refused)
     return raw
+
+
+#: #1285: the one refusal a tenant (an org admin under multi-org) gets for an engine target
+#: that is blocked, private, link-local or does not answer: the raw egress and resolver text
+#: tells a tenant which internal names exist and their address class. Detail goes to the log.
+TENANT_TARGET_REFUSED = (
+    "Blocked or unreachable target. Under multi-org an organization's engine must use a "
+    "public address that answers (a private host needs the host operator's egress allowlist)."
+)
+
+
+def tenant_door_active(base_url: str | None) -> bool:
+    """#1072: True when a web or /api request under multi-org names this (non-blank) engine
+    target, the same condition tenant_target_refused checks. Probes then run inside
+    providers_common.tenant_egress so the dial uses the public policy with one pinned
+    resolution, not the local-engine policy with a fresh lookup (DNS rebinding)."""
+    if not (base_url or "").strip():
+        return False
+    from app.services import access, settings
+
+    return bool(settings.REQUEST_DOOR.get() and access.multi_org_active())
+
+
+def tenant_target_refused(base_url: str | None) -> str | None:
+    """#817: the refusal message when a web or /api request under multi-org names an engine
+    target the PUBLIC egress policy refuses, else None.
+
+    The local-engine policy admits loopback, RFC1918, ULA and CGNAT because a self-hosted
+    model server lives there, but that choice is the host operator's. Under multi-org an
+    organization's admin is a tenant, so the targets it writes or probes get the policy its
+    connector, notification and vendor URLs already get (`egress.validate_target`: private
+    addresses refused unless the host-only egress_private_allowlist admits them). Host doors
+    (CLI, jobs, the operator-key scope) never set REQUEST_DOOR, and with the gate off this is a
+    strict no-op. A blank URL is never a tenant choice (it means the host's own slot)."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return None
+    from app.services import access, egress, settings
+
+    if not (settings.REQUEST_DOOR.get() and access.multi_org_active()):
+        return None
+    try:
+        # #1442: a name with no answer is refused like a private one, so engine create and
+        # update give one answer for both (no internal DNS oracle).
+        egress.validate_target(raw, subsystem="engine_tenant", require_answer=True)
+    except egress.EgressBlocked as exc:
+        _log.info("tenant engine target refused: %s", exc)
+        return TENANT_TARGET_REFUSED
+    return None
 
 
 def display_base_url(raw: str | None) -> str:
@@ -909,6 +977,44 @@ def role_allows(kind: str | None, role: str) -> bool:
     return (kind or "") in ROLE_KINDS.get(role, frozenset())
 
 
+def ref_foreign_to_org(ref: str | None, org_id) -> bool:
+    """#820: True when the multi-org gate is active and `ref` is an `engine:<id>` whose
+    profile the caller's org may not use (another org's profile, or any org-owned profile for a
+    blocked None scope). A missing profile is False: the caller's existing dead-engine answer
+    covers it, and a door must answer a foreign ref exactly like that missing one. A strict
+    no-op with the gate off."""
+    from app.services import access
+
+    pid = _parse_engine_ref(ref)
+    if pid is None or not access.multi_org_active():
+        return False
+    prof = get_profile(pid)
+    if prof is None:
+        return False
+    if access.org_scope_blocked(org_id):
+        return getattr(prof, "org_id", None) is not None
+    scope = access.org_scope_value(org_id)
+    if scope is None:
+        return False
+    return not access.engine_profile_permitted(getattr(prof, "org_id", None), scope)
+
+
+def refuse_unavailable_ref(ref, org_id) -> None:
+    """#915: under multi-org, raise EngineRoleError for an `engine:<id>` (a bare ref or a
+    {"provider": ...} spec) that `org_id` may not use: another org's profile, or a missing
+    one, with the same sentence so the refusal never tells the two apart. Built-in names and
+    shared engines pass. A strict no-op with the gate off."""
+    from app.services import access
+
+    if isinstance(ref, dict):
+        ref = ref.get("provider")
+    pid = _parse_engine_ref(str(ref or "").strip())
+    if pid is None or not access.multi_org_active():
+        return
+    if get_profile(pid) is None or ref_foreign_to_org(f"engine:{pid}", org_id):
+        raise EngineRoleError(f"engine:{pid} is not an available engine.")
+
+
 def create_profile(
     name: str,
     kind: str,
@@ -930,7 +1036,7 @@ def create_profile(
         raise ValueError(f"unknown engine kind: {kind} (one of {', '.join(KINDS)})")
     api_key = _clean_api_key(api_key)
     _refuse_url_credentials(base_url)
-    if name_taken(name):
+    if name_taken(name, org_id=org_id):
         raise ValueError(f"an engine named {name!r} already exists")
     if kind in JUDGE_KINDS:
         # Judge kinds: the hosted URL is pinned and keyed; a local server needs a URL.
@@ -1069,7 +1175,7 @@ def update_profile(
         if name is not None:
             new = name.strip()
             if new and new != prof.name:
-                if name_taken(new, exclude_id=pid):
+                if name_taken(new, exclude_id=pid, org_id=prof.org_id):
                     raise ValueError(f"an engine named {new!r} already exists")
                 prof.name = new
         if base_url is not None:
@@ -1413,11 +1519,26 @@ def migrate_legacy_local() -> EngineProfile | None:
 def _client(
     base_url: str, transport=None, timeout: float = 8, *, local_engine: bool = False
 ) -> httpx.Client:
+    # #1233: every probe reply is read under the engine reply size cap and a wall-clock
+    # ceiling (ENGINE_PROBE_TOTAL_S), so a trickled or inflating reply cannot hold the route.
+    # #1393: and under the model-list byte and JSON-token caps (a probe reads a model or
+    # language list, or one short answer), so a small gzip reply cannot parse into a huge graph.
+    from app.services.providers_common import (
+        ENGINE_LIST_MAX_BYTES,
+        ENGINE_LIST_MAX_TOKENS,
+        ENGINE_PROBE_TOTAL_S,
+        BoundedReplyTransport,
+        _engine_deadline,
+    )
+
+    caps = {"max_bytes": ENGINE_LIST_MAX_BYTES, "max_tokens": ENGINE_LIST_MAX_TOKENS}
     kwargs = {"base_url": base_url, "transport": transport, "timeout": timeout}
     if local_engine:
         from app.services.providers import local_engine_client_kwargs
 
-        kwargs = local_engine_client_kwargs(base_url, timeout=timeout, transport=transport)
+        kwargs = local_engine_client_kwargs(
+            base_url, timeout=timeout, transport=transport, total_s=ENGINE_PROBE_TOTAL_S, **caps
+        )
     elif transport is None:
         # #354: a cloud kind's base_url is operator-entered, so even without its own door
         # call here (_test_profile already validated it) the probe dials through the
@@ -1425,7 +1546,11 @@ def _client(
         from app.services.providers_common import local_engine_route_kwargs
 
         kwargs.pop("transport")
-        kwargs.update(local_engine_route_kwargs(base_url))
+        kwargs.update(local_engine_route_kwargs(base_url, total_s=ENGINE_PROBE_TOTAL_S, **caps))
+    else:
+        kwargs["transport"] = BoundedReplyTransport(
+            transport, _engine_deadline(ENGINE_PROBE_TOTAL_S), **caps
+        )
     # A probe never follows a redirect: a 30x could carry the Authorization header to
     # a host the operator never configured. (httpx's default, stated so it cannot drift.)
     kwargs["follow_redirects"] = False
@@ -1450,7 +1575,15 @@ def test_profile(pid: int, transport=None) -> tuple[bool, str]:
     """Probe with legacy URL advice, without exposing URL credentials."""
     prof = get_profile(pid)
     warnings = profile_warnings(prof)
-    ok, message = _test_profile(pid, transport)
+    from app.services.providers_common import ProbeBusy, probe_slot, tenant_egress
+
+    # #817: an org-owned engine under multi-org is probed under the tenant (public) policy.
+    # #1393: and at most PROBE_MAX_PER_ORG Tests per org (PROBE_MAX_TOTAL install-wide) at once.
+    try:
+        with probe_slot(), tenant_egress(_tenant_profile(prof)):
+            ok, message = _test_profile(pid, transport)
+    except ProbeBusy as exc:
+        return False, str(exc)
     return ok, " ".join([message.rstrip(".") + "." if warnings else message, *warnings])
 
 
@@ -1474,7 +1607,13 @@ def list_models(
         return None
     if prof.kind not in LISTABLE_KINDS:
         return {"models": [], "blocked": False, "unsupported": True}
-    target = prof.base_url if base_url is None or not str(base_url).strip() else base_url
+    typed_target = base_url is not None and bool(str(base_url).strip())
+    target = base_url if typed_target else prof.base_url
+    # #817: a typed target, or an org-owned engine's stored one, is a tenant choice under
+    # multi-org and gets the public policy (a shared host engine keeps the local one).
+    tenant_choice = typed_target or getattr(prof, "org_id", None) is not None
+    if tenant_choice and tenant_target_refused(target):
+        return {"models": [], "blocked": True}
     typed = (api_key or "").strip()
     if typed:
         key = typed
@@ -1482,7 +1621,24 @@ def list_models(
         saved = endpoint_origin(prof.base_url)
         same = bool(saved) and endpoint_origin(target) == saved
         key = (dec_key(prof.api_key_enc) if same else "") or "lm-studio"
-    return local_list_models_result(target, key, transport=transport)
+    from app.services.providers_common import tenant_egress
+
+    with tenant_egress(_tenant_profile(prof)):
+        result = local_list_models_result(target, key, transport=transport)
+    tenant = tenant_choice and tenant_door_active(target)
+    if tenant and (result.get("blocked") or result.get("unreachable")):
+        # #1442 (#1285): a tenant gets one answer for blocked and unreachable.
+        return {"models": [], "blocked": True}
+    return result
+
+
+def _tenant_profile(prof) -> bool:
+    """#817: an org-owned engine under multi-org (its calls use the public egress policy)."""
+    if prof is None or getattr(prof, "org_id", None) is None:
+        return False
+    from app.services import access
+
+    return access.multi_org_active()
 
 
 def _test_profile(pid: int, transport=None) -> tuple[bool, str]:
@@ -1512,8 +1668,12 @@ def _test_profile(pid: int, transport=None) -> tuple[bool, str]:
         if prof.kind == "jev_local":
             assert_not_typesafe(prof.base_url)  # gate M-1, before any DNS or request
         if prof.kind != "jev":
-            _validate_base_url(prof.base_url)
+            # #817: an org-owned engine's stored target is the tenant's choice; a shared
+            # (host) engine keeps the local-engine policy.
+            _validate_base_url(prof.base_url, tenant=getattr(prof, "org_id", None) is not None)
     except EngineTargetBlocked as exc:
+        if _tenant_profile(prof):
+            return False, TENANT_TARGET_REFUSED
         return False, f"EgressBlocked: {exc}"
     except ValueError as exc:  # a jev_local row pointing at TypeSafe (gate M-1)
         return False, str(exc)[:1].upper() + str(exc)[1:] + "."
@@ -1534,6 +1694,8 @@ def _test_profile(pid: int, transport=None) -> tuple[bool, str]:
             message = redact(message, key)
         return ok, message
     except (httpx.HTTPError, EgressBlocked) as e:
+        if _tenant_profile(prof):
+            return False, TENANT_TARGET_REFUSED
         if prof.kind in JUDGE_KINDS:
             # Fixed text, never the exception's own: an HTTP-layer error can quote the
             # rejected header, i.e. "Bearer <key>" (Train A review, A3). Same posture as

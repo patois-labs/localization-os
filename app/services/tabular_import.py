@@ -23,6 +23,7 @@ Documented in: docs/architecture/tm-and-glossary.md
 from __future__ import annotations
 
 import io
+import itertools
 import re
 
 from app.filters import csv_filter_common as tabular
@@ -30,6 +31,9 @@ from app.filters.base import InputLimitError
 
 ZIP_MAGIC = b"PK\x03\x04"
 MAX_ROWS = 1_000_000
+# #1309: the table is held whole (one pointer per cell, empty cells included: about 8.6x a
+# CSV of empty cells), so the cells of one file are capped too: five per allowed row.
+MAX_CELLS = 5 * MAX_ROWS
 _GLOSSARY_COLUMNS = {
     "source_term",
     "target_term",
@@ -73,28 +77,57 @@ def is_spreadsheet(data: bytes, filename: str | None, *, csv_too: bool) -> bool:
 
 def rows(data: bytes, filename: str | None = None) -> list[list[str]]:
     """Every row of the first sheet / the whole CSV, as strings ("" for empty cells)."""
-    out: list[list[str]] = []
-    if bytes(data[:4]) == ZIP_MAGIC or _ext(filename) == "xlsx":
+    return list(iter_rows(data, filename))
+
+
+def iter_rows(data: bytes, filename: str | None = None):
+    """rows() one row at a time (#1472: the importers below keep only what they write, so
+    the whole table, about 23x a short-cell CSV, is never held at once)."""
+    cells = n = 0
+    xlsx = bytes(data[:4]) == ZIP_MAGIC or _ext(filename) == "xlsx"
+
+    def check(row: list[str]) -> list[str]:
+        nonlocal cells, n
+        cells += len(row)
+        n += 1
+        if cells > MAX_CELLS:
+            raise InputLimitError(
+                f"This file has more than {MAX_CELLS} cells. Nothing was stored. Remove the "
+                "unused columns or split it into smaller files."
+            )
+        if n > MAX_ROWS:
+            what = "spreadsheet" if xlsx else "file"
+            raise InputLimitError(f"This {what} has more than {MAX_ROWS} rows.")
+        return row
+
+    if xlsx:
         from app.filters.xlsx_filter import _cell_str, _load_checked
 
         wb = _load_checked(bytes(data))
         if not wb.worksheets:
-            return out
+            return
         for row in wb.worksheets[0].iter_rows(values_only=True):
-            out.append([_cell_str(v) for v in row[: tabular.MAX_COLUMNS]])
-            if len(out) > MAX_ROWS:
-                raise InputLimitError(f"This spreadsheet has more than {MAX_ROWS} rows.")
-        return out
+            yield check([_cell_str(v) for v in row[: tabular.MAX_COLUMNS]])
+        return
     from app.filters import csv_filter
 
     text, _how = csv_filter._decode(bytes(data))
     tsv = _ext(filename) in ("tsv", "tab")
     delim = "\t" if tsv else csv_filter._sniff_delimiter(text, ",")
     for row, _raw in csv_filter._records(text, delim):
-        out.append(row)
-        if len(out) > MAX_ROWS:
-            raise InputLimitError(f"This file has more than {MAX_ROWS} rows.")
-    return out
+        yield check(row)
+
+
+def _first_rows(data: bytes, filename: str | None, k: int):
+    """(up to k rows from the first non-blank one on, the rest as an iterator)."""
+    it = iter_rows(data, filename)
+    head: list[list[str]] = []
+    for row in it:
+        if head or any(c.strip() for c in row):
+            head.append(row)
+            if len(head) >= k:
+                break
+    return head, it
 
 
 def _pair_plan(first: list[str], source_locale: str, target_locale: str) -> tuple[bool, int, int]:
@@ -124,15 +157,13 @@ def glossary_csv(
     that already are glossary columns keep their name; `source`/`target` (or the two
     locale codes) become source_term/target_term; a sheet with no header is read as
     source, target."""
-    table = rows(data, filename)
-    while table and not any(c.strip() for c in table[0]):
-        table.pop(0)
-    if not table:
+    head, rest = _first_rows(data, filename, 1)
+    if not head:
         return b"source_term,target_term\r\n"
-    first = table[0]
+    first = head[0]
     names = [tabular._norm(h).replace(" ", "_") for h in first]
     if "source_term" in names:
-        header, body = names, table[1:]
+        header, body = names, rest
     else:
         has_header, s_col, t_col = _pair_plan(first, source_locale, target_locale)
         header = []
@@ -143,7 +174,7 @@ def glossary_csv(
                 header.append("target_term")
             else:
                 header.append(n if (has_header and n in _GLOSSARY_COLUMNS) else f"_col{i + 1}")
-        body = table[1:] if has_header else table
+        body = rest if has_header else itertools.chain(head, rest)
     from app import output_csv
 
     buf = io.StringIO()
@@ -173,32 +204,51 @@ def tm_tmx(data: bytes, filename: str | None, source_locale: str, target_locale:
     """A two-column TM spreadsheet (XLSX / CSV / TSV) as a TMX body. Rows with an empty
     source or target are dropped (nothing to remember); characters XML cannot carry are
     removed. The TMX importer then validates, dedupes and writes as for any TMX."""
-    table = rows(data, filename)
-    while table and not any(c.strip() for c in table[0]):
-        table.pop(0)
-    if not table:
+    head, rest = _first_rows(data, filename, 50)
+    if not head:
         raise InputLimitError("This translation memory file has no rows.")
-    has_header, s_col, t_col = _pair_plan(table[0], source_locale, target_locale)
-    if not has_header and max(len(r) for r in table[:50]) < 2:
+    has_header, s_col, t_col = _pair_plan(head[0], source_locale, target_locale)
+    if not has_header and max(len(r) for r in head) < 2:
         raise InputLimitError(
             "A spreadsheet translation memory needs two columns: source, then target "
             "(or a header row naming source and target, or the two language codes)."
         )
     from xml.sax.saxutils import escape, quoteattr
 
-    out = [
+    from app import config
+
+    # #1143: the TMX is kept as UTF-8 bytes with a running total, refused past the upload
+    # limit the importer applies to it anyway. Escaping grows a cell up to 5x ("&" is
+    # "&amp;"), and the pieces, their join and its encoding were all alive at once.
+    limit = config.MAX_UPLOAD_BYTES
+    out = io.BytesIO()  # #1472: one buffer, not a list of small bytes objects and a join
+    total = 0
+
+    def put(piece: str) -> None:
+        nonlocal total
+        b = piece.encode("utf-8")
+        total += len(b)
+        if total > limit:
+            raise InputLimitError(
+                f"This translation memory spreadsheet converts to a TMX over the {limit}-byte "
+                "upload limit (MAX_UPLOAD_BYTES). Nothing was stored. Split it into smaller "
+                "files."
+            )
+        out.write(b)
+
+    put(
         '<?xml version="1.0" encoding="UTF-8"?>\n<tmx version="1.4"><header '
         f'srclang={quoteattr(source_locale)} datatype="plaintext" segtype="sentence" '
         'adminlang="en" o-tmf="spreadsheet" creationtool="localization-os"/><body>'
-    ]
-    for r in table[1:] if has_header else table:
+    )
+    for r in itertools.chain(head[1:] if has_header else head, rest):
         src = _XML_ILLEGAL.sub("", r[s_col] if s_col < len(r) else "")
         tgt = _XML_ILLEGAL.sub("", r[t_col] if t_col < len(r) else "")
         if not src.strip() or not tgt.strip():
             continue
-        out.append(
+        put(
             f"<tu><tuv xml:lang={quoteattr(source_locale)}><seg>{escape(src)}</seg></tuv>"
             f"<tuv xml:lang={quoteattr(target_locale)}><seg>{escape(tgt)}</seg></tuv></tu>"
         )
-    out.append("</body></tmx>\n")
-    return "".join(out).encode("utf-8")
+    put("</body></tmx>\n")
+    return out.getvalue()

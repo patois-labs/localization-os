@@ -4,6 +4,8 @@ Documented in: docs/architecture/translation-pipeline.md
 """
 
 import logging
+import threading
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -100,6 +102,16 @@ async def upload_document(
     }
     if (ctx_tone or "").strip():
         ctx_raw["tone"] = [t.strip() for t in ctx_tone.split(",") if t.strip()]
+    # #1163: the document context layer outranks every stored card, so only the can_tune_ai
+    # roles set it, here as on the document context edit (#1000).
+    if (
+        ctx_raw
+        and security.auth_required()
+        and not security.can_tune_ai(security.session_user(request))
+    ):
+        return _error_page(
+            request, 403, "Setting document context requires an admin or linguist role."
+        )
     try:
         ctx_pkg = context_pkg.validate_and_sanitize(ctx_raw) or None
     except context_pkg.ContextError as exc:
@@ -339,6 +351,55 @@ def lqa_view(
     )
 
 
+# #1328: an LQA run makes one judge call per translated segment inline in this sync route, so
+# it holds a threadpool thread for its whole length. One run per document and language, one
+# per person, and at most LQA_RUN_MAX at once install-wide, so runs cannot take the pool.
+LQA_RUN_MAX = 4
+# #1493: under multi-org one organization holds at most this many of the shared runs, so one
+# tenant's members cannot take every slot from the others (the #1286 Lab share).
+LQA_RUN_MAX_PER_ORG = 2
+_LQA_RUNS_LOCK = threading.Lock()
+_LQA_RUNS: dict = {}  # (doc_id, locale) -> actor
+_LQA_RUN_ORGS: dict = {}  # (doc_id, locale) -> owning org id (multi-org only)
+
+
+def _lqa_admit(doc_id: int, locale: str, actor: str, org_id=None) -> str:
+    """Admit one LQA run, or return why not (the run is then refused with a 429). `org_id` is
+    the document's organization under multi-org (None otherwise)."""
+    key, who = (int(doc_id), locale or ""), (actor or "").strip().lower()
+    with _LQA_RUNS_LOCK:
+        if key in _LQA_RUNS:
+            return "An LQA run for this document and language is already in progress."
+        if who and who in _LQA_RUNS.values():
+            return "You already have an LQA run in progress; try again when it finishes."
+        if len(_LQA_RUNS) >= LQA_RUN_MAX or (
+            org_id is not None
+            and sum(1 for o in _LQA_RUN_ORGS.values() if o == org_id) >= LQA_RUN_MAX_PER_ORG
+        ):
+            return "Too many LQA runs are in progress; try again shortly."
+        _LQA_RUNS[key] = who
+        if org_id is not None:
+            _LQA_RUN_ORGS[key] = org_id
+    return ""
+
+
+def _lqa_release(doc_id: int, locale: str) -> None:
+    with _LQA_RUNS_LOCK:
+        _LQA_RUNS.pop((int(doc_id), locale or ""), None)
+        _LQA_RUN_ORGS.pop((int(doc_id), locale or ""), None)
+
+
+def _lqa_org(session: Session, doc) -> int | None:
+    """The document's organization under multi-org, for the #1493 per-org share."""
+    from app.kernel import access
+
+    if not access.multi_org_active():
+        return None
+    project = session.get(Project, doc.project_id)
+    org_id = getattr(project, "org_id", None) if project is not None else None
+    return int(org_id) if org_id is not None else None
+
+
 @router.post("/documents/{doc_id}/lqa/run")
 def lqa_run(
     doc_id: int, request: Request, locale: str = Form(...), session: Session = Depends(get_session)
@@ -349,7 +410,58 @@ def lqa_run(
     blocked = _visibility_block(request, session, doc.project_id)
     if blocked:
         return blocked
-    card = lqa.score_document(session, doc_id, locale, persist=True)
+    # #1585: reject unknown/case-variant locales before admission or judge spend.
+    locales = set(
+        session.exec(select(Segment.target_locale).where(Segment.document_id == doc_id)).all()
+    )
+    if locale not in locales:
+        return _error_page(request, 400, "Locale is not on this document.")
+    refusal = _lqa_admit(doc_id, locale, _actor_email(request), _lqa_org(session, doc))
+    if refusal:
+        return _error_page(request, 429, refusal)
+    try:
+        return _lqa_run_admitted(doc_id, request, locale, session)
+    finally:
+        _lqa_release(doc_id, locale)
+
+
+def _lqa_run_admitted(doc_id: int, request: Request, locale: str, session: Session):
+    doc = _visible_doc(session, doc_id)
+    # #1171: a paid LLM judge pass is one engine call per translated segment, so it is reserved
+    # on the department and project budgets (under their locks) before any call and settled
+    # with the cost the ledger booked, like the editor AI helpers. A free judge engine spends
+    # nothing and needs no reservation.
+    from app.kernel import access, jobs, spend
+
+    project = session.get(Project, doc.project_id)
+    judge = getattr(project, "default_provider", None)
+    if project is not None and not spend.ref_is_free(judge):
+        rows = session.exec(
+            select(Segment).where(Segment.document_id == doc_id, Segment.target_locale == locale)
+        ).all()
+        # #1291: one judge call per translated segment, each with the fixed judge prompt and
+        # the rulebook, plus its JSON reply; not the segment text priced as a single call.
+        est_in, est_out = lqa.judge_pass_estimate(
+            project.source_locale, locale, [(sg.source_text, sg.target_text) for sg in rows]
+        )
+        try:
+            with jobs.reserved_call(
+                doc_id,
+                "lqa_judge",
+                est_in=max(1, est_in),
+                est_out=est_out,
+                actor=_actor_email(request),
+                org_id=project.org_id if access.multi_org_active() else None,
+            ):
+                card = lqa.score_document(session, doc_id, locale, persist=True)
+        except jobs.LiveBudgetRefused as exc:
+            from urllib.parse import quote
+
+            from app.web.form_errors import redirect_with_error
+
+            return redirect_with_error(f"/documents/{doc_id}/lqa?locale={quote(locale)}", str(exc))
+    else:
+        card = lqa.score_document(session, doc_id, locale, persist=True)
     # F1: when a configured judge was UNAVAILABLE the scoring was ABORTED (prior findings
     # preserved, nothing written). Redirect with a banner param so the GET renders "LLM
     # judge unavailable — previous scoring preserved" (the GET's own recompute is always
@@ -940,6 +1052,8 @@ def document_empties(
     if blocked:
         return blocked
     locale = (locale or "").strip()
+    if locale not in tm_delivery._doc_target_locales(session, doc_id):  # #1174
+        return _error_page(request, 404, "That language is not on this document.")
     me = security.session_user(request)
     decision = tm_delivery.empty_gate_decision(session, doc=doc, locale=locale)
     empties = tm_delivery.doc_empties(session, doc, locale)
@@ -948,6 +1062,7 @@ def document_empties(
         session, doc_id=doc_id, project_id=doc.project_id, locale=locale
     )
     project = session.get(Project, doc.project_id)
+    q = urlencode({"locale": locale})
     return templates.TemplateResponse(
         request,
         "delivery_empties.html",
@@ -968,8 +1083,8 @@ def document_empties(
             # the tier rather than calling an Advanced mission "Run #N".
             "live_run_id": live_ref[1] if live_ref else None,
             "live_run_label": tm_delivery.run_ref_label(live_ref),
-            "approve_action": f"/documents/{doc_id}/deliver-approve?locale={locale}",
-            "revoke_action": f"/documents/{doc_id}/deliver-revoke?locale={locale}",
+            "approve_action": f"/documents/{doc_id}/deliver-approve?{q}",
+            "revoke_action": f"/documents/{doc_id}/deliver-revoke?{q}",
             "back_url": f"/documents/{doc_id}",
             "can_write": (not security.auth_required()) or security.can_write(me),
         },

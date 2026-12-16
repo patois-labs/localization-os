@@ -645,11 +645,25 @@ def test_feature_off_all_ten_combos():
     keys surface stays up (LAW-IMG-7)."""
     _auth(True)
     try:
-        head = {"X-Loc-Token": _key_for(f"img-off-{_uniq()}@x.com")}
+        email = f"img-off-{_uniq()}@x.com"
+        head = {"X-Loc-Token": _key_for(email)}
         pid = _mk_key_project()
         kid = _add_key(pid)
         iid, _ = _attach(kid)
         c = TestClient(app)
+        # #1349 (security run 4): with the wall on, an anonymous web probe gets the wall like
+        # any walled page, so the web combos are probed signed in (the gate's 404).
+        from tests._csrf import csrf_for
+
+        w = TestClient(app)
+        csrf_for(w)
+        login = w.post(
+            "/auth/login",
+            data={"email": email, "password": PW, "next": "/"},
+            follow_redirects=False,
+        )
+        assert login.status_code in (302, 303), login.status_code
+        csrf_for(w)
         _switch_images(False)
         try:
             api = [
@@ -678,7 +692,7 @@ def test_feature_off_all_ten_combos():
                 ("GET", f"/projects/{pid}/keys/{kid}/images/{iid}/raw"),
             ]
             for method, path in web:
-                r = c.request(method, path, follow_redirects=False)
+                r = w.request(method, path, follow_redirects=False)
                 assert r.status_code == 404, (
                     "feature-off web must 404",
                     method,
@@ -686,7 +700,7 @@ def test_feature_off_all_ten_combos():
                     r.status_code,
                 )
             # 10th combo: the web attach with a file part (multipart) also 404s.
-            r = c.post(
+            r = w.post(
                 f"/projects/{pid}/keys/{kid}/images",
                 files={"file": ("s.png", _png(), "image/png")},
                 follow_redirects=False,
@@ -695,6 +709,8 @@ def test_feature_off_all_ten_combos():
                 "feature-off web multipart attach must 404",
                 r.status_code,
             )
+            anon = c.get(f"/projects/{pid}/keys/{kid}/images/{iid}/raw", follow_redirects=False)
+            assert anon.status_code == 303, ("#1349: an anonymous probe gets the wall", anon)
             assert c.get(f"/api/keys/{kid}/values", headers=head).status_code == 200, (
                 "the parent keys surface must stay up"
             )

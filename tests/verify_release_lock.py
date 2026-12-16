@@ -943,7 +943,17 @@ def test_hash_locks():
     assert result == hashes.hashed(result, fetch)
     assert result.count("--hash=") == 2 and result.index(first) < result.index(second)
     assert result.endswith(" # prerelease-accepted: review\n")
-    assert calls == ["https://pypi.org/pypi/pkg/1.0rc1/json"] * 2
+    # a pin that has hashes keeps them, without a fetch (security run 2): a file uploaded
+    # later to a locked release never joins the lock unless --rehash names the package
+    assert calls == ["https://pypi.org/pypi/pkg/1.0rc1/json"]
+    later = "c" * 64
+
+    def fetch_more(url):
+        calls.append(url)
+        return {"urls": [{"digests": {"sha256": d}} for d in (first, second, later)]}
+
+    assert hashes.hashed(result, fetch_more) == result and len(calls) == 1
+    assert later in hashes.hashed(result, fetch_more, rehash=["PKG"])
     assert hashes.missing_hashes(source) and not hashes.missing_hashes(result)
     for bad in ("http://pypi.org/x", "https://evil.invalid/x", "https://pypi.org@evil.invalid/x"):
         try:

@@ -847,10 +847,15 @@ def _akeneo_build_payload(prep, loc, seg0_target, mapping):
     (never source-seeded), so Akeneo's partial PATCH keeps its existing stored value; when the
     dict is empty the strategy writes NOTHING (taxonomy B/F). There is no title (order 0), so
     seg0_target is unused."""
+    from app.filters.md_safety import inert_field
+
+    src = {u.p_index: u.text for u in prep.body_units}
     out: dict = {}
     for attr in prep.extra["body_attrs"]:
         if attr in mapping:
-            out[attr] = mapping[attr]
+            # #938: a textarea is HTML when wysiwyg is on; markup the source lacks is text.
+            # #1426: a whole value that is a script address the source is not keeps the source
+            out[attr] = inert_field(src.get(attr, ""), str(mapping[attr]), False)
     # M1 visibility: attributes that WERE candidates but got held back this run, recorded ONLY
     # on a PARTIAL write (out non-empty). An all-held write returns {} and stays the taxonomy-F
     # held_back path (no hash, re-attempted), so it must not be double-counted as incomplete.

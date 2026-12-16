@@ -12,6 +12,7 @@ module owns only the outbound registration + operator-triggered pull.
 
 from __future__ import annotations
 
+import functools
 import logging
 from datetime import datetime, timedelta
 
@@ -20,6 +21,7 @@ from sqlmodel import Session
 from app.db import engine
 from app.models import Connection, ConnStatus
 from app.services import audit
+from app.services.connectors import run_ctx
 from app.services.connectors.store import (
     CONFIG_LOCK,
     _airtable_scope_target,
@@ -32,8 +34,23 @@ from app.services.connectors.store import (
     get,
     patch_config,
 )
+from app.services.connectors.store_common_leaf import target_safe
 
 log = logging.getLogger(__name__)
+
+
+def _pinned(fn):
+    """#1425: run an Airtable webhook entry point pinned to the connection row it starts on
+    (run_ctx.pinned, the #1216/#1275 run pin), so a connection deleted mid-call whose id is
+    reused by another org's new connection is never read or written by it."""
+
+    @functools.wraps(fn)
+    def wrapper(cid, *args, **kwargs):
+        with run_ctx.pinned(get(cid)):
+            return fn(cid, *args, **kwargs)
+
+    return wrapper
+
 
 # Airtable PAT/OAuth webhooks expire 7 days after creation; refreshing (or listing
 # payloads) while active extends +7 days. [CONFIRMED — research §2]. We refresh a
@@ -41,6 +58,7 @@ log = logging.getLogger(__name__)
 _AIRTABLE_WEBHOOK_REFRESH_DAYS = 6
 
 
+@_pinned
 def refresh_webhooks(cid: int, now: datetime | None = None, transport=None) -> tuple[int, str]:
     """Keep-alive for an Airtable connection's OFFICIAL webhook (Phase 2 transport).
 
@@ -91,7 +109,7 @@ def refresh_webhooks(cid: int, now: datetime | None = None, transport=None) -> t
         at = build_fresh(cid, transport)
         ok, gone, exp, msg = at.refresh_webhook(wh_base, wh_id)
     except Exception as e:
-        return 0, f"{type(e).__name__}: {e}"
+        return 0, target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
     if gone:
         # 404 — the webhook was deleted/expired remotely. CLEAR the stored
         # registration cleanly (config + vaulted mac secret) and surface a WARNING,
@@ -129,7 +147,7 @@ def _clear_airtable_webhook_state(cid: int) -> None:
     patch_config(cid, remove=("airtable_webhook",))
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         sec = dec_secret(conn.secret_enc)
         if "webhook_secret" in sec:
@@ -225,6 +243,7 @@ def _notification_url(base_url: str, cid: int) -> str:
     return f"{base_url.rstrip('/')}/webhooks/connectors/{cid}"
 
 
+@_pinned
 def register_airtable_webhook(
     cid: int,
     base_id: str | None = None,
@@ -292,7 +311,7 @@ def register_airtable_webhook(
     try:
         ok, data, msg = at.create_webhook(base, notify, spec)
     except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+        return False, target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
     if not ok:
         _log(cid, "webhook", False, 0, f"register failed: {msg}", actor)
         return False, msg
@@ -301,7 +320,7 @@ def register_airtable_webhook(
     # the generalized-intake verifier authenticates pings with zero extra wiring.
     with CONFIG_LOCK, Session(engine) as s:
         row = s.get(Connection, cid)
-        if row:
+        if row and not run_ctx.pin_refuses(cid, row):  # #1425
             sec = dec_secret(row.secret_enc)
             sec["webhook_secret"] = data.get("macSecretBase64") or ""
             row.secret_enc = enc_secret(sec)
@@ -340,6 +359,7 @@ def register_airtable_webhook(
     return True, f"Registered Airtable webhook {data.get('id')} (notifies {notify})."
 
 
+@_pinned
 def unregister_airtable_webhook(cid: int, actor: str = "", transport=None) -> tuple[bool, str]:
     """Delete a connection's official Airtable webhook + clear its stored state
     (config + vaulted mac secret). A remote 404 is treated as success (goal state
@@ -361,7 +381,7 @@ def unregister_airtable_webhook(cid: int, actor: str = "", transport=None) -> tu
         at = build_fresh(cid, transport)
         ok, msg = at.delete_webhook(wh_base, wh_id)
     except Exception as e:
-        ok, msg = False, f"{type(e).__name__}: {e}"
+        ok, msg = False, target_safe(f"{type(e).__name__}: {e}", cid)  # #1435
     if ok:
         _clear_airtable_webhook_state(cid)
         _log(cid, "webhook", True, 0, f"unregistered webhook {wh_id}", actor)
@@ -407,6 +427,7 @@ def airtable_webhook_status(cid: int) -> dict:
     }
 
 
+@_pinned
 def check_airtable_webhook_health(cid: int, transport=None) -> tuple[bool, str, dict]:
     """Detect + surface a webhook error state (round-2 #6). A DELETED watched field
     makes Airtable DISABLE the webhook: it stops generating payloads but is NOT
@@ -439,7 +460,7 @@ def check_airtable_webhook_health(cid: int, transport=None) -> tuple[bool, str, 
         at = build_fresh(cid, transport)
         ok, hooks, msg = at.list_webhooks(wh_base)
     except Exception as e:
-        return False, f"{type(e).__name__}: {e}", {}
+        return False, target_safe(f"{type(e).__name__}: {e}", cid), {}  # #1435
     if not ok:
         # transient (network/5xx): don't touch stored state, just report
         return False, msg, {"transient": True}
@@ -472,7 +493,7 @@ def _persist_webhook_health(cid: int, disabled: bool, error_state: str) -> None:
     path is never stomped). Under the config lock; a missing webhook is a no-op."""
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         cfg = dict(conn.config or {})
         cur = dict(cfg.get("airtable_webhook") or {})
@@ -491,6 +512,7 @@ def _persist_webhook_health(cid: int, disabled: bool, error_state: str) -> None:
         s.commit()
 
 
+@_pinned
 def consume_airtable_payloads(
     cid: int, actor: str = "", transport=None, force: bool = False
 ) -> tuple[bool, str, dict]:
@@ -545,6 +567,7 @@ def consume_airtable_payloads(
     at = build_fresh(cid, transport)
     cursor = int(wh.get("cursor") or 0) or None  # None reads from the start
     changed: list[str] = []
+    seen: set[str] = set()  # #1352: membership in O(1); `changed` keeps the order
     pages = 0
     _MAX_PAGES = 50  # bound the poll so a runaway/huge backlog can't loop forever
     while pages < _MAX_PAGES:
@@ -564,7 +587,8 @@ def consume_airtable_payloads(
             return False, msg, {"pages": pages}
         pages += 1
         for rid in webhook_source_changed_record_ids(data, src_field_ids):
-            if rid not in changed:
+            if rid not in seen:
+                seen.add(rid)
                 changed.append(rid)
         nxt = payloads_next_cursor(data)
         if nxt is not None:
@@ -584,7 +608,8 @@ def consume_airtable_payloads(
     if force:
         fresh = (get(cid).config or {}) if get(cid) else cfg
         for rid in fresh.get("airtable_pending_records") or []:
-            if rid not in changed:
+            if rid not in seen:
+                seen.add(rid)
                 changed.append(rid)
     if not changed:
         _touch_webhook_ping(cid, wh, now_iso, error="")
@@ -669,7 +694,7 @@ def _advance_airtable_cursor(cid: int, cursor: int) -> None:
     concurrent update, mirroring patch_config_merge's watermark discipline."""
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         cfg = dict(conn.config or {})
         wh = dict(cfg.get("airtable_webhook") or {})
@@ -686,7 +711,7 @@ def _touch_webhook_ping(cid: int, wh: dict, at_iso: str, error: str = "") -> Non
     """Record last_ping_at + last_error on the stored webhook (status display)."""
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         cfg = dict(conn.config or {})
         cur = dict(cfg.get("airtable_webhook") or {})
@@ -713,7 +738,7 @@ def _add_pending_records(cid: int, record_ids: list[str]) -> None:
     _PENDING_CAP = 1000
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         cfg = dict(conn.config or {})
         cur = list(cfg.get("airtable_pending_records") or [])
@@ -733,7 +758,7 @@ def _remove_pending_records(cid: int, record_ids: list[str]) -> None:
     drop = set(record_ids)
     with CONFIG_LOCK, Session(engine) as s:
         conn = s.get(Connection, cid)
-        if not conn:
+        if not conn or run_ctx.pin_refuses(cid, conn):  # #1425: never a reused id's row
             return
         cfg = dict(conn.config or {})
         cur = [r for r in (cfg.get("airtable_pending_records") or []) if r not in drop]

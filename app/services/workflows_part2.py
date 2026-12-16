@@ -272,7 +272,25 @@ def _validate_step_vendor(session: Session, workflow_id: int, vendor_id) -> None
             )
 
 
-def validate_bound_template(session: Session, step_type: str, prompt_template_id) -> int | None:
+def template_in_ring(tmpl, customer_id, org_id, *, any_customer: bool = False) -> bool:
+    """#1132: may a step owned by (customer_id, org_id) use this PromptTemplate? Global or
+    that customer's (`any_customer`: an unbound staff READER sees every customer's), and
+    under multi-org in that org. The ring every binding, clone and display applies."""
+    from app.services import access
+
+    t_cust = getattr(tmpl, "customer_id", None)
+    if not any_customer and t_cust is not None and t_cust != customer_id:
+        return False
+    return not (
+        access.multi_org_active()
+        and isinstance(org_id, int)
+        and getattr(tmpl, "org_id", None) != org_id
+    )
+
+
+def validate_bound_template(
+    session: Session, step_type: str, prompt_template_id, *, workflow=None
+) -> int | None:
     """Resolve + validate a step's prompt_template_id at BIND time (add/edit step).
     Returns the coerced id (None when unset/blank -> no binding). Fail-closed with a
     WorkflowError, changing nothing, when a NON-BLANK id:
@@ -295,6 +313,16 @@ def validate_bound_template(session: Session, step_type: str, prompt_template_id
     if pt_id is None or step_type != StepType.LLM_AGENT:
         return pt_id
     tmpl = session.get(PromptTemplate, pt_id)
+    # #1132: the template must sit in the WORKFLOW's ring (a customer's template never binds
+    # to a global or another customer's workflow, whoever binds it); refused as missing.
+    if (
+        tmpl is not None
+        and workflow is not None
+        and not template_in_ring(
+            tmpl, getattr(workflow, "customer_id", None), getattr(workflow, "org_id", None)
+        )
+    ):
+        tmpl = None
     if tmpl is None:
         raise WorkflowError(
             f"prompt template {pt_id} not found -- pick an existing template, or leave "

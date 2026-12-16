@@ -368,8 +368,10 @@ def get_or_create_ldap_user(email: str, name: str):
         local password auth (the local password still works); it is not a hard
         deny of the person, just of the LDAP-over-local shadowing;
       - a disabled account is refused;
-      - other existing users (SSO/LDAP-provisioned, no local password) are
-        re-marked auth_source='ldap', name refreshed, and reused;
+      - an account OIDC or SAML owns (bound to an OIDC subject, or auth_source sso/saml)
+        is refused (#840);
+      - a SCIM-managed account signs in and keeps auth_source scim; other existing
+        passwordless users are re-marked auth_source='ldap', name refreshed, and reused;
       - unknown emails get a fresh account with the ldap_default_role setting."""
     email = security.normalize_email(email)
     if not email or "@" not in email:
@@ -391,9 +393,18 @@ def get_or_create_ldap_user(email: str, name: str):
             )
         if not existing.active:
             return None, "This account has been disabled."
+        # #840: never sign into an account OIDC or SAML owns (the email is all we match on).
+        owner = security.other_provider_owner(existing, "ldap")
+        if owner:
+            return None, security.provider_refused(existing, "ldap", owner)
+        scim_managed = security.auth_source_of(existing) == "scim" or getattr(
+            existing, "external_id", None
+        )
         with Session(engine) as s:
             row = s.get(User, existing.id)
-            row.auth_source = "ldap"
+            if not scim_managed:
+                # SCIM keeps owning a SCIM-provisioned account's lifecycle (as on SAML).
+                row.auth_source = "ldap"
             if name and name != row.name:
                 row.name = name  # keep the display name fresh
             row.last_login = datetime.utcnow()

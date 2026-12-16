@@ -24,6 +24,16 @@ from app.web.api_cli_common import (
 router = APIRouter()
 
 
+def _admin_grant_block(ident):
+    """Security run 4 (#1241): a verb that hands someone an administrator account (create
+    or invite with role admin, promote to admin, or reset an admin's password or two-step
+    sign-in) is remote administration. A leaked admin-scope key on an install that never
+    turned remote admin on must not mint a web admin session, which could then change the
+    host-only identity trust anchors on the Security page. 404 like the other
+    remote_admin_enabled verbs."""
+    return _remote_admin_block(ident)
+
+
 def _user_row(u) -> dict:
     """The stable, SAFE JSON row for a user — NEVER the password hash. Mirrors the
     CLI `user` row so the surfaces cannot drift."""
@@ -71,6 +81,8 @@ async def api_user_create(request: Request):
             },
             status_code=400,
         )
+    if role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+        return rb
     cust_id = None
     with Session(engine) as s:
         raw_cid = body.get("customer_id")
@@ -266,6 +278,8 @@ async def api_user_role(request: Request, uid: int):
             },
             status_code=400,
         )
+    if role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+        return rb
     with Session(engine) as s:
         u = _user_in_org(s, _int_id(uid), org_id)
         if u is None:
@@ -331,7 +345,8 @@ async def api_user_department(request: Request, uid: int):
 @router.post("/api/users/{uid}/customer")
 async def api_user_customer(request: Request, uid: int):
     """Bind a user to a customer or clear the binding (mirrors `user customer`),
-    org-ringed. is_admin, docs scope. Body: customer_id (bind) OR clear:true. A bound
+    org-ringed. is_admin, docs scope; the admin scope to clear or move an existing
+    binding (#1161). Body: customer_id (bind) OR clear:true. A bound
     account may only be translator/linguist/viewer; the target customer is RINGED to
     the caller's org (a foreign customer id is a clean 400, never a cross-org bind)."""
     from app.kernel import audit, security
@@ -363,6 +378,14 @@ async def api_user_customer(request: Request, uid: int):
         u = _user_in_org(s, _int_id(uid), org_id)
         if u is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        if clearing or u.customer_id is not None:
+            # #1161: clearing or moving an existing binding WIDENS what the account sees
+            # (a linguist becomes see-all), an account-security change like /role and
+            # /enable, so it needs the host-minted admin scope; binding an unbound account
+            # only narrows it and stays on the docs scope.
+            _ident, _org, scope_blocked = _gate_admin(request)
+            if scope_blocked:
+                return scope_blocked
         if not clearing and target not in (None, "", 0, "0"):
             from app.kernel.security import _coerce_customer_id
 
@@ -422,6 +445,7 @@ def api_user_disable(request: Request, uid: int):
 
 def _user_set_active(request: Request, uid, active: bool):
     from app.kernel import audit, security
+    from app.models import Role
 
     # enable = admin scope (an account-security action); disable stays docs scope
     # (a protective, containment action, still behind the last-admin guard).
@@ -435,6 +459,10 @@ def _user_set_active(request: Request, uid, active: bool):
         u = _user_in_org(s, _int_id(uid), org_id)
         if u is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        # Security run 5 (#1487): re-enabling an administrator hands out an admin account,
+        # so it needs remote_admin_enabled like the other #1241 admin-grant verbs.
+        if active and u.role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+            return rb
         res = security.set_active(s, u.id, active, actor=ident.get("actor", ""), org_id=org_id)
     if res.get("reason") == "last_admin":
         return JSONResponse(
@@ -466,6 +494,7 @@ async def api_user_reset_password(request: Request, uid: int):
     or logs a plaintext password (the safe mirror of the CLI, which sets a supplied
     password and reveals nothing)."""
     from app.kernel import audit, security
+    from app.models import Role
 
     ident, org_id, blocked = _gate_admin(request)
     if blocked:
@@ -481,6 +510,8 @@ async def api_user_reset_password(request: Request, uid: int):
         u = _user_in_org(s, _int_id(uid), org_id)
         if u is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        if u.role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+            return rb
         ok, msg = security.admin_set_password(s, u.id, new_password, actor=ident.get("actor", ""))
         email = u.email
     if not ok:
@@ -520,10 +551,12 @@ async def api_user_mfa_status(request: Request, uid: int):
 
 @router.post("/api/users/{uid}/unlock")
 def api_user_unlock(request: Request, uid: int):
-    """Org-ringed admin unlock of the account password budget."""
+    """Org-ringed admin unlock of the account password budget. ADMIN scope (security run
+    4, #1323): clearing another account's lockout weakens its brute-force protection, an
+    account-security action like enable, reset-password and MFA reset."""
     from app.kernel import login_throttle
 
-    ident, org_id, blocked = _gate(request)
+    ident, org_id, blocked = _gate_admin(request)
     if blocked:
         return blocked
     blocked = _admin_block(ident)
@@ -533,6 +566,10 @@ def api_user_unlock(request: Request, uid: int):
         user = _user_in_org(s, _int_id(uid), org_id)
         if user is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        from app.models import Role
+
+        if user.role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+            return rb
         target = user.id
     return JSONResponse(login_throttle.unlock(target, actor=ident.get("actor") or "system"))
 
@@ -546,6 +583,7 @@ async def api_user_mfa_reset(request: Request, uid: int):
     session epoch (every web session ends). Their API keys are NOT touched (revoke
     them separately if a key was exposed)."""
     from app.kernel import audit, mfa
+    from app.models import Role
 
     ident, org_id, blocked = _gate_admin(request)
     if blocked:
@@ -557,6 +595,8 @@ async def api_user_mfa_reset(request: Request, uid: int):
         u = _user_in_org(s, _int_id(uid), org_id)
         if u is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
+        if u.role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+            return rb
         target = u.id
     res = mfa.reset(target)
     if not res["ok"]:
@@ -593,6 +633,8 @@ async def api_user_invite(request: Request):
         return JSONResponse({"ok": False, "error": "email is required."}, status_code=400)
     role = (body.get("role") or "").strip()
     role = role if role in Role.ALL else "translator"
+    if role == Role.ADMIN and (rb := _admin_grant_block(ident)):
+        return rb
     # BUG-A3-1: a malformed email is refused at the shared seam -> clean 400, not a 500.
     try:
         inv = security.create_invite(

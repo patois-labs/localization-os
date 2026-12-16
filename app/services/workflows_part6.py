@@ -35,7 +35,10 @@ from app.services.workflows_common_leaf import (
     _REMOVED_TM_PARAMS,
     _coerce_doc_agent_chunk,
     _coerce_doc_agent_mode,
+    _coerce_doc_agent_options,
     _require_doc_agent_engine,
+    _require_doc_agent_notes_fit,
+    _require_doc_agent_options_settable,
     _require_doc_agent_settable,
     _require_whole_number,
     reject_removed_tm_params,
@@ -492,6 +495,11 @@ def update_step(
         supplied["doc_agent_mode"] = _coerce_doc_agent_mode(supplied["doc_agent_mode"])
     if "doc_agent_chunk" in supplied:
         supplied["doc_agent_chunk"] = _coerce_doc_agent_chunk(supplied["doc_agent_chunk"])
+    if "doc_agent_options" in supplied:
+        # Merged into the step's current settings (a blank key resets that one setting).
+        supplied["doc_agent_options"] = _coerce_doc_agent_options(
+            supplied["doc_agent_options"], getattr(step, "doc_agent_options", None)
+        )
 
     def _cur(name):
         return supplied[name] if name in supplied else getattr(step, name)
@@ -673,7 +681,7 @@ def update_step(
                 _dead_candidates[_f] = _coerce_tm_protect(_cur(_f))
             elif _f == "memory_mode":
                 _dead_candidates[_f] = _coerce_memory_mode(_cur("memory_mode"))
-            elif _f in ("doc_agent_mode", "doc_agent_chunk"):
+            elif _f in ("doc_agent_mode", "doc_agent_chunk", "doc_agent_options"):
                 _dead_candidates[_f] = _cur(_f)
             elif _f == "parallel_group":
                 # Already slugified above; the refusal compares against the STORED
@@ -700,7 +708,9 @@ def update_step(
         _coerce_pt_id(_cur("prompt_template_id")) if _cand_pt_supplied else step.prompt_template_id
     )
     if cand_step_type == StepType.LLM_AGENT and (_cand_pt_supplied or "step_type" in supplied):
-        validate_bound_template(session, cand_step_type, _cand_pt)
+        validate_bound_template(
+            session, cand_step_type, _cand_pt, workflow=session.get(Workflow, step.workflow_id)
+        )
 
     # Guard 6 — external-step vendor validation (PROPOSAL-external-processing-step Wave A).
     # Validate the EFFECTIVE post-edit vendor BEFORE any mutation (fail-closed, changing
@@ -763,6 +773,16 @@ def update_step(
             if "provider" in supplied
             else step.provider,
         )
+
+    if cand_step_type == StepType.LLM_AGENT and "doc_agent_options" in supplied:
+        _require_doc_agent_options_settable(
+            supplied["doc_agent_options"], getattr(step, "doc_agent_options", None)
+        )
+    if cand_step_type == StepType.LLM_AGENT and {"doc_agent_mode", "doc_agent_options"} & set(
+        supplied
+    ):
+        # Decision log mode only: the starting notes must fit the log (re-checked on a switch).
+        _require_doc_agent_notes_fit(_cur("doc_agent_mode") or "", _cur("doc_agent_options"))
 
     # Snapshot the PRE-EDIT values so the 4b propagation can (a) compute the DELTA (which
     # fields actually changed) and (b) compare a variant's prompt against the base's
@@ -846,6 +866,8 @@ def update_step(
         step.doc_agent_mode = _cur("doc_agent_mode") or ""
     if "doc_agent_chunk" in supplied:
         step.doc_agent_chunk = _cur("doc_agent_chunk")
+    if "doc_agent_options" in supplied:
+        step.doc_agent_options = _cur("doc_agent_options")
     # Batch 15 T1 (SPEC-tm-match-step-config §8.A): each supplied tm_match config field is
     # coerced to its nullable form (an explicit None/blank clears the override back to
     # inherit); a set on a non-tm_match step was refused above, a type switch off tm_match

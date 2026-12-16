@@ -13,6 +13,18 @@
 # /api surface is token-authed (X-Loc-Token); the proxy just terminates TLS and
 # adds transport-level hardening. Do not expose the Postgres `db` service.
 
+# #1250: bound how long one connection may take to send its headers and body, so a
+# slow sender cannot hold the app's concurrency slots (the app also answers 408 to a
+# body that stalls). read_body covers the whole upload: raise it for very slow links.
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 5m
+		}
+	}
+}
+
 # ---- Replace with your real domain (e.g. tms.example.com) ----
 tms.example.com {
 	# ---- Replace with an email for Let's Encrypt expiry notices ----

@@ -14,7 +14,8 @@ Pinned (auth ON, project_scoping ON):
 
   4. (#541) accepting a candidate (API, web, web batch) as a customer-bound linguist who
      cannot see the source project (it sits under another customer) keeps the term but copies
-     NO snippet into the entry's usage example; a see-all linguist still gets it.
+     NO snippet into the entry's usage example. #1310 (security run 4): under project
+     scoping no accept copies it, a member's included (other readers may not see it).
   5. (#541) the extraction picker and `visible_document` never offer or accept a document in
      a project the caller cannot see (service level: the same calls the routes make).
 
@@ -180,8 +181,10 @@ def _check_accept_and_picker(ids, c):
         headers={"X-Loc-Token": ids["lingmem"]},
         json={},
     )
-    if r.status_code != 200 or _usage_example("SM_TERM3") != _SNIP:
-        _fail(f"a member linguist accept must keep the snippet, got {r.status_code} {r.text[:200]}")
+    # #1310 (security run 4): under project scoping the snippet is never copied, even for a
+    # member: other readers of the customer glossary may not see the source project.
+    if r.status_code != 200 or _usage_example("SM_TERM3"):
+        _fail(f"a scoped member accept must drop the snippet, got {r.status_code} {r.text[:200]}")
     # Web accept + batch accept as the outsider linguist.
     w = TestClient(app)
     _login(w, "lingout")
@@ -206,9 +209,9 @@ def _check_accept_and_picker(ids, c):
     m = TestClient(app)
     _login(m, "lingmem")
     m.post(f"/glossaries/{gid}/candidates/{_cand_id('SM_TERM7')}/accept", follow_redirects=False)
-    if _usage_example("SM_TERM7") != _SNIP:
-        _fail("a member linguist web accept must keep the snippet")
-    print("  4. accept/batch: hidden snippet dropped for the outsider, kept for the member: OK")
+    if _usage_example("SM_TERM7"):
+        _fail("a scoped member web accept must drop the snippet (#1310)")
+    print("  4. accept/batch: snippet dropped for the outsider and, under scoping, the member: OK")
 
     from app.services import term_extraction as tex
 

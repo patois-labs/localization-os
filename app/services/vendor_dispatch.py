@@ -54,6 +54,7 @@ import hmac
 import logging
 import re
 import secrets
+import time
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
@@ -416,6 +417,34 @@ def dead_letter_leg(
     return True
 
 
+RETRY_CLAIM_LEASE = timedelta(minutes=10)
+
+
+def _claim_retry(session: Session, leg: VendorDispatch, now: datetime) -> bool:
+    """Compare-and-set claim of one RETRY_WAIT leg for a re-send (#989): moves
+    next_attempt_at to now + RETRY_CLAIM_LEASE only if the row still holds the status,
+    attempt count and next_attempt_at this caller read. True when this caller won."""
+    from sqlalchemy import update
+
+    cond = [
+        VendorDispatch.id == leg.id,
+        VendorDispatch.status == VendorDispatchStatus.RETRY_WAIT,
+        VendorDispatch.attempt_count == leg.attempt_count,
+    ]
+    if leg.next_attempt_at is None:
+        cond.append(VendorDispatch.next_attempt_at.is_(None))
+    else:
+        cond.append(VendorDispatch.next_attempt_at == leg.next_attempt_at)
+    lease = now + RETRY_CLAIM_LEASE
+    res = session.execute(update(VendorDispatch).where(*cond).values(next_attempt_at=lease))
+    session.commit()
+    if (res.rowcount or 0) != 1:
+        session.refresh(leg)
+        return False
+    session.refresh(leg)
+    return True
+
+
 def retry_leg(
     session: Session,
     leg: VendorDispatch,
@@ -471,6 +500,25 @@ def retry_leg(
         return "closed"
     vendor = session.get(Vendor, leg.vendor_id)
     contract = dict(leg.retry_contract or {})
+    # Security (#978): the same fail-closed scoping seam the first
+    # dispatch and the rework re-dispatch use. A vendor unlinked from the customer or archived
+    # while the leg waited must not be re-sent the held package.
+    if (
+        vendor is not None
+        and vendors.vendor_for_customer(session, leg.vendor_id, leg.customer_id) is None
+    ):
+        return (
+            "dead_letter"
+            if dead_letter_leg(
+                session,
+                leg,
+                run,
+                "vendor no longer linked to this customer or archived",
+                actor=actor,
+                note="vendor no longer linked to this customer or archived; a person must decide",
+            )
+            else "noop"
+        )
     if vendor is None or not contract:
         # The vendor was deleted, or (defensively) the package is missing -- a retry cannot
         # proceed and never will, so dead-letter to a human rather than spin forever.
@@ -554,6 +602,13 @@ def retry_leg(
         return "dead_letter" if dead_letter_leg(session, leg, run, exc, actor=actor) else "noop"
     from app.services.connectors.base import ConnectorError
 
+    # Security (#989): CLAIM the leg before the outbound send. Two
+    # ticks (the leader worker's and a manual tick from a web process, or two leaders in the
+    # failover window) can both read this RETRY_WAIT leg; only the one whose conditional
+    # UPDATE moves next_attempt_at to a short lease sends. The loser no-ops. A send that dies
+    # mid-flight leaves the lease, so the leg is simply retried when it lapses.
+    if not _claim_retry(session, leg, now):
+        return "noop"
     try:
         # #4 (belt-and-braces, DOCUMENTED — NOT a live second defense): pin the re-dispatch to
         # the LEG's snapshotted transport. This line is UNREACHABLE as a defense against a flip:
@@ -570,7 +625,9 @@ def retry_leg(
         # A retry can never clear it -> dead-letter + escalate.
         _touch_vendor_error(session, vendor, exc)
         return "dead_letter" if dead_letter_leg(session, leg, run, exc, actor=actor) else "noop"
-    except VendorDispatchError as exc:
+    except Exception as exc:
+        # #1594: every failed send after a won lease consumes an attempt, including
+        # unexpected transport failures. Typed policy refusals were handled above.
         leg.attempt_count = int(leg.attempt_count or 0) + 1
         leg.last_error = sanitize_error(exc)
         backoff = next_backoff(leg.attempt_count)
@@ -653,6 +710,30 @@ def retry_leg(
     return "dispatched"
 
 
+_RETRY_ORG_TURNS: dict = {}
+
+
+def _round_robin_by_vendor(legs, *, turns=None) -> list:
+    """#1402/#1602: orgs first, then vendors, keeping each vendor's leg order.
+    Least-recently-served orgs lead so budget exhaustion cannot repeatedly skip an org."""
+    by_org: dict = {}
+    for leg in legs:
+        by_org.setdefault(getattr(leg, "org_id", None), {}).setdefault(leg.vendor_id, []).append(
+            leg
+        )
+    turns = turns if turns is not None else {}
+    for stale in set(turns) - set(by_org):
+        turns.pop(stale, None)
+    queues = []
+    for oid in sorted(by_org, key=lambda oid: turns.get(oid, 0)):
+        vendors = list(by_org[oid].values())
+        queues.append([q[i] for i in range(max(map(len, vendors))) for q in vendors if i < len(q)])
+    out = []
+    for i in range(max((len(q) for q in queues), default=0)):
+        out.extend(q[i] for q in queues if i < len(q))
+    return out
+
+
 def retry_due_legs(
     session: Session,
     *,
@@ -671,8 +752,16 @@ def retry_due_legs(
         "closed": 0,
         "failed": 0,
     }
-    for leg in due_retry_legs(session, now=now):
+    from app.services.vendor_return_common import VENDOR_SWEEP_BUDGET_S
+
+    budget_end = time.monotonic() + VENDOR_SWEEP_BUDGET_S
+    for leg in _round_robin_by_vendor(due_retry_legs(session, now=now), turns=_RETRY_ORG_TURNS):
+        if time.monotonic() > budget_end:
+            # #1402: the rest stay due and run on the next tick.
+            log.info("vendor retry sweep: budget spent; remaining legs wait for the next tick")
+            break
         tally["retried"] += 1
+        _RETRY_ORG_TURNS[getattr(leg, "org_id", None)] = time.monotonic()
         try:
             outcome = retry_leg(session, leg, now=now, transport=transport, actor=actor)
         except Exception:

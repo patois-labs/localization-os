@@ -12,6 +12,7 @@
 Documented in: docs/architecture/segmentation.md
 """
 
+import bisect
 import math
 import re
 
@@ -165,6 +166,8 @@ _PLACEHOLDER_RE = re.compile(r"⟦/?[a-z]?\d+⟧")
 MARKER_OPEN, MARKER_CLOSE = "⟦", "⟧"
 MARKER_CHARS = MARKER_OPEN + MARKER_CLOSE
 
+_MARKUP_TAG_PATTERN = r"</?[a-zA-Z][^>]*>"
+_URL_PATTERN = r"https?://\S+"
 _TAG_PATTERNS = [
     r"⟦/?[a-z]?\d+⟧",  # inline-fidelity placeholder tokens (see above)
     # Rails i18n %{name}: ONE token, so a dropped `%` is a tag divergence (YAML gate)
@@ -175,10 +178,22 @@ _TAG_PATTERNS = [
     # printf: %s %d %1$s %.2f, Apple %@ %1$@. A conversion glued to following letters is
     # marketing copy ("20%OFF", "50%Rabatt"), not a placeholder (same rule as the write seam).
     r"%(?:\d+\$)?[-#+]*[0-9.]*(?:hh|ll|[hlLqzjt])?[a-zA-Z@](?![A-Za-z])",
-    r"</?[a-zA-Z][^>]*>",  # <b>, </b>, <a href="...">
-    r"https?://\S+",  # URLs
+    _MARKUP_TAG_PATTERN,  # <b>, </b>, <a href="...">
+    _URL_PATTERN,  # URLs
 ]
 _TAG_RE = re.compile("|".join(_TAG_PATTERNS))
+# _TAG_PATTERNS without the markup branch; extract_inline_tags finds markup tags by scanning.
+# #1067: the URL branch matches only the URL's start here (no other pattern starts with
+# "h", so the leftmost match is unchanged); its end is the run's next blank, found once per
+# run. Matching `\S+` each time rescanned the rest of a blank-free run for every
+# '<ahttp://x>' tag, which made the walk quadratic.
+_URL_START = r"https?://(?=\S)"
+_TAG_RE_NO_MARKUP = re.compile(
+    "|".join(
+        _URL_START if p == _URL_PATTERN else p for p in _TAG_PATTERNS if p != _MARKUP_TAG_PATTERN
+    )
+)
+_BLANK_RE = re.compile(r"\s")
 
 
 def est_tokens(text: str) -> int:
@@ -209,8 +224,30 @@ def _protected_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _in_protected_span(idx: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start < idx < end for start, end in spans)
+def _protected_cover(spans: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    """The union of the open intervals (start, end) as sorted, disjoint runs: (starts, ends).
+
+    Built once per paragraph so each cut is tested by bisect, not against every span (a
+    paragraph of thousands of nested pairs and sentence ends was O(cuts x spans), 1.6 s at
+    96 K characters). Two runs that only touch (end == next start) stay apart: that shared
+    point lies inside neither open interval."""
+    starts: list[int] = []
+    ends: list[int] = []
+    for s, e in sorted(spans):
+        if starts and s < ends[-1]:
+            if e > ends[-1]:
+                ends[-1] = e
+        else:
+            starts.append(s)
+            ends.append(e)
+    return starts, ends
+
+
+def _in_protected_span(idx: int, cover: tuple[list[int], list[int]]) -> bool:
+    """Does `idx` lie strictly inside some protected span? `cover` is _protected_cover()."""
+    starts, ends = cover
+    k = bisect.bisect_left(starts, idx) - 1
+    return k >= 0 and idx < ends[k]
 
 
 def _srx_enabled() -> bool:
@@ -277,11 +314,11 @@ def _merge_protected(text: str, spans_pieces: list[tuple[int, int]]) -> list[str
     (split_with_ruleset). All offsets are EXACT (finding F3)."""
     if not spans_pieces:
         return []
-    prot = _protected_spans(text)
+    prot = _protected_cover(_protected_spans(text))
     merged_spans: list[tuple[int, int]] = [spans_pieces[0]]
     for s, e in spans_pieces[1:]:
         boundary = merged_spans[-1][1]
-        if prot and _in_protected_span(boundary, prot):
+        if _in_protected_span(boundary, prot):
             merged_spans[-1] = (merged_spans[-1][0], e)
         else:
             merged_spans.append((s, e))
@@ -372,7 +409,7 @@ def _legacy_split_py(text: str, locale: str = "", *, version: int = 2) -> list[s
     text = text.strip()
     if not text:
         return []
-    spans = _protected_spans(text)
+    spans = _protected_cover(_protected_spans(text))
     # Collect candidate cut points from both splitters, then keep only those that
     # do not fall inside a protected paired-token span.
     cuts = {0, len(text)}
@@ -556,7 +593,8 @@ def unit_layouts(doc) -> list[dict]:
     seg_engine = _stamped_engine(skel)
     from app.services import srx
 
-    with srx.replay_fallbacks(skel.get("srx_fallback") or ()):
+    project_id = getattr(doc, "project_id", None) if (seg_engine or "").startswith("srx:") else None
+    with srx.replay_fallbacks(skel.get("srx_fallback") or (), project_id):
         return [unit_layout(u["text"], seg_locale, seg_engine) for u in skel.get("units", [])]
 
 
@@ -576,16 +614,59 @@ def segments_per_unit(doc) -> list[int]:
     # wall-clock budget can never split a paragraph differently here than at ingest.
     # #675: EXACTLY what ingest wrote -- 0 for a whitespace-only unit (split_sentences
     # strips and returns []); a `max(1, ...)` here shifted every later unit by one.
-    with srx.replay_fallbacks(skel.get("srx_fallback") or ()):
+    project_id = getattr(doc, "project_id", None) if (seg_engine or "").startswith("srx:") else None
+    with srx.replay_fallbacks(skel.get("srx_fallback") or (), project_id):
         return [
             len(split_sentences(u["text"], seg_locale, engine=seg_engine))
             for u in skel.get("units", [])
         ]
 
 
+def _next_markup_tag(text: str, pos: int):
+    """(start, end) of the leftmost `</?[a-zA-Z][^>]*>` at or after `pos`, or None. The match
+    ends at the first ">" after the tag-name letter, so when no ">" follows there, no later
+    "<" can match either (the regex retried every "<a" to the end of the text: O(n^2))."""
+    lt = text.find("<", pos)
+    while lt != -1:
+        i = lt + 1
+        if text[i : i + 1] == "/":
+            i += 1
+        if text[i : i + 1].isascii() and text[i : i + 1].isalpha():
+            gt = text.find(">", i + 1)
+            return None if gt == -1 else (lt, gt + 1)
+        lt = text.find("<", lt + 1)
+    return None
+
+
 def extract_inline_tags(text: str) -> list[str]:
-    """Return the protected inline spans found in a segment, in order."""
-    return _TAG_RE.findall(text)
+    """Return the protected inline spans found in a segment, in order.
+
+    Exactly `_TAG_RE.findall(text)`, in linear time. A markup tag starts with "<" and no
+    other pattern does, so the leftmost match is the earlier of the leftmost markup tag and
+    the leftmost match of the other patterns; neither depends on where the search starts
+    (no look-behind), so a found match that still lies ahead is reused, not searched again."""
+    out: list[str] = []
+    pos, n = 0, len(text)
+    other = tag = None  # cached next (start, end); False = none from here on
+    run = (0, -1)  # (start, end) of the last blank-free run a URL end was found in
+    while pos < n:
+        if other is None or (other and other[0] < pos):
+            m = _TAG_RE_NO_MARKUP.search(text, pos)
+            other = m.span() if m else False
+            if m and text.startswith("http", m.start()):
+                start = m.start()
+                if not run[0] <= start < run[1]:
+                    b = _BLANK_RE.search(text, m.end())
+                    run = (start, b.start() if b else n)
+                other = (start, run[1])
+        if tag is None or (tag and tag[0] < pos):
+            tag = _next_markup_tag(text, pos) or False
+        if not other and not tag:
+            break
+        best = tag if not other or (tag and tag[0] < other[0]) else other
+        out.append(text[best[0] : best[1]])
+        pos = best[1]
+    return out
 
 
 # --- inline-fidelity placeholder tokens ---------------------------------------
@@ -681,9 +762,12 @@ def marker_residue(text: str | None) -> str:
     return "".join(c for c in _PLACEHOLDER_RE.sub("", text or "") if c in MARKER_CHARS)
 
 
-def paired_span_bodies(text: str | None) -> dict[str, str]:
-    """{token-name -> inner text} for every WELL-FORMED `⟦kN⟧…⟦/kN⟧` pair in `text`,
-    with nested placeholder tokens stripped from the body. Point tokens (`⟦xN⟧`) and
+def paired_span_bodies(text: str | None) -> dict[str, bool]:
+    """{token-name -> body is non-blank} for every WELL-FORMED `⟦kN⟧…⟦/kN⟧` pair in `text`,
+    judged with nested placeholder tokens stripped from the body (`strip(body) != ""`).
+    #1510: judged from a running count of the non-blank gaps between tokens (as the native
+    port does), not by slicing and stripping each body, which was quadratic on nested
+    pairs (12 s for one 100k-char segment). Point tokens (`⟦xN⟧`) and
     unmatched opens/closes are omitted. Called by `quality.tag_damage` ONLY — every other surface (the write gate, the
     export guard) reaches this rung THROUGH that one function, so DOCX runs, XLIFF
     `<g>` and HTML inline elements are judged identically with no second caller
@@ -701,22 +785,28 @@ def paired_span_bodies(text: str | None) -> dict[str, str]:
     renumbers from 1), so a repeated name keeps only its LAST body — deliberately
     conservative: it can MISS an emptied duplicate, never invent one. That blind spot matters only for FULL_TEXT (whose ids collide across paragraphs);
     the FULL_TEXT export keeps its own 1.6 whole-body guard, which is unchanged here."""  # noqa: E501
-    stack: list[tuple[str, str, int]] = []  # (numeric id, open-token name, body start)
-    out: dict[str, str] = {}
+    stack: list[tuple[str, str, int]] = []  # (numeric id, open-token name, gaps before)
+    out: dict[str, bool] = {}
     s = text or ""
-    for m in _PLACEHOLDER_RE.finditer(s):
+    toks = list(_PLACEHOLDER_RE.finditer(s))
+    # prefix[k]: how many of the gaps after tokens 0..k-1 hold a non-space character.
+    prefix = [0] * (len(toks) + 1)
+    for k, m in enumerate(toks):
+        end = toks[k + 1].start() if k + 1 < len(toks) else len(s)
+        prefix[k + 1] = prefix[k] + bool(s[m.end() : end].strip())
+    for k, m in enumerate(toks):
         inner = m.group(0)[1:-1]  # strip ⟦ ⟧
         if inner.startswith("/"):
             key = re.sub(r"^/[a-z]?", "", inner)
             if not stack or stack[-1][0] != key:
                 continue  # close with no open, or crossed pair: omitted
-            _, name, start = stack.pop()
-            out[name] = strip_placeholders(s[start : m.start()])
+            _, name, open_k = stack.pop()
+            out[name] = prefix[k] > prefix[open_k]  # the gaps after tokens open_k .. k-1
         else:
             kind = re.match(r"^([a-z]?)", inner).group(1)
             if is_point_kind(kind):
                 continue  # point token: self-closing, nests nothing
-            stack.append((re.sub(r"^[a-z]?", "", inner, count=1), inner, m.end()))
+            stack.append((re.sub(r"^[a-z]?", "", inner, count=1), inner, k))
     return out
 
 

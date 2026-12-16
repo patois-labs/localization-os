@@ -5,16 +5,107 @@ Documented in: docs/architecture/translation-pipeline.md
 
 from __future__ import annotations
 
+import bisect
 import re
 
 from app.services.refusal_common import (
     _BLANK_RUN_RE,
-    _FENCE_BLOCK_RE,
-    _FENCE_TAG_RE,
-    _FENCE_TRUNC_BLOCK_RE,
+    _FENCE_ANY_PREFIX_RE,
+    _FENCE_CLOSE_PREFIX_RE,
+    _FENCE_CLOSE_RE,
+    _FENCE_NAME_LIST,
+    _FENCE_OPEN_PREFIX_RE,
     _SRC_FENCE_RE,
     _strip_trunc_tail,
 )
+
+# Linear stand-ins for _FENCE_BLOCK_RE.sub, _FENCE_TRUNC_BLOCK_RE.sub and _FENCE_TAG_RE.sub
+# (same matches, same order). Run as regexes those backtrack quadratically to cubically on
+# crafted output (repeated openers, openers plus half closers, `<` with no `>`), and
+# Python's re holds the GIL for the whole match (#857).
+
+
+class _Span:
+    """The two match groups _named_sub reads."""
+
+    __slots__ = ("_g",)
+
+    def __init__(self, whole: str, name: str):
+        self._g = (whole, name)
+
+    def group(self, i: int = 0) -> str:
+        return self._g[i]
+
+
+def _whole_tags(text: str, prefix_rx):
+    """(start, end, name) for each `prefix[^>]*>` tag, left to right, non-overlapping."""
+    pos, gt = 0, -1
+    while True:
+        m = prefix_rx.search(text, pos)
+        if m is None:
+            return
+        if gt < m.end():
+            gt = text.find(">", m.end())  # the first `>` after the prefix ([^>]*>)
+            if gt < 0:
+                return  # no `>` left: no later tag can close either
+        yield m.start(), gt + 1, m.group(1)
+        pos = m.start() + 1
+
+
+def _sub_tags(text: str, cb) -> str:
+    """_FENCE_TAG_RE.sub(cb, text)."""
+    out, pos = [], 0
+    for s, e, name in _whole_tags(text, _FENCE_ANY_PREFIX_RE):
+        if s < pos:
+            continue  # inside a tag already replaced
+        out += [text[pos:s], cb(_Span(text[s:e], name))]
+        pos = e
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _sub_blocks(text: str, cb) -> str:
+    """_FENCE_BLOCK_RE.sub(cb, text): an opener, then the FIRST same-name closer after it."""
+    closers: dict[str, list] = {n: [] for n in _FENCE_NAME_LIST}
+    for m in _FENCE_CLOSE_RE.finditer(text):
+        closers[m.group(1).lower()].append((m.start(), m.end()))
+    starts = {n: [c[0] for c in v] for n, v in closers.items()}
+    out, pos = [], 0
+    for s, e, name in _whole_tags(text, _FENCE_OPEN_PREFIX_RE):
+        if s < pos:
+            continue
+        lname = name.lower()
+        i = bisect.bisect_left(starts[lname], e)
+        if i == len(starts[lname]):
+            continue  # no closer after this opener: no block starts here
+        end = closers[lname][i][1]
+        out += [text[pos:s], cb(_Span(text[s:end], name))]
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _sub_trunc_block(text: str, cb) -> str:
+    """_FENCE_TRUNC_BLOCK_RE.sub(cb, text): an opener, then a same-name closer cut off on
+    the final line (`<\\s*/\\s*name\\b[^>\\n]*$`). Anchored at the end, so at most once."""
+    stop = len(text) - 1 if text.endswith("\n") else len(text)  # where `$` matches
+    bad = max(text.rfind(">", 0, stop), text.rfind("\n", 0, stop))
+    last_half: dict[str, int] = {}  # name -> start of its last valid half closer
+    for m in _FENCE_CLOSE_PREFIX_RE.finditer(text):
+        if m.end() > bad and m.end() <= stop:
+            last_half[m.group(1).lower()] = m.start()
+    if not last_half:
+        return text
+    for s, e, name in _whole_tags(text, _FENCE_OPEN_PREFIX_RE):
+        h = last_half.get(name.lower())
+        if h is not None and h >= e:
+            return text[:s] + cb(_Span(text[s:stop], name)) + text[stop:]
+    return text
+
+
+def _mentions_fence(text: str) -> bool:
+    low = text.casefold()
+    return any(n in low for n in _FENCE_NAME_LIST)
 
 
 def _strip_injected_fences(text: str, source: str | None = None):
@@ -33,7 +124,12 @@ def _strip_injected_fences(text: str, source: str | None = None):
     the ORIGINAL is returned untouched."""
     if "<" not in text:  # fast path: no tag can be present
         return text, None
-    protected = {m.group(1).lower() for m in _SRC_FENCE_RE.finditer(source or "")}
+    source = source or ""
+    protected = (
+        {m.group(1).lower() for m in _SRC_FENCE_RE.finditer(source)}
+        if _mentions_fence(source)
+        else set()
+    )
     names: set[str] = set()
 
     def _named_sub(m):
@@ -43,11 +139,13 @@ def _strip_injected_fences(text: str, source: str | None = None):
         names.add(n)
         return ""
 
-    new = _FENCE_BLOCK_RE.sub(_named_sub, text)
-    # Truncated-closer block BEFORE the orphan/lone-truncated passes, so the opener + body
-    # + half-closer go as one unit (not opener-line-then-residual-body).
-    new = _FENCE_TRUNC_BLOCK_RE.sub(_named_sub, new)
-    new = _FENCE_TAG_RE.sub(_named_sub, new)
+    new = text
+    if _mentions_fence(text):  # no whole fence name: only the truncated-tail pass applies
+        new = _sub_blocks(new, _named_sub)
+        # Truncated-closer block BEFORE the orphan/lone-truncated passes, so the opener +
+        # body + half-closer go as one unit (not opener-line-then-residual-body).
+        new = _sub_trunc_block(new, _named_sub)
+        new = _sub_tags(new, _named_sub)
     new = _strip_trunc_tail(new, protected, names)  # ReDoS-safe lone-truncated-tag pass
     if new == text:
         return text, None  # nothing of ours removed (or all protected)

@@ -383,12 +383,19 @@ async def api_automation_run(pid: int, request: Request):
                 status_code=403,
             )
     mode = body.get("mode")
+    # #1188: what the caller's approved plan showed; a change since is refused (409).
+    expected = {
+        k: body[f"expected_{k}"]
+        for k in ("connection_id", "run_cap_usd")
+        if f"expected_{k}" in body
+    }
     try:
         jid, created = project_automation.run_now(
             project_id,
             actor=ident.get("actor", ""),
             mode=str(mode) if mode is not None else None,
             trigger="manual",
+            expected=expected or None,
         )
     except AutomationError as exc:
         return _fail(exc)
@@ -456,8 +463,13 @@ def api_automation_runs(pid: int, request: Request, limit: int = 20):
         return blocked
     with Session(engine) as s:
         try:
+            user = ident.get("user")
             runs = project_automation.history(
-                s, project_id, limit=limit, can_see_cost=_can_cost(ident.get("user"))
+                s,
+                project_id,
+                limit=limit,
+                can_see_cost=_can_cost(user),
+                visible=lambda pid: access.can_view_project(s, user, pid),
             )
         except AutomationError as exc:
             return _fail(exc)
@@ -520,7 +532,13 @@ def automation_page(project_id: int, request: Request, session: Session = Depend
         visible=lambda pid: access.can_view_project(session, me, pid),
     )
     runs = (
-        project_automation.history(session, project.id, limit=20, can_see_cost=_can_cost(me))
+        project_automation.history(
+            session,
+            project.id,
+            limit=20,
+            can_see_cost=_can_cost(me),
+            visible=lambda pid: access.can_view_project(session, me, pid),
+        )
         if row
         else []
     )

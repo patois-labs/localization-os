@@ -36,6 +36,7 @@ from ._common import (
     remote_mode,
     require_operator,
     require_org_scope,
+    write_data_stdout,
 )
 from ._common import apikey_expiry_cell as _apikey_expiry_cell
 
@@ -685,6 +686,9 @@ def _user_org(args, emit) -> int:
         ) from e
     with _session() as session:
         u = _resolve_user(session, args.user)
+        from app.kernel import security
+
+        scim_count = len(security.scim_token_prefixes(session, u.id)) if u.org_id != org_id else 0
         try:
             user, old_org_id = access.move_user_to_org(session, u.id, org_id)
         except ValueError as exc:
@@ -698,8 +702,19 @@ def _user_org(args, emit) -> int:
     )
     emit.result(
         f"Moved {user.email} to org #{org_id}. NOTE: their existing projects/"
-        f"connections stay in org #{old_org_id} (not re-parented).",
-        {"ok": True, "email": user.email, "old_org_id": old_org_id, "new_org_id": org_id},
+        f"connections stay in org #{old_org_id} (not re-parented)."
+        + (
+            f" Revoked {scim_count} SCIM token(s). " + security.SCIM_SYNC_STOPS_WARNING
+            if scim_count
+            else ""
+        ),
+        {
+            "ok": True,
+            "email": user.email,
+            "old_org_id": old_org_id,
+            "new_org_id": org_id,
+            "scim_tokens_revoked": scim_count,
+        },
     )
     return 0
 
@@ -1011,7 +1026,7 @@ def _user_export(args, emit) -> int:
             }
         )
     else:
-        sys.stdout.write(body)
+        write_data_stdout(body, text_mode=True)  # #1254
     return 0
 
 

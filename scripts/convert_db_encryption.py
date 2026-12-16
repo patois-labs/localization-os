@@ -23,6 +23,8 @@ Safety: refuses to overwrite an existing destination unless --force is given.
 """
 
 import argparse
+import contextlib
+import errno
 import os
 import sys
 
@@ -49,18 +51,50 @@ def _key_pragma() -> str:
     return f"PRAGMA key = \"x'{config.sqlcipher_hex_key()}'\""
 
 
+@contextlib.contextmanager
+def _private_output(dst: str):
+    """Yield the path to ATTACH and write, then publish it as `dst` (and SQLite's journal
+    beside it stays owner-only): a decrypted DB is the whole install in plain text, and
+    SQLite would create it 0644 under a 022 umask (security run 2; the app's own DB is
+    0600, config.prepare_private_file).
+
+    #1192 made dst with O_EXCL, but #1347: ATTACH reopens the file BY NAME after that
+    descriptor was closed, so a file or symlink swapped in at dst in a shared directory
+    received the export. Now the export goes to a file in a fresh 0700 directory beside
+    dst (no other account can enter it), is checked to be ours and private, and is then
+    hard-linked to dst, which fails if anything sits there (a dst present on entry is
+    refused the same way)."""
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "destination exists", dst)
+    # #1508: config.PrivateStage refuses a shared parent, creates the file relative to the
+    # held temp directory, and checks the directory and file identity before the write and
+    # again before the descriptor-relative publish.
+    old = os.umask(0o077) if os.name != "nt" else None
+    try:
+        stage = config.PrivateStage(dst, ".loc-convert-")
+        try:
+            yield stage.path
+            stage.publish(dst, replace=False)  # never replaces: FileExistsError if dst appeared
+        finally:
+            stage.cleanup()
+    finally:
+        if old is not None:
+            os.umask(old)
+
+
 def encrypt(src: str, dst: str) -> None:
     """Read plaintext `src`, write SQLCipher-encrypted `dst`."""
     sqlcipher = _sqlcipher()
     conn = sqlcipher.connect(src)  # source is plaintext -> no key
     try:
-        conn.execute(
-            f"ATTACH DATABASE ? AS encrypted KEY \"x'{config.sqlcipher_hex_key()}'\"",
-            (dst,),
-        )
-        conn.execute("SELECT sqlcipher_export('encrypted')")
-        conn.execute("DETACH DATABASE encrypted")
-        conn.commit()
+        with _private_output(dst) as out:
+            conn.execute(
+                f"ATTACH DATABASE ? AS encrypted KEY \"x'{config.sqlcipher_hex_key()}'\"",
+                (out,),
+            )
+            conn.execute("SELECT sqlcipher_export('encrypted')")
+            conn.execute("DETACH DATABASE encrypted")
+            conn.commit()
     finally:
         conn.close()
 
@@ -71,10 +105,11 @@ def decrypt(src: str, dst: str) -> None:
     conn = sqlcipher.connect(src)
     try:
         conn.execute(_key_pragma())  # key the source
-        conn.execute("ATTACH DATABASE ? AS plaintext KEY ''", (dst,))  # empty key = plaintext
-        conn.execute("SELECT sqlcipher_export('plaintext')")
-        conn.execute("DETACH DATABASE plaintext")
-        conn.commit()
+        with _private_output(dst) as out:
+            conn.execute("ATTACH DATABASE ? AS plaintext KEY ''", (out,))  # empty = plaintext
+            conn.execute("SELECT sqlcipher_export('plaintext')")
+            conn.execute("DETACH DATABASE plaintext")
+            conn.commit()
     finally:
         conn.close()
 
@@ -97,6 +132,10 @@ def main(argv=None) -> int:
         return 2
     if os.path.exists(args.dst) and not args.force:
         print(f"ERROR: destination exists: {args.dst} (pass --force to overwrite)")
+        return 2
+    why = config.shared_staging_dir_refusal(os.path.dirname(os.path.abspath(args.dst)))
+    if why:
+        print(f"ERROR: {why}; write the output to a directory only you can write (#1508).")
         return 2
     if os.path.exists(args.dst) and args.force:
         os.remove(args.dst)

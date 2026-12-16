@@ -348,6 +348,9 @@
     "/api/connectors/{cid}/intercom/translate": [
       "POST"
     ],
+    "/api/connectors/{cid}/jira/clear-pending": [
+      "POST"
+    ],
     "/api/connectors/{cid}/jira/count": [
       "POST"
     ],
@@ -1392,6 +1395,9 @@
       "POST"
     ],
     "/connectors/connection/{cid}/helpscout/resolve-link": [
+      "POST"
+    ],
+    "/connectors/connection/{cid}/jira-clear-pending": [
       "POST"
     ],
     "/connectors/connection/{cid}/languages": [
@@ -2746,6 +2752,8 @@
     "sso_issuer",
     "sso_provider",
     "sso_trust_unverified_email",
+    "style_guide_body_cap",
+    "style_guide_body_cap_local",
     "sync_scheduler_enabled",
     "system_prompt_overrides_enabled",
     "tag_llm_repair_enabled",

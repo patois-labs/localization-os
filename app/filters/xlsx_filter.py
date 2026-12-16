@@ -87,9 +87,7 @@ def _without_core_dates(package: bytes) -> bytes | None:
 
     try:
         with zipfile.ZipFile(io.BytesIO(package)) as zf:
-            core = next(
-                (i for i in zf.infolist() if i.filename.lower() == "docprops/core.xml"), None
-            )
+            core = next((i for i in zf.infolist() if i.filename == "docProps/core.xml"), None)
             if core is None:
                 return None
             xml = zf.read(core)

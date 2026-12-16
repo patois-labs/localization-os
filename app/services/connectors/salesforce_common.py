@@ -276,7 +276,9 @@ def salesforce_rediscover_fields(
         msg = f"{type(e).__name__}: {e}"
         _set_status(cid, ConnStatus.ERROR, msg, tested=True)
         _log(cid, "rediscover", False, 0, msg, actor)
-        return False, msg, {}
+        from app.services.connectors.store_common_leaf import target_safe
+
+        return False, target_safe(msg, cid), {}
     patch_config(cid, {"sf_field_map": fmap})
     n_types = len([k for k in fmap if k])
     n_fields = len(fmap.get("") or [])

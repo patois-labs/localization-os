@@ -31,6 +31,7 @@ def _author_json(
     org_id=None,
     model=None,
     tap_origin: str = "setup_author",
+    actor: str = "",
 ) -> dict:
     """Shared low-level authoring call: resolve the provider, guard the spend cap,
     run the completion through run_completion (escalate-on-truncation + Prompt-Tap +
@@ -94,16 +95,28 @@ def _author_json(
     # budget so the FIRST attempt is not truncated; escalation covers anything larger.
     spec = ProviderSpec(provider=prov_ref, model=(model or None))
     start_budget = min(config.model_output_ceiling(model or None), 16384)
+    from app.services import jobs
+
     try:
-        res = run_completion(
-            spec,
-            prompt,
-            system=system,
-            task="setup_author",
-            payload={"description": prompt},
-            tap_meta={"task_origin": tap_origin},
-            max_tokens=start_budget,
-        )
+        with jobs.reserved_call(
+            None,
+            "setup_author",
+            text=system + prompt,
+            est_out=start_budget,
+            actor=actor or "",
+            org_id=org_id,
+        ):
+            res = run_completion(
+                spec,
+                prompt,
+                system=system,
+                task="setup_author",
+                payload={"description": prompt},
+                tap_meta={"task_origin": tap_origin},
+                max_tokens=start_budget,
+            )
+    except jobs.LiveBudgetRefused as exc:
+        raise SetupAuthorError(str(exc), status=429) from exc
     except DeadEngineError as exc:  # defensive: a ref that only dies mid-call
         raise SetupAuthorError(str(exc), status=400) from exc
     if res["error"] is not None:

@@ -15,6 +15,7 @@ import regex
 from app.filters import contentful_rich_text as rich_text
 from app.services.connectors import base, flow
 from app.services.connectors.base import (
+    EMAIL_SHAPE,
     ConnectorError,
     ConnectorSpec,
     FieldSpec,
@@ -96,7 +97,7 @@ _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 _CAMEL_ID_RE = re.compile(r"[a-z0-9]Id$")
 
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = EMAIL_SHAPE  # linear, length-capped (#1377)
 
 
 _URL_RE = re.compile(r"^(?:https?|ftp)://|^www\.", re.I)
@@ -679,6 +680,11 @@ def _ctf_prepare(ctx, art):
     # Remember this entry's source hash so build_result can persist a validation block
     # keyed on it (review F1a/F2) — the durable "don't re-spend MT" marker.
     ctx.connector._chash_by_aid[aid] = chash
+    # #938: Text fields are markdown (the schema was read by extract, so this is cached)
+    fdefs = ctx.connector._schema(art.get("_ct") or "")["fields"]
+    md_fields = [
+        n for n in [title_field, *body_names] if n and (fdefs.get(n) or {}).get("type") == "Text"
+    ]
     return flow.ArticlePrep(
         aid=aid,
         chash=chash,
@@ -695,6 +701,7 @@ def _ctf_prepare(ctx, art):
             "body_names": body_names,
             "connector": ctx.connector,
             "rich": dict(ctx.connector._rich_by_aid.get(aid) or {}),
+            "md_fields": md_fields,
         },
     )
 
@@ -776,13 +783,19 @@ def _ctf_build_payload(prep, loc, seg0_target, mapping):
     is OMITTED entirely — never source-seeded — so the read-merge-write keeps the
     existing target value (create simply leaves that field with no target key). The
     strategy writes NOTHING when this dict is empty (all fields held back)."""
+    from app.filters.md_safety import inert_field
+
+    # #938: a field is rendered by the frontend: markup the source lacks is text, and in a
+    # Text (markdown) field so is a script link the source lacks
+    src = {u.p_index: u.text for u in prep.body_units}
+    md = set(prep.extra.get("md_fields") or ())
     title_field = prep.extra["title_field"]
     out: dict = {}
     if title_field is not None and seg0_target is not None:
-        out[title_field] = seg0_target
+        out[title_field] = inert_field(prep.title_text, seg0_target, title_field in md)
     for name in prep.extra["body_names"]:
         if name in mapping:
-            out[name] = mapping[name]
+            out[name] = inert_field(src.get(name, ""), mapping[name], name in md)
     rich_docs, rich_held = _rich_rebuild(prep, mapping)
     out.update(rich_docs)
     # M1 visibility: record fields that WERE translatable candidates but got held back

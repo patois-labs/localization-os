@@ -58,6 +58,7 @@ from app.filters.base import (
     check_unit_texts,
     decode_text_lossless,
     encode_text_lossless,
+    fold_breaks,
     note_source_encoding,
     read_text_upload,
     register,
@@ -68,7 +69,6 @@ from app.services.segment import ph_close, ph_open, ph_point, strip_placeholders
 _BOM = b"\xef\xbb\xbf"
 _MASK = "\x00"
 _LINE_RE = re.compile(r"([^\r\n]*)(\r\n|\r|\n|$)")
-_SOFT_BREAK = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 _MAX_TOKENS = 1000
 _MAX_DEPTH = 8
 
@@ -430,7 +430,7 @@ class _Tok:
 
 
 def _plain(s: str) -> str:
-    return _SOFT_BREAK.sub(" ", s)
+    return fold_breaks(s, " ")
 
 
 def _region_tokens(tok: _Tok, a: int, b: int) -> str:
@@ -740,7 +740,7 @@ def _text_part(
     inert. `edge_start` / `edge_end` ask for the first / last character to be written inert
     (markup would form across the token next to it); `enders` are the characters that would
     end the label this piece sits in."""
-    s = _SOFT_BREAK.sub(" ", s)
+    s = fold_breaks(s, " ")
     n = len(s)
     last = n - 1
     starts = _LINE_START[dialect]
@@ -825,7 +825,7 @@ def _render(
     in_tpl = False
     for j, (kd, v) in enumerate(segs):
         if kd == "t":
-            folded = _SOFT_BREAK.sub(" ", v)
+            folded = fold_breaks(v, " ")
             # the skeleton after a header cell can be `!!`: a last `!` would make it `!!!`
             header_end = j + 1 == len(segs) and kind == "header-cell" and folded.endswith("!")
             left, right = near(j, True), near(j, False)

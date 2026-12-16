@@ -1839,6 +1839,9 @@ class WorkflowStep(SQLModel, table=True):
     # alembic a6d2e9b4c1f7.
     doc_agent_mode: str = ""
     doc_agent_chunk: int | None = Field(default=None)
+    # doc_agent_options: per-step add-on settings, an inert column in this edition (NULL =
+    # the built-in defaults). Alembic b7e3f1a8c5d2.
+    doc_agent_options: dict | None = Field(default=None, sa_column=Column(JSON))
     # --- parallel step routing (SPEC-parallel-routing §5.6, Phase 1) -----------
     # An ANNOTATION over the order_index spine, NOT a DAG edge. Steps that are
     # CONSECUTIVE in order_index and share a non-NULL `parallel_group` slug form a
@@ -3356,6 +3359,11 @@ class Job(SQLModel, table=True):
     # S1 engine reliability (alembic b4d8e2f6a9c1): how many times the job was retried after
     # a transient failure (jobs.TransientJobError). NULL = never retried.
     retries: int | None = None
+    # The org the job belongs to, stamped at submit (jobs._insert_queued_job, alembic
+    # d9a4c7e2b5f1): the creator's org then, or the referenced content's org for a pseudo-actor.
+    # jobs.job_org_id trusts it, so a job never follows its creator to a new org. NULL = a row
+    # from before this column (resolved as before) or a job that resolved to no org.
+    org_id: int | None = None
 
 
 class JobQueueState:
@@ -4020,6 +4028,10 @@ class EvalRun(SQLModel, table=True):
     budget_usd: float = 0.0  # 0 = no ceiling
     tokens_in: int = 0
     tokens_out: int = 0
+    # #1512: the pre-run token estimate (translate + judge, in + out). While the run is
+    # PENDING or RUNNING the department meter counts it, so a fan-out of experiments sees
+    # the runs already in flight. 0 = legacy / nothing reserved.
+    estimated_tokens: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     started_at: datetime | None = None
     finished_at: datetime | None = None
     error: str = ""
@@ -4660,6 +4672,10 @@ class DataExportRun(SQLModel, table=True):
     job_id: int | None = Field(default=None)  # the dispatching Job (no FK — the JobQueue idiom)
     entity_counts: dict | None = Field(default=None, sa_column=Column(JSON))
     dropped_counts: dict | None = Field(default=None, sa_column=Column(JSON))
+    # #1438/#1482: what the artifact was built to hold, stamped at finalize:
+    # {"sees_hidden_keys", "sees_spend", "key_content"} booleans. A fetch below that level is
+    # refused (alembic 813a9758cc56). NULL = a legacy run: refused below manager.
+    built_flags: dict | None = Field(default=None, sa_column=Column(JSON))
     artifact_key: str = Field(default="")  # ExportStore key of the staged ZIP
     artifact_bytes: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     manifest_sha256: str = Field(default="")  # checksum of manifest.json (tamper-evidence)

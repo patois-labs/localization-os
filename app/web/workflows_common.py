@@ -401,7 +401,7 @@ def _visible_prompt_templates(request, session):
     )
 
 
-def _shape_ctx(session, wf, steps) -> dict:
+def _shape_ctx(session, wf, steps, request=None) -> dict:
     """SPEC-workflows-redesign Phase 3: the builder's shape surface — chips (with a
     fan-out chip when the workflow is a multi-variant group member), a one-line headline,
     and the origin label. Shared by both builder render sites (GET + no-JS author POST).
@@ -428,7 +428,25 @@ def _shape_ctx(session, wf, steps) -> dict:
         if has_guide
         else ""
     )
-    package_views = pv.workflow_package_view(session, wf, steps, has_guide=has_guide)
+    # #1162: pinned glossary names through the caller's glossary read ring.
+    gnames = (
+        pv.visible_glossary_names(
+            session, steps, org_id=_my_org_id(request), customer_id=_my_customer_id(request)
+        )
+        if request is not None
+        else None
+    )
+    package_views = pv.workflow_package_view(
+        session,
+        wf,
+        steps,
+        has_guide=has_guide,
+        glossary_names=gnames,
+        # #1132: bound template names through the reader's ring too.
+        template_reader=(_my_customer_id(request), _my_org_id(request))
+        if request is not None
+        else None,
+    )
     # Prompt-tap builder link (only meaningful when capturing is on): the count of
     # captures correlated to THIS workflow, linking to the filtered viewer.
     from app.kernel import prompt_tap
@@ -455,10 +473,14 @@ def _shape_ctx(session, wf, steps) -> dict:
 # failure. It is STATELESS — author_prompt persists nothing; the draft is returned
 # for the client to drop into the (still-unsaved) Prompt box.
 def _author_draft(description: str, provider: str, org_id=None, model=None):
+    from app.kernel import jobs
+
     try:
         return orchestrator.author_prompt(
             description, provider or None, org_id=org_id, model=(model or None)
         ), None
+    except jobs.LiveBudgetRefused as exc:
+        return None, (429, str(exc))
     except DeadEngineError as exc:
         # The provider dropdown includes engine:<id> refs; a dead one (deleted/
         # disabled/keyless/undecryptable) surfaces as a clean error, not a raw 500.

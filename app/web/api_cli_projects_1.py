@@ -49,6 +49,7 @@ from app.web.api_cli_common import (
     _list_truncate,
     _list_window,
     _manage_block,
+    _off_loop,
     _org_list,
     _preload_project_and_customer,
     _project_documents_listed,
@@ -66,13 +67,15 @@ def _tm_source_visible(s: Session, source_pid, org_id, ident=None):
     Deliberately DIFFERENT from _project_in_org (R1a, the B1/H1/H2 lesson applied to
     the asymmetric TM-attach rule): a TM source may be the caller's own customer OR a
     customer-LESS house project (access.cross_project_scope_allows lets a house project
-    feed a customer's project, never the reverse). So a customer-BOUND caller must be
-    able to reach a house source _project_in_org would wrongly 404. This funnel is what
-    keeps the source id non-enumerable while honouring that asymmetry:
+    feed a customer's project, never the reverse), when the caller can see it: a
+    customer-BOUND caller cannot see a house project, so it never attaches one (#908, the
+    web twin's rule). This funnel is what keeps the source id non-enumerable while
+    honouring that asymmetry:
 
       * missing / another ORG                       -> None (404, non-enumerable);
       * a BOUND caller + a source under ANOTHER customer -> None (404: a bound token
         must never learn another customer's project exists — the within-org oracle);
+      * a source the caller cannot see (a house project for a BOUND caller, #908) -> None;
       * a house (customer_id NULL) or own-customer source -> returned; the service's
         cross_project_scope_allows then makes the final same-customer-or-house call
         (and 400s a staff caller's cross-customer source, which staff may see anyway).
@@ -85,7 +88,10 @@ def _tm_source_visible(s: Session, source_pid, org_id, ident=None):
     bound = _cust_of(ident)
     if bound is not None and getattr(src, "customer_id", None) not in (None, bound):
         return None
-    if bound is None and not access.can_view_project(s, (ident or {}).get("user"), src):
+    # #908: the source must be a project the caller can SEE, bound or not, as on the web
+    # twin (add_tm_source(user=me)). A bound account cannot see a house project, so it
+    # cannot attach one and then read that house memory through its match paths.
+    if not access.can_view_project(s, (ident or {}).get("user"), src):
         return None
     return src
 
@@ -936,19 +942,23 @@ async def api_projects_add_locale(pid: int, request: Request):
         return blocked
     body = await _json(request)
     locale = str(body.get("locale") or "").strip()
-    with Session(engine) as s:
-        project = _project_in_org(s, pid, org_id, ident)
-        if project is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        if connected_projects.is_bound(s, project.id):
-            blocked = _locale_add_block(ident)  # after the ring: 404 before 403
-            if blocked:
-                return blocked
-        try:
-            added = content.add_target_locale(s, project.id, locale, actor=ident["actor"])
-        except content.InvalidLocaleError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    return JSONResponse({"ok": True, "project_id": pid, "locale": locale, "added": added})
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            project = _project_in_org(s, pid, org_id, ident)
+            if project is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            if connected_projects.is_bound(s, project.id):
+                blocked = _locale_add_block(ident)  # after the ring: 404 before 403
+                if blocked:
+                    return blocked
+            try:
+                added = content.add_target_locale(s, project.id, locale, actor=ident["actor"])
+            except content.InvalidLocaleError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "project_id": pid, "locale": locale, "added": added})
+
+    return await _off_loop(work, request)
 
 
 @router.post("/api/projects/{pid}/remove-locale")
@@ -971,47 +981,51 @@ async def api_projects_remove_locale(pid: int, request: Request):
     body = await _json(request)
     locale = str(body.get("locale") or "").strip()
     confirm_locale = str(body.get("confirm_locale") or "").strip()
-    with Session(engine) as s:
-        project = _project_in_org(s, pid, org_id, ident)
-        if project is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        preview = content.remove_locale_preview(s, project.id, locale)
-        if preview is None:
-            return JSONResponse(
-                {"ok": False, "error": f"locale {locale!r} is not on this project."},
-                status_code=404,
-            )
-        # A connected project's language is only STOPPED (nothing deleted, it can come back),
-        # so no typed confirmation is needed; every other project keeps the typed confirmation.
-        if preview.get("mode") != "stop" and languages_catalog.normalize(
-            confirm_locale
-        ) != languages_catalog.normalize(preview["locale"]):
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "confirm_locale must match the locale being "
-                    "removed (typed-confirmation parity with the web surface).",
-                },
-                status_code=400,
-            )
-        try:
-            deleted = content.remove_target_locale(
-                s, project.id, locale, actor=ident["actor"], org_id=org_id
-            )
-        except content.LocaleRemovalBlocked as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        stopped = preview.get("mode") == "stop"
-    return JSONResponse(
-        {
-            "ok": True,
-            "project_id": pid,
-            "locale": preview["locale"],
-            "deleted": deleted,
-            # True for a connected project: the language is stopped (the next run no longer
-            # pulls, translates or writes it), nothing was deleted
-            "stopped": stopped,
-        }
-    )
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            project = _project_in_org(s, pid, org_id, ident)
+            if project is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            preview = content.remove_locale_preview(s, project.id, locale)
+            if preview is None:
+                return JSONResponse(
+                    {"ok": False, "error": f"locale {locale!r} is not on this project."},
+                    status_code=404,
+                )
+            # A connected project's language is only STOPPED (nothing deleted, it can come back),
+            # so no typed confirmation is needed; every other project keeps the typed confirmation.
+            if preview.get("mode") != "stop" and languages_catalog.normalize(
+                confirm_locale
+            ) != languages_catalog.normalize(preview["locale"]):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "confirm_locale must match the locale being "
+                        "removed (typed-confirmation parity with the web surface).",
+                    },
+                    status_code=400,
+                )
+            try:
+                deleted = content.remove_target_locale(
+                    s, project.id, locale, actor=ident["actor"], org_id=org_id
+                )
+            except content.LocaleRemovalBlocked as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            stopped = preview.get("mode") == "stop"
+        return JSONResponse(
+            {
+                "ok": True,
+                "project_id": pid,
+                "locale": preview["locale"],
+                "deleted": deleted,
+                # True for a connected project: the language is stopped (the next run no longer
+                # pulls, translates or writes it), nothing was deleted
+                "stopped": stopped,
+            }
+        )
+
+    return await _off_loop(work, request)
 
 
 @router.post("/api/projects/{pid}/due")
@@ -1168,25 +1182,29 @@ async def api_projects_apply_langset(pid: int, request: Request):
         return blocked
     body = await _json(request)
     ls_id = body.get("langset_id")
-    with Session(engine) as s:
-        project = _project_in_org(s, pid, org_id, ident)
-        if project is None:
-            return JSONResponse(_NOT_FOUND, status_code=404)
-        ls = _langset_in_org(languages.get(ls_id), org_id)
-        if ls is None:
-            return JSONResponse({"ok": False, "error": "no such language set"}, status_code=404)
-        if connected_projects.is_bound(s, project.id):
-            blocked = _locale_add_block(ident)
-            if blocked:
-                return blocked
-        added = content.apply_language_set_to_project(s, project.id, ls, actor=ident["actor"])
-    audit.log(
-        actor=ident["actor"],
-        action="project.languages_apply",
-        target=f"project {pid} set {ls.id}",
-        ip=deps._ip(request),
-    )
-    return JSONResponse({"ok": True, "project_id": pid, "langset_id": ls.id, "added": added})
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            project = _project_in_org(s, pid, org_id, ident)
+            if project is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            ls = _langset_in_org(languages.get(ls_id), org_id)
+            if ls is None:
+                return JSONResponse({"ok": False, "error": "no such language set"}, status_code=404)
+            if connected_projects.is_bound(s, project.id):
+                blocked = _locale_add_block(ident)
+                if blocked:
+                    return blocked
+            added = content.apply_language_set_to_project(s, project.id, ls, actor=ident["actor"])
+        audit.log(
+            actor=ident["actor"],
+            action="project.languages_apply",
+            target=f"project {pid} set {ls.id}",
+            ip=deps._ip(request),
+        )
+        return JSONResponse({"ok": True, "project_id": pid, "langset_id": ls.id, "added": added})
+
+    return await _off_loop(work, request)
 
 
 # ============================================================================

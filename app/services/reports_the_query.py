@@ -90,9 +90,9 @@ def validate_kind(kind) -> str:
     surface reject an unknown kind identically."""
     k = (kind or "").strip().lower()
     if k not in KINDS:
-        raise UnknownReportKind(
-            f"unknown report kind: {kind!r} (choose one of: {', '.join(KINDS)})."
-        )
+        # #1329: never quote the requested value; the web page shows this text as the
+        # product's own error and ?kind= is link-controlled.
+        raise UnknownReportKind(f"unknown report kind (choose one of: {', '.join(KINDS)}).")
     return k
 
 

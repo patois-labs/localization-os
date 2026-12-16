@@ -46,7 +46,13 @@ from app.web.api_cli_common import (
     _stream_wait_route,
     _write_block,
 )
-from app.web.deps import WorkerBusy, busy_response, offload_parse, optional_id_param
+from app.web.deps import (
+    WorkerBusy,
+    _ident_org_id,
+    busy_response,
+    offload_long,
+    optional_id_param,
+)
 from app.web.streaming import run_sync as run_in_threadpool
 
 router = APIRouter()
@@ -965,21 +971,13 @@ def _prepare_translate_document(ident, payload: dict):
         # Resolve while the session is open, before seeding commits and expires
         # the project captured by provider_for (same ordering as the dedicated door).
         eff = gate["provider_for"](locale)
-        blocked = _disc.prepare_translate_locale(s, doc, locale)
+        blocked = _disc.locale_add_block(s, ident, doc, [locale]) or _disc.prepare_translate_locale(
+            s, doc, locale
+        )
         if blocked:
             return blocked, payload
-        est = max(
-            1,
-            sum(
-                len(st or "")
-                for st in s.exec(
-                    select(Segment.source_text).where(
-                        Segment.document_id == doc_id, Segment.target_locale == locale
-                    )
-                ).all()
-            )
-            // 4,
-        )
+        # #1229: the live stream's estimate (per-segment prompt overhead, source, output).
+        est = jobs.estimate_translate_stamp(doc_id, locale, session=s)
     # Overlap guard: never stack a second paid-MT run on the same (document, locale).
     if locale in _disc._active_translate_locales(doc_id):
         return (
@@ -989,7 +987,7 @@ def _prepare_translate_document(ident, payload: dict):
             ),
             payload,
         )
-    clean = {"document_id": doc_id, "locale": locale, "est_tokens": est}
+    clean = {"document_id": doc_id, "locale": locale, **est}
     if gate["dept"]:
         clean["department"] = gate["dept"]
     if eff != gate["project_default"]:
@@ -1036,10 +1034,24 @@ async def api_jobs_run(request: Request):
         return blocked
     # A translate_document job runs for minutes: never on the event loop (#495).
     try:
-        job = await offload_parse(jobs.run_sync, kind, payload, actor=ident["actor"])
+        if kind == "translate_document":
+            # #1160: both budgets re-checked under their reservation locks with the insert.
+            job = await offload_long(  # #1243: a synchronous job is a capped long holder
+                request,
+                jobs.run_sync_budgeted,
+                kind,
+                payload,
+                actor=ident["actor"],
+                department=str(payload.get("department") or ""),
+                org_id=_ident_org_id(ident),
+            )
+        else:
+            job = await offload_long(request, jobs.run_sync, kind, payload, actor=ident["actor"])
     except WorkerBusy as exc:
-        return busy_response(str(exc))
-    d = jobs.status_dict(job)
+        return busy_response(exc)
+    except jobs.LiveBudgetRefused as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=429)
+    d = jobs.status_dict_for(job, ident.get("user"))  # #1331: no token counts below manager
     ok = job.status == JobStatus.COMPLETED
     return JSONResponse({"ok": ok, **d}, status_code=200 if ok else 400)
 

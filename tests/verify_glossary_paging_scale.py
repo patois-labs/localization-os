@@ -427,6 +427,9 @@ def surfaces(token):
                 for n in ast.parse(source).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "list_assets"
             )
+            # tool registry: the handler carries its @locos_tool declaration; this check runs the
+            # function body alone, so the declaration is dropped.
+            node.decorator_list = []
 
             @asynccontextmanager
             async def local_client():

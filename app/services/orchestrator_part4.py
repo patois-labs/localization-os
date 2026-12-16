@@ -529,6 +529,11 @@ def _abort_if_superseded(session: Session, run: WorkflowRun) -> bool:
         return True
     with Session(engine) as probe:
         fresh = probe.get(WorkflowRun, run.id)
+        if fresh is None and run.id is not None:
+            # #1389: the run row went with its document (admin delete or retention), so the
+            # segments this thread holds are gone too: write nothing back.
+            log.warning("Run %s was deleted mid-flight; discarding its write-back", run.id)
+            return True
         if fresh is None or fresh.status not in (RunStatus.FAILED, RunStatus.CANCELLED):
             return False
         # Capture the reason BEFORE the session closes -- reading fresh.status after the

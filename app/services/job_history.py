@@ -37,7 +37,7 @@ from datetime import datetime
 from sqlmodel import Session, select
 
 from app.models import Connection, Document, Job, Project, Workflow, WorkflowBatch, WorkflowRun
-from app.services import access
+from app.services import access, security
 from app.services import jobs as jobs_svc
 
 # Safety ceiling on the per-type candidate scan (post-scope). Sized well above any
@@ -124,6 +124,17 @@ def job_visible_in_org(user, job) -> bool:
 
 
 # --- subject resolution (batched, no N+1) ------------------------------------
+def _api_task_listed(session: Session, user, job: Job) -> bool:
+    """#1450: a kept /api call row is listed to its creator, or to a manager who can still
+    see every project the call touched (the #1173 / #837 rules of the status routes)."""
+    if access.owns_job(user, job):
+        return True
+    if not security.can_manage(user):
+        return False
+    pids = (job.payload or {}).get("touched_projects") or []
+    return all(access.can_view_project(session, user, pid) for pid in pids)
+
+
 def _job_subject(job: Job, docs: dict, conns: dict) -> str:
     """A cheap human-readable subject for a Job. translate_document -> the document
     filename; connector_translate -> the connection name; else "" (the kind alone is
@@ -229,6 +240,8 @@ def unified_history(
         stmt = select(Job)
         if owner is not None:
             stmt = stmt.where(Job.created_by == owner)
+            if getattr(user, "created_at", None) is not None:
+                stmt = stmt.where(Job.created_at >= user.created_at)
         if kind:
             stmt = stmt.where(Job.kind == kind)
         if status:
@@ -259,9 +272,17 @@ def unified_history(
         }
         docs = _fetch_map(session, Document, doc_ids)
         conns = _fetch_map(session, Connection, conn_ids)
+        gated = not trusted_operator and security.auth_required()
         for j in job_rows:
             if not trusted_operator and not access.can_view_job_projects(session, user, j):
                 continue
+            error, result = j.error or "", j.result or {}
+            if gated and j.kind == "api_task" and not _api_task_listed(session, user, j):
+                continue  # #1450: the #1173 creator-or-manager rule of /jobs/{id}/status
+            if gated and j.kind == "api_task" and not access.owns_job(user, j):
+                error, result = (j.message or "") if j.error else "", {}
+            if gated and not jobs_svc.export_job_visible(j, user):
+                error, result = ("Export failed." if j.error else ""), {}  # #1451
             rows.append(
                 HistoryRow(
                     type="job",
@@ -278,8 +299,8 @@ def unified_history(
                     link=None,
                     project="",
                     target_locale="",
-                    error=j.error or "",
-                    result=j.result or {},
+                    error=error,
+                    result=result,
                     _sort_ts=j.created_at or _MIN_TS,
                 )
             )

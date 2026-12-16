@@ -36,6 +36,7 @@ from app.services.providers_common import (
     gemini_image_contents,
     history_messages,
     is_length_finish,
+    tenant_egress,
 )
 from app.services.providers_part2 import (
     ConfiguredProviderUnavailable,
@@ -298,6 +299,8 @@ class MockProvider(Provider):
 class ClaudeProvider(Provider):
     name = "claude"
     SUPPORTS_HISTORY = True  # takes an optional `history` (multi-turn chat)
+    # #843 follow-up: sends a run's stable prompt head as its own cached block.
+    SUPPORTS_CACHE_PREFIX = True
     CAPS = {  # noqa: RUF012
         "supports_prompts": True,
         "supports_formality": False,
@@ -317,6 +320,26 @@ class ClaudeProvider(Provider):
         # to before (LAW-IMG-7). run_completion only threads images to a vision-capable
         # target, so this branch never fires for a non-vision engine.
         user_content = claude_image_content(prompt, images) if images else prompt
+        cut = kw.get("cache_prefix")
+        if (
+            config.PROMPT_CACHING
+            and cut
+            and isinstance(user_content, str)
+            and 0 < cut < len(user_content)
+            and user_content[:cut].strip()
+            and user_content[cut:].strip()
+        ):
+            # #843 follow-up: the run's stable head (context package, style guide, brief) is its
+            # own cached block, read at ~0.1x on every later segment; the per-segment rest
+            # (glossary lines, TM examples, source) follows. Same text, split in two.
+            user_content = [
+                {
+                    "type": "text",
+                    "text": user_content[:cut],
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"type": "text", "text": user_content[cut:]},
+            ]
         messages = [{"role": "user", "content": user_content}]
         history = kw.get("history")
         if history is not None:
@@ -693,7 +716,9 @@ def list_models_for_ref(provider_ref: str, org_id=None, *, transport=None) -> li
                 # Gate round 1 HIGH-1: a keyless profile gets the slot key only when it
                 # points at the slot's own origin; anywhere else, the placeholder.
                 key = engines.dec_key(prof.api_key_enc) or slot_key_for(prof.base_url)
-                return local_list_models(base, key)
+                # #1065: an org-owned engine lists under the tenant (public) policy too.
+                with tenant_egress(_is_tenant_profile(prof)):
+                    return local_list_models(base, key)
             return []  # deepl/microsoft/amazon/lara/cohere/google — no /models endpoint
         return []
     except Exception:
@@ -832,10 +857,18 @@ class LocalProvider(Provider):
     last_temperature = None
     last_seed = None
 
-    def _client(self):
-        if self._profile_base is not None:
-            return _local_client(self._profile_base, self._profile_key, transport=self._transport)
-        return _local_client(transport=self._transport)
+    def _client(self, *, per_event=False):
+        # #1065: the tenant policy is bound to the profile, not only to complete(): the
+        # embedder and any other caller of this client dial an org engine the same way.
+        with tenant_egress(getattr(self, "_tenant_egress", False)):
+            if self._profile_base is not None:
+                return _local_client(
+                    self._profile_base,
+                    self._profile_key,
+                    transport=self._transport,
+                    per_event=per_event,
+                )
+            return _local_client(transport=self._transport, per_event=per_event)
 
     def _model(self, kw):
         return _effective_model(self, kw.get("model"))
@@ -849,7 +882,7 @@ class LocalProvider(Provider):
         # one per call, so THIS call site closes it: one pool per call, none abandoned.
         # No caching: the guarded transport pins the resolved address (#354), so a cached
         # client would keep a stale pin. The streams below are fully drained in-call.
-        client = self._client()
+        client = self._client(per_event=True)
         try:
             return self._complete(client, prompt, system, task, images, **kw)
         finally:
@@ -1054,6 +1087,7 @@ def _provider_for_profile(prof, transport=None) -> Provider:
         p._profile_base = base
         p._profile_key = key
         p._profile_model = prof.model or None
+        p._tenant_egress = _is_tenant_profile(prof)
         return p
     cls = _ENGINE_CLASSES.get(prof.kind)
     if cls is None:
@@ -1076,7 +1110,36 @@ def _provider_for_profile(prof, transport=None) -> Provider:
             f"provider '{ref}' has an unknown engine kind {prof.kind!r} -- refusing to "
             f"silently fall back to the offline mock."
         )
-    return cls(profile=prof, transport=transport)
+    p = cls(profile=prof, transport=transport)
+    p._tenant_egress = _is_tenant_profile(prof)
+    return p
+
+
+def _is_tenant_profile(prof) -> bool:
+    """#817: an org-owned engine under multi-org is a tenant's engine, so its calls dial under
+    the public egress policy (providers_common.tenant_egress). Shared (host) engines, and every
+    engine with the gate off, keep the local-engine policy."""
+    if getattr(prof, "org_id", None) is None:
+        return False
+    from app.services import access
+
+    return access.multi_org_active()
+
+
+def _engine_org_refused(prof) -> bool:
+    """#818: under multi-org an org-owned engine serves only its own org. When the call runs
+    inside an AI scope (a job, a workflow run, a request on a project/document/run/segment
+    URL), every scope must resolve to a project of the engine's org; a foreign, org-less or
+    unresolvable scope refuses (fail closed). No scope: nothing to compare (the request doors
+    ring the caller's org themselves, #820)."""
+    p_org = getattr(prof, "org_id", None)
+    if p_org is None:
+        return False
+    from app.services import access, ai_optout
+
+    if not access.multi_org_active():
+        return False
+    return any(org != p_org for org in ai_optout.scope_project_orgs())
 
 
 def get_provider(name: str | None = None) -> Provider:
@@ -1172,6 +1235,9 @@ def _get_engine_provider(name: str) -> Provider:
         # row we already have (`_profile_is_live` is the same three lines provider_is_live
         # runs, extracted so the two callers cannot drift).
         prof = engines.get_profile(pid)
+        # #818: another org's engine reads exactly like a dead one (never enumerable).
+        if prof is not None and _engine_org_refused(prof):
+            prof = None
     if not _profile_is_live(prof):
         raise DeadEngineError(
             f"provider '{name}' references an engine profile that is not live "

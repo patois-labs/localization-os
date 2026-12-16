@@ -196,9 +196,38 @@ def check_files() -> None:
     print("  F7 submit_translation refuses before any /api call; its plan only warns")
 
     assert S._read_local_file(str(good), "file", ("txt",)) == b"Hello\nWorld\n"
+    # #1191: with the formats cache cold the plan never stats the file (no size, no existence)
     plan = _run(S._plan_submit_translation({"file_path": str(good), "targets": ["de-DE"]}))
-    assert plan["scope"]["source_bytes"] == 12, plan
-    print("  F8 a permitted file reads byte-identical")
+    assert plan["scope"]["source_bytes"] == "checked when the call runs (file type and size)"
+    # F9 (#1020): with the install's upload formats known, the plan applies them; it makes no
+    # /api call of its own and never reads the file.
+    saved_cache = dict(S._FORMATS_CACHE)
+    S._FORMATS_CACHE[S.BASE_URL] = (S.time.monotonic(), ("txt",))
+    try:
+        plan = _run(S._plan_submit_translation({"file_path": str(good), "targets": ["de-DE"]}))
+        assert plan["scope"]["source_bytes"] == 12, plan
+        assert "source_lines" not in plan["scope"], plan
+        notes = str(_ALLOWED / "notes.exe")
+        with _NoApi():
+            plan = _run(S._plan_submit_translation({"file_path": notes, "targets": ["de-DE"]}))
+        assert "source_bytes" not in plan["scope"], plan
+        assert any(".txt" in w for w in plan["warnings"]), plan["warnings"]
+    finally:
+        S._FORMATS_CACHE.clear()
+        S._FORMATS_CACHE.update(saved_cache)
+    print("  F8 a permitted file reads byte-identical; its plan reports the size only")
+    # F9 (#1020): a path outside the allowed folders gets the SAME refusal whether or not a
+    # file exists there, so the refusal is no existence oracle for the rest of the host.
+    missing = _OUTSIDE / "no-such-file.txt"
+    m1 = _refused(lambda: S._read_local_file(str(secret), "file", ("txt",)), "outside", "F9 a")
+    m2 = _refused(lambda: S._read_local_file(str(missing), "file", ("txt",)), "outside", "F9 b")
+    assert m1.replace(str(secret), "X") == m2.replace(str(missing), "X"), (m1, m2)
+    _refused(
+        lambda: S._read_local_file(str(_ALLOWED / ".ssh" / "id_rsa.txt"), "file", ("txt",)),
+        "hidden",
+        "F9 hidden missing",
+    )
+    print("  F9 the plan applies the upload extensions; refusals reveal no file existence")
     S._allow_local_file_reads(False)
 
 
@@ -206,7 +235,9 @@ def check_files() -> None:
 def check_schema() -> None:
     for tool in registry.TOOLS:
         props = (tool.input_schema or {}).get("properties") or {}
-        if tool.tier == "spend":
+        if tool.tier == "spend" or tool.name in registry.SPEND_ACTIONS:
+            # #838: a write-tier tool with a billing action (manage_install jev_try)
+            # carries plan_id for that action.
             assert props.get("plan_id", {}).get("type") == "string", tool.name
             assert "confirm" in props, tool.name
         else:

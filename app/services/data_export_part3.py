@@ -297,6 +297,7 @@ def purge_artifacts_covering(
     actors=(),
     reason: str = "",
     actor: str | None = "gdpr",
+    actors_only: bool = False,
 ) -> dict:
     """DX-207: content-removal for STAGED export artifacts that a GDPR erase would otherwise miss
     (EXPORTS_DIR sits outside every existing erasure sweep). Finds live DataExportRun rows in the
@@ -314,7 +315,12 @@ def purge_artifacts_covering(
     just because it sits in the subject's org: only when the subject requested it."""
     with Session(engine) as s:
         marked = mark_covering_purged(
-            s, org_id=org_id, customer_ids=customer_ids, project_ids=project_ids, actors=actors
+            s,
+            org_id=org_id,
+            customer_ids=customer_ids,
+            project_ids=project_ids,
+            actors=actors,
+            actors_only=actors_only,
         )
         s.commit()
     return finish_purge(marked, org_id=org_id, reason=reason, actor=actor)
@@ -328,7 +334,9 @@ _LIVE_STATUSES = (
 )
 
 
-def mark_covering_purged(session, *, org_id, customer_ids=(), project_ids=(), actors=()) -> list:
+def mark_covering_purged(
+    session, *, org_id, customer_ids=(), project_ids=(), actors=(), actors_only=False
+) -> list:
     """files-03: the TRANSACTIONAL half of the DX-207 purge. Flip every live DataExportRun in the
     subject's org whose scope covers the subject to `purged` IN THE CALLER'S SESSION (no commit),
     so a content delete and the invalidation of every export holding that content commit
@@ -359,7 +367,10 @@ def mark_covering_purged(session, *, org_id, customer_ids=(), project_ids=(), ac
     ).all()
     marked = []
     for row in rows:
-        if not (_row_covers(row, customer_ids, project_ids) or (row.actor and row.actor in actors)):
+        mine = bool(row.actor and row.actor in actors)
+        # #1287: `actors_only` (an operator erase reaching a FORMER org of the subject) purges
+        # only the exports the subject requested there, never that org's other artifacts.
+        if not (mine or (not actors_only and _row_covers(row, customer_ids, project_ids))):
             continue
         row.status = DataExportStatus.PURGED  # non-downloadable + audit-kept; cancels the run
         row.finished_at = row.finished_at or datetime.utcnow()

@@ -303,10 +303,15 @@ def create_rule(
         raise RoutingRuleError(missing)
     # A rule's provider is a TRANSLATE slot: a quality-judge engine (jev / jev_local)
     # is refused here, at save, not later as a run-time JudgeEngineNotAProvider (gate L-1).
-    from app.services import engines
+    from app.services import access, engines
 
     try:
-        engines.assert_ref_role(provider, "translate")
+        if access.multi_org_active():
+            # #882: the rule's org rings the engine (a foreign and a missing engine:<id> get
+            # the same refusal); a no-op with the gate off.
+            engines.assert_ref_role(provider, "translate", org_id)
+        else:
+            engines.assert_ref_role(provider, "translate")
     except engines.EngineRoleError as exc:
         raise RoutingRuleError(str(exc)) from exc
     try:
@@ -592,17 +597,20 @@ def ensure_department_inbox(session: Session, department: str, actor: str, org_i
     org_id = _access.stampable_org_id(org_id)
     name = _inbox_name(department, actor)
     key = _inbox_key(department, actor)
-    dept = (department or "").strip()
     # Re-key (SPEC-rename-delete): match on the STABLE inbox_key, never Project.name,
     # so a renamed inbox is still found (name is display-only now). A department inbox
     # is org-scoped when org_id is given (leak vector 11 — a shared department name
-    # can't collide across orgs); the per-actor case matches on the actor-bearing key
-    # itself (no org filter, preserving the original per-actor behaviour that never
-    # org-scoped its lookup). The functional unique index (coalesce(org_id,-1),
+    # can't collide across orgs); the per-actor case is org-scoped the same way (#1394).
+    # The functional unique index (coalesce(org_id,-1),
     # inbox_key) is the DB backstop against a concurrent double-create.
     q = select(Project).where(Project.inbox_key == key)
-    if dept and org_id is not None:
+    if org_id is not None:
         q = q.where(Project.org_id == org_id)
+    elif _access.multi_org_active():
+        # #1394: a per-actor key names an address, not an org. Under the gate an inbox is only
+        # ever the caller's org's (an org-less principal gets the quarantined NULL-org one), so
+        # a moved user or a re-created address never lands in another org's inbox.
+        q = q.where(Project.org_id.is_(None))
     existing = session.exec(q).first()
     if existing:
         return existing

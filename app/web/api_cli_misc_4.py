@@ -25,6 +25,7 @@ from app.web.api_cli_common import (
     _gate_admin,
     _int_id,
     _json,
+    _off_loop,
     _org_list,
     _remote_admin_block,
     _resolve_user_ref,
@@ -345,9 +346,16 @@ def api_tm_list(request: Request):
             per_page=per_page,
             order=order,
             visible_pids=pids,
+            # #1145: below manager, rows sourced from keys hidden from translators.
+            hide_hidden_keys=_api_hides_hidden_keys(ident),
             **_tm_filters_from_qp(qp),
         )
     return JSONResponse({"ok": True, "customer_id": selected.id, **res})
+
+
+def _api_hides_hidden_keys(ident) -> bool:
+    """#1145: fail closed with the wall on when no manager rides the identity."""
+    return security.auth_required() and not security.can_manage((ident or {}).get("user"))
 
 
 @router.get("/api/tm/stats")
@@ -365,7 +373,9 @@ def api_tm_stats(request: Request):
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         if selected is None:
             return JSONResponse(_needs_customer_payload(customers))
-        summary = tm_module.stats(s, visible_pids=pids, top_n=10)
+        summary = tm_module.stats(
+            s, visible_pids=pids, top_n=10, hide_hidden_keys=_api_hides_hidden_keys(ident)
+        )
     return JSONResponse({"ok": True, "customer_id": selected.id, **summary})
 
 
@@ -378,7 +388,9 @@ def api_tm_show(entry_id: int, request: Request):
         return blocked
     with Session(engine) as s:
         pids = _tm_pids(s, ident)
-        e = tm_module.get_entry(s, entry_id, visible_pids=pids)
+        e = tm_module.get_entry(
+            s, entry_id, visible_pids=pids, hide_hidden_keys=_api_hides_hidden_keys(ident)
+        )
         if e is None:
             return JSONResponse(_NOT_FOUND, status_code=404)
         return JSONResponse({"ok": True, **tm_module.entry_to_dict(e)})
@@ -396,7 +408,9 @@ def api_tm_delete(entry_id: int, request: Request):
         return gate
     with Session(engine) as s:
         pids = _tm_pids(s, ident)
-        ok = tm_module.delete_entry(s, entry_id, visible_pids=pids)
+        ok = tm_module.delete_entry(
+            s, entry_id, visible_pids=pids, hide_hidden_keys=_api_hides_hidden_keys(ident)
+        )
         if not ok:
             return JSONResponse(_NOT_FOUND, status_code=404)
         audit.log(actor=ident["actor"], action="tm.delete", target=f"tm entry {entry_id}")
@@ -436,6 +450,7 @@ async def api_tm_edit(entry_id: int, request: Request):
                 visible_pids=pids,
                 actor=ident["actor"],
                 acknowledge_placeholder_loss=ack_raw,
+                hide_hidden_keys=_api_hides_hidden_keys(ident),  # #1311
             )
         except tm_module.TMEditIntegrityRefused as exc:
             return JSONResponse({"ok": False, "error": str(exc), "code": exc.code}, status_code=400)
@@ -479,29 +494,41 @@ async def api_tm_bulk_delete(request: Request):
             },
             status_code=400,
         )
-    with Session(engine) as s:
-        # #490: the delete (and its dry-run count) is scoped SERVER side to one
-        # customer; a missing or foreign customer on a multi-customer ring is refused.
-        customers = tm_module.browsable_customers(
-            s, org_id=_org_id, bound_customer_id=_cust_of(ident)
-        )
-        try:
-            pids = tm_module.resolve_bulk_delete_scope(
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            # #490: the delete (and its dry-run count) is scoped SERVER side to one
+            # customer; a missing or foreign customer on a multi-customer ring is refused.
+            customers = tm_module.browsable_customers(
+                s, org_id=_org_id, bound_customer_id=_cust_of(ident)
+            )
+            try:
+                pids = tm_module.resolve_bulk_delete_scope(
+                    s,
+                    _tm_pids(s, ident),
+                    customers=customers,
+                    customer=body.get("customer"),
+                    project_id=filters["project_id"],
+                )
+            except tm_module.BulkDeleteRefused as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            n = tm_module.bulk_delete(
                 s,
-                _tm_pids(s, ident),
-                customers=customers,
-                customer=body.get("customer"),
-                project_id=filters["project_id"],
+                dry_run=dry_run,
+                visible_pids=pids,
+                hide_hidden_keys=_api_hides_hidden_keys(ident),  # #1311
+                **filters,
             )
-        except tm_module.BulkDeleteRefused as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        n = tm_module.bulk_delete(s, dry_run=dry_run, visible_pids=pids, **filters)
-        if not dry_run and n:
-            scope = tm_module.scope_label(body.get("customer"), filters["project_id"])
-            audit.log(
-                actor=ident["actor"], action="tm.bulk_delete", target=f"{n} tm entries ({scope})"
-            )
-    return JSONResponse({"ok": True, "count": n, "dry_run": dry_run})
+            if not dry_run and n:
+                scope = tm_module.scope_label(body.get("customer"), filters["project_id"])
+                audit.log(
+                    actor=ident["actor"],
+                    action="tm.bulk_delete",
+                    target=f"{n} tm entries ({scope})",
+                )
+        return JSONResponse({"ok": True, "count": n, "dry_run": dry_run})
+
+    return await _off_loop(work, request)
 
 
 @router.post("/api/tm/scrub-hedges")
@@ -529,30 +556,35 @@ async def api_tm_scrub_hedges(request: Request):
         ]
     except tm_module.BulkDeleteRefused as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    with Session(engine) as s:
-        customers = tm_module.browsable_customers(
-            s, org_id=_org_id, bound_customer_id=_cust_of(ident)
-        )
-        try:
-            pids = tm_module.resolve_bulk_delete_scope(
-                s,
-                _tm_pids(s, ident),
-                customers=customers,
-                customer=body.get("customer"),
-                project_id=project_id,
-                what="scrub-hedges",
+
+    def work():  # #1320: blocking DB and CPU work, off the event loop
+        with Session(engine) as s:
+            customers = tm_module.browsable_customers(
+                s, org_id=_org_id, bound_customer_id=_cust_of(ident)
             )
-        except tm_module.BulkDeleteRefused as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        res = tm_module.scrub_hedges(
-            s,
-            apply=apply,
-            actor=ident["actor"],
-            visible_pids=pids,
-            project_id=project_id,
-            scope_label=tm_module.scope_label(body.get("customer"), project_id),
-        )
-    return JSONResponse({"ok": True, **res})
+            try:
+                pids = tm_module.resolve_bulk_delete_scope(
+                    s,
+                    _tm_pids(s, ident),
+                    customers=customers,
+                    customer=body.get("customer"),
+                    project_id=project_id,
+                    what="scrub-hedges",
+                )
+            except tm_module.BulkDeleteRefused as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            res = tm_module.scrub_hedges(
+                s,
+                apply=apply,
+                actor=ident["actor"],
+                visible_pids=pids,
+                project_id=project_id,
+                scope_label=tm_module.scope_label(body.get("customer"), project_id),
+                hide_hidden_keys=_api_hides_hidden_keys(ident),  # #1477
+            )
+        return JSONResponse({"ok": True, **res})
+
+    return await _off_loop(work, request)
 
 
 # --- API keys --------------------------------------------------------------
@@ -619,6 +651,20 @@ async def api_apikey_issue(request: Request):
             },
             status_code=400,
         )
+    # Security run 4 (#1244): a key minted with another key never carries more than its
+    # parent. Every requested grant must already be on the calling key ("api" is always
+    # implied), and the child's lifetime is bounded by the calling key's expiry below.
+    parent = apikeys.scope_set(ident.get("scopes") or "") | {"api"}
+    wider = sorted(requested - parent)
+    if wider:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "a key can only mint keys with its own scopes; this key does not "
+                "carry: {}.".format(", ".join(wider)),
+            },
+            status_code=403,
+        )
     with Session(engine) as s:
         ref = body.get("user")
         cu = ident.get("user")
@@ -642,6 +688,18 @@ async def api_apikey_issue(request: Request):
         expires_at = apikeys.expiry_from_days(body.get("expires_in_days"))
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    parent_expiry = ident.get("key_expires_at")
+    if parent_expiry is not None and (expires_at is None or expires_at > parent_expiry):
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "this key expires on {} UTC, so a key minted with it must expire "
+                "no later: set expires_in_days to a lifetime that ends by then.".format(
+                    parent_expiry.strftime("%Y-%m-%d %H:%M")
+                ),
+            },
+            status_code=400,
+        )
     try:
         key, full_key = apikeys.create_remote_key(
             ident.get("user"),

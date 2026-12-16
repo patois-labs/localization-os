@@ -47,7 +47,7 @@ from app.filters.base import (
     read_text_upload,
     register,
 )
-from app.output_safety import csv_safe_cell
+from app.output_safety import csv_needs_quotes, csv_safe_cell
 
 _LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 _CANDIDATES = (",", ";", "\t", "|")
@@ -194,7 +194,8 @@ def _spans(body: str, delim: str) -> list[tuple[int, int]]:
 
 
 def _quote(value: str, delim: str, force: bool) -> str:
-    if force or any(c in value for c in (delim, '"', "\r", "\n")):
+    # #1421: also a formula after another list separator (`x,=...` in a `;` file)
+    if force or any(c in value for c in (delim, '"', "\r", "\n")) or csv_needs_quotes(value):
         return '"' + value.replace('"', '""') + '"'
     return value
 

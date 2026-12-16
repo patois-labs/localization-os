@@ -455,25 +455,132 @@ def _safe_endpoint(url: str) -> str:
     return "[redacted-endpoint]" if ("@" in safe or "?" in safe) else safe
 
 
-def _count_where(s: Session, model, column, value) -> int:
-    return s.exec(select(func.count()).select_from(model).where(column == value)).one()
-
-
-def _count_where_any(s: Session, model, columns, value) -> int:
-    cond = columns[0] == value
-    for c in columns[1:]:
-        cond = cond | (c == value)
+def _count_where(s: Session, model, column, value, where=None) -> int:
+    cond = column == value
+    if where is not None:
+        cond = cond & where
     return s.exec(select(func.count()).select_from(model).where(cond)).one()
 
 
-def _scrub_json_jobs(s: Session, email: str, tomb: str) -> int:
+def _count_where_any(s: Session, model, columns, value, where=None) -> int:
+    cond = columns[0] == value
+    for c in columns[1:]:
+        cond = cond | (c == value)
+    if where is not None:
+        cond = cond & where
+    return s.exec(select(func.count()).select_from(model).where(cond)).one()
+
+
+def _erase_org_where(model, org_id):
+    """The org confinement of a SCOPED erase (an org admin under an active multi-org gate):
+    a predicate keeping only `model` rows that belong to org `org_id`, through the row's own
+    org_id or the project, document, connection, glossary, workflow, thread, dataset, group
+    or job it hangs off. A row that cannot be placed in any org is left alone (false()).
+    None `org_id` (the operator / single-tenant path) means no predicate at all.
+
+    An org admin chooses the address of an account it creates, so an install-wide sweep
+    let it name another org's contact, invitee or assignee and rewrite that org's rows
+    (security, #1055). The install-global sweep stays with the
+    operator."""
+    if org_id is None:
+        return None
+    from sqlalchemy import false
+
+    from app.models import Segment, UserGroup, Workflow
+
+    cols = model.__table__.columns
+    projects = select(Project.id).where(Project.org_id == org_id)
+    documents = select(Document.id).where(Document.project_id.in_(projects))
+    datasets = select(EvalDataset.id).where(EvalDataset.org_id == org_id)
+    items = select(EvalDatasetItem.id).where(EvalDatasetItem.dataset_id.in_(datasets))
+    chain = (
+        ("org_id", lambda c: c == org_id),
+        ("project_id", lambda c: c.in_(projects)),
+        ("document_id", lambda c: c.in_(documents)),
+        (
+            "connection_id",
+            lambda c: c.in_(select(Connection.id).where(Connection.org_id == org_id)),
+        ),
+        # The owning workflow before an optional glossary pin: a WorkflowStep is the
+        # workflow's row even when it pins a legacy NULL-org glossary (#1446).
+        ("workflow_id", lambda c: c.in_(select(Workflow.id).where(Workflow.org_id == org_id))),
+        ("glossary_id", lambda c: c.in_(select(Glossary.id).where(Glossary.org_id == org_id))),
+        (
+            "thread_id",
+            lambda c: c.in_(select(QueryThread.id).where(QueryThread.project_id.in_(projects))),
+        ),
+        ("dataset_id", lambda c: c.in_(datasets)),
+        ("dataset_item_id", lambda c: c.in_(items)),
+        (
+            "gold_item_id",
+            lambda c: c.in_(
+                select(QualityGoldItem.id).where(QualityGoldItem.dataset_item_id.in_(items))
+            ),
+        ),
+        ("group_id", lambda c: c.in_(select(UserGroup.id).where(UserGroup.org_id == org_id))),
+        ("job_id", lambda c: c.in_(select(Job.id).where(Job.org_id == org_id))),
+        (
+            "segment_id",
+            lambda c: c.in_(select(Segment.id).where(Segment.document_id.in_(documents))),
+        ),
+    )
+    # The row is placed by its FIRST NON-NULL placement column: a nullable column (for
+    # example WorkflowStep.glossary_id, NULL unless a step pins a glossary) that is NULL
+    # falls through to the next one instead of making the row unplaceable
+    # (security, #1225).
+    from sqlalchemy import and_, or_
+
+    present = [
+        (getattr(model, name), cols[name].nullable, pred) for name, pred in chain if name in cols
+    ]
+    cond = false()
+    for col, nullable, pred in reversed(present):
+        if nullable:
+            cond = or_(and_(col.is_not(None), pred(col)), and_(col.is_(None), cond))
+        else:
+            cond = pred(col)
+    return cond
+
+
+_PENDING_ERASE_PREFIX = "gdpr_erase_pending:"
+
+
+def _residue_outside(s: Session, email: str, scope_org) -> bool:
+    """True when a SCOPED erase in `scope_org` would leave `email` on a swept row outside
+    that org (for example a row the subject made in a former org before an operator move).
+    The scoped erase tombstones User.email, so without a record the operator's later
+    install-global erase could never find those rows (security, #1289).
+    """
+    from sqlalchemy import not_
+
+    exact = [(m, c) for _l, m, c in _ERASE_SWEEP]
+    exact += [(Glossary, Glossary.approved_by), (Glossary, Glossary.created_by)]
+    exact += [(StyleGuide, StyleGuide.approved_by), (StyleGuide, StyleGuide.created_by)]
+    exact += [(ProjectMember, ProjectMember.added_by)]
+    exact += [(Invite, Invite.email), (Invite, Invite.created_by)]
+    for model, col in exact:
+        where = _erase_org_where(model, scope_org)
+        q = select(model.id).where(col == email, not_(where)).limit(1)
+        if s.exec(q).first() is not None:
+            return True
+    like = [(KeyChangeLog, (KeyChangeLog.actor,)), (Customer, (Customer.settings,))]
+    like += [(m, cols) for _l, m, cols, _e in _JSON_CONTENT_SWEEP]
+    for model, cols in like:
+        where = _erase_org_where(model, scope_org)
+        q = select(model.id).where(_like_cond(cols, email), not_(where)).limit(1)
+        if s.exec(q).first() is not None:
+            return True
+    return False
+
+
+def _scrub_json_jobs(s: Session, email: str, tomb: str, where=None) -> int:
     """Rewrite `email`->`tomb` everywhere it appears inside Job.payload /
     Job.result JSON (payload["actor"] and any email string in result). Returns
     the number of Job rows changed. Runs inside the caller's transaction."""
-    return _scrub_json_columns(s, Job, (Job.payload, Job.result), email, tomb)
+    return _scrub_json_columns(s, Job, (Job.payload, Job.result), email, tomb, where=where)
 
 
-def _scrub_json_columns(s: Session, model, columns, email: str, tomb: str) -> int:
+def _scrub_json_columns(s: Session, model, columns, email: str, tomb: str, where=None) -> int:
     """Anchored rewrite `email`->`tomb` in every string leaf AND dict key of the JSON
     `columns` of `model` (integer PK). Returns the number of rows changed. Runs inside the
     caller's transaction. One seam for every _JSON_CONTENT_SWEEP entry."""
@@ -483,7 +590,7 @@ def _scrub_json_columns(s: Session, model, columns, email: str, tomb: str) -> in
     while True:
         rows = s.exec(
             select(model)
-            .where(model.id > cursor, _like_cond(columns, email))
+            .where(model.id > cursor, _like_cond(columns, email), *_opt(where))
             .order_by(model.id)
             .limit(_BATCH)
         ).all()
@@ -525,7 +632,12 @@ def _replace_in_json(blob, pat, new: str):
     return blob
 
 
-def _scrub_text_column(s: Session, model, column, email: str, tomb: str) -> int:
+def _opt(where) -> tuple:
+    """`where` as extra positional .where() arguments (none when None)."""
+    return () if where is None else (where,)
+
+
+def _scrub_text_column(s: Session, model, column, email: str, tomb: str, where=None) -> int:
     """ANCHORED-substring rewrite `email`->`tomb` inside a TEXT column where the email is
     EMBEDDED in a larger string, not the whole value — KeyChangeLog.actor's composite
     4th grammar ("workflow:wf<id>:<locale> by <email>"), which an exact-match sweep
@@ -542,7 +654,7 @@ def _scrub_text_column(s: Session, model, column, email: str, tomb: str) -> int:
     while True:
         rows = s.exec(
             select(model)
-            .where(model.id > cursor, _like_cond([column], email))
+            .where(model.id > cursor, _like_cond([column], email), *_opt(where))
             .order_by(model.id)
             .limit(_BATCH)
         ).all()
@@ -559,7 +671,7 @@ def _scrub_text_column(s: Session, model, column, email: str, tomb: str) -> int:
     return changed
 
 
-def _scrub_customer_settings(s: Session, email: str, tomb: str) -> int:
+def _scrub_customer_settings(s: Session, email: str, tomb: str, where=None) -> int:
     """Rewrite the subject's email -> `tomb` inside Customer.settings JSON (HIGH-3).
     Contact emails live here under `primary_contact`/`technical_contact` (the 360 admin
     form) AND under ARBITRARY keys (POST /api/customers/{cid}/settings + the CLI both
@@ -574,7 +686,7 @@ def _scrub_customer_settings(s: Session, email: str, tomb: str) -> int:
     while True:
         rows = s.exec(
             select(Customer)
-            .where(Customer.id > cursor, _like_cond([Customer.settings], email))
+            .where(Customer.id > cursor, _like_cond([Customer.settings], email), *_opt(where))
             .order_by(Customer.id)
             .limit(_BATCH)
         ).all()
@@ -863,6 +975,7 @@ _JSON_NO_IDENTITY = {
     "dataexportrun.emitters": _R_CFG,
     "dataexportrun.entity_counts": _R_CNT,
     "dataexportrun.dropped_counts": _R_CNT,
+    "dataexportrun.built_flags": _R_CFG,
     "deliveryemptyapproval.covered": _R_IDS,
     "document.skeleton": _R_OPS,
     "document.context": _R_OPS,
@@ -919,6 +1032,9 @@ _JSON_NO_IDENTITY = {
     "workflowstep.tm_pool_selection": _R_CFG,
     "workflowstep.run_condition": _R_CFG,
     "workflowstep.branch": _R_CFG,
+    # Per-step add-on settings (an inert column in this edition): limits, on/off switches and
+    # free-text starting notes an admin may have typed.
+    "workflowstep.doc_agent_options": _R_OPS,
 }
 
 
@@ -982,7 +1098,13 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
     email. Export is the opposite (org-confined) because a subject-access COPY must not
     spill another org's rows to a scoped admin — disclosure and erasure have opposite
     default directions, on purpose. (The org gate is an AUTHORIZATION check on who may act,
-    not a SCOPE limit on how far a lawful erasure reaches.)"""
+    not a SCOPE limit on how far a lawful erasure reaches.)
+
+    Run 3 (#1055) narrows that for a scoped caller under an ACTIVE multi-org gate: an org
+    admin picks the address of an account it creates, so "the subject's email" may be
+    another org's contact or invitee. A scoped erase now rewrites and counts only rows of
+    the caller's org (_erase_org_where); the install-global sweep above is the operator's
+    (caller_org_id None) and the gate-off path's, unchanged."""
     from app.services.admin_invariant import lock_user_mutations
 
     # Serialize before reading identity, scope or role, through the entire scrub.
@@ -1002,6 +1124,40 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
         subject_org = u.org_id
         subject_cust = u.customer_id
         tomb = _tombstone(uid)
+        # #1055: an org admin's erase reaches only its own org's rows (see _erase_org_where)
+        scope_org = caller_org_id if access.multi_org_active() else None
+
+        def _w(model):
+            return _erase_org_where(model, scope_org)
+
+        from app.models import Setting
+
+        pending_key = f"{_PENDING_ERASE_PREFIX}{uid}"
+        pending = s.get(Setting, pending_key)
+        if caller_org_id is None and pending is not None and email == tomb and pending.value:
+            # #1289: the operator finishes a scoped erase. The earlier org-admin erase
+            # tombstoned User.email, so sweep the address it kept for this one purpose.
+            # #1445: unless a live account has taken the freed address since: its rows
+            # cannot be told from the subject's, so nothing is swept by address and the
+            # marker stays for the operator to review.
+            reused = s.exec(
+                select(User.id).where(
+                    func.lower(User.email) == pending.value.strip().lower(), User.id != uid
+                )
+            ).first()
+            if reused is None:
+                email = pending.value
+                s.delete(pending)
+            else:
+                _log.warning(
+                    "erase of user %s: the kept address now belongs to user %s; rows "
+                    "outside the first erase's org were not swept (marker kept)",
+                    uid,
+                    reused,
+                )
+        elif caller_org_id is None and pending is not None:
+            s.delete(pending)
+
         if u.role == Role.ADMIN and u.active:
             # Recheck under this transaction (TOCTOU guard), through the SAME seam
             # set_role and set_active use. #178-1: it counts the SUBJECT's own org under
@@ -1017,6 +1173,40 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
                 # this recheck used to run AFTER the key revoke below, so a refused
                 # last-admin erase still silently killed the admin's live API keys).
                 return False, "Cannot erase the last active administrator."
+
+        if access.multi_org_active() and subject_org is not None and email != tomb:
+            # #1288: a legacy job with no org stamp resolves its tenant through the user
+            # who holds created_by NOW; the erase frees that address for another org.
+            # Pin the subject's unstamped jobs to the subject's org first (the
+            # move_user_to_org pin of #1079/#1168), so they are swept and stay put.
+            # #1453: a job older than the subject's account was made by an earlier holder of
+            # this address (an orphan of a pre-#1288 erase): it goes to its content's org, or
+            # stays unstamped, never to the subject's org.
+            from app.services.jobs import _org_from_payload
+
+            legacy = s.exec(
+                select(Job.id, Job.payload, Job.created_at).where(
+                    Job.org_id.is_(None), Job.created_by == email
+                )
+            ).all()
+            for job in legacy:
+                org = subject_org
+                if not access.account_predates(u, job):
+                    org = _org_from_payload(job.payload) if isinstance(job.payload, dict) else None
+                if org is not None:
+                    s.exec(update(Job).where(Job.id == job.id).values(org_id=org))
+        if (
+            pending is None
+            and scope_org is not None
+            and email != tomb
+            and _residue_outside(s, email, scope_org)
+        ):
+            # #1289: keep the address for the operator's install-global erase of this uid
+            # only (removed when the operator runs it); the reply to the org admin does not
+            # change, so it learns nothing about other orgs.
+            # (one row per uid: a later scoped erase of the same uid finds the tombstone and
+            # never gets here)
+            s.add(Setting(key=pending_key, value=email))
 
         # (b) Revoke keys in THIS transaction, after the guard. A separate writer
         # would deadlock on SQLite's reservation; a failed scrub must roll back
@@ -1047,7 +1237,15 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
         # no longer resolves to the tombstone row.
         row.sso_issuer = None
         row.sso_subject = None
+        # Run 2: drop the SCIM externalId too (the IdP must not find and re-enable the
+        # tombstone), and raise the session epoch, so a pre-erase cookie stays dead even if
+        # the tombstone row is ever set active again (toggle, /api enable, SCIM active=true).
+        row.external_id = None
         s.add(row)
+        from app.services import security as _security
+
+        _security.bump_session_epoch(uid, session=s)
+        row = s.get(User, uid)
         # Password policy: the account's previous-password hashes (the reuse history)
         # are credential material about the subject; erase deletes every row, in this
         # same transaction. (Export never includes them, like password_hash.)
@@ -1107,8 +1305,10 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
         # memberships_removed keys on user_id (already deleted on re-erase) -> 0 naturally.
         _changed = (lambda n: 0) if email == tomb else (lambda n: n)
         for label, model, column in _ERASE_SWEEP:
-            counts[label] = _changed(_count_where(s, model, column, email))
-            s.exec(update(model).where(column == email).values({column.key: tomb}))
+            counts[label] = _changed(_count_where(s, model, column, email, _w(model)))
+            s.exec(
+                update(model).where(column == email, *_opt(_w(model))).values({column.key: tomb})
+            )
 
         # Glossary + StyleGuide each carry the subject in TWO columns. Count the UNION
         # once (LOW-1: a plain per-column count double-counts a row where the subject is
@@ -1118,38 +1318,61 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
             ("glossaries", Glossary, (Glossary.approved_by, Glossary.created_by)),
             ("style_guides", StyleGuide, (StyleGuide.approved_by, StyleGuide.created_by)),
         ]:
-            counts[label] = _changed(_count_where_any(s, model, cols, email))
+            counts[label] = _changed(_count_where_any(s, model, cols, email, _w(model)))
             for col in cols:
-                s.exec(update(model).where(col == email).values({col.key: tomb}))
+                s.exec(update(model).where(col == email, *_opt(_w(model))).values({col.key: tomb}))
+
+        # #1444: a per-actor inbox project (routing._inbox_key / _inbox_name) holds the
+        # address in its lookup key and its generated name; both move to the tombstone.
+        if email != tomb:
+            from app.services import routing as _routing
+
+            s.exec(
+                update(Project)
+                .where(
+                    func.lower(Project.inbox_key) == _routing._inbox_key("", email).lower(),
+                    *_opt(_w(Project)),
+                )
+                .values(inbox_key=_routing._inbox_key("", tomb))
+            )
+            s.exec(
+                update(Project)
+                .where(Project.name == _routing._inbox_name("", email), *_opt(_w(Project)))
+                .values(name=_routing._inbox_name("", tomb))
+            )
 
         # (d1) KeyChangeLog.actor: SUBSTRING rewrite (HIGH-1 composite 4th grammar
         #      "workflow:wf<id>:<locale> by <email>" embeds the email; exact-match misses
         #      it). One pass also covers the bare `<email>` grammar.
         counts["key_change_logs"] = _scrub_text_column(
-            s, KeyChangeLog, KeyChangeLog.actor, email, tomb
+            s, KeyChangeLog, KeyChangeLog.actor, email, tomb, where=_w(KeyChangeLog)
         )
 
         # (d2) email hides inside Job JSON (payload["actor"] / result) too.
-        counts["job_json"] = _scrub_json_jobs(s, email, tomb)
+        counts["job_json"] = _scrub_json_jobs(s, email, tomb, where=_w(Job))
         # (d2b) every OTHER JSON column that can carry an address by content (gate
         #       fix-gdpr round 1, M2): the job-queue ledger copy of Job.payload, the
         #       rules-labeler stamp in dataset item meta. Same anchored rewrite.
         for label, model, cols, _export in _JSON_CONTENT_SWEEP:
             if label != "job_json":
-                counts[label] = _scrub_json_columns(s, model, cols, email, tomb)
+                counts[label] = _scrub_json_columns(s, model, cols, email, tomb, where=_w(model))
 
         # (d3) Customer.settings JSON holds contact emails (primary_contact /
         #      technical_contact + arbitrary /api-merged keys) — value-level exact-match
         #      sweep (HIGH-3).
-        counts["customer_settings"] = _scrub_customer_settings(s, email, tomb)
+        counts["customer_settings"] = _scrub_customer_settings(s, email, tomb, where=_w(Customer))
 
         # (e) ProjectMember: rewrite added_by (email) AND delete the subject's own
         #     membership rows (user_id == uid) — the export treats those as the
         #     subject's data, so erasure must remove them.
         counts["project_members"] = _changed(
-            _count_where(s, ProjectMember, ProjectMember.added_by, email)
+            _count_where(s, ProjectMember, ProjectMember.added_by, email, _w(ProjectMember))
         )
-        s.exec(update(ProjectMember).where(ProjectMember.added_by == email).values(added_by=tomb))
+        s.exec(
+            update(ProjectMember)
+            .where(ProjectMember.added_by == email, *_opt(_w(ProjectMember)))
+            .values(added_by=tomb)
+        )
         counts["memberships_removed"] = _count_where(s, ProjectMember, ProjectMember.user_id, uid)
         s.exec(sa_delete(ProjectMember).where(ProjectMember.user_id == uid))
 
@@ -1162,10 +1385,26 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
 
         # (f) Invite carries the email in two columns — count the union, rewrite both.
         counts["invites"] = _changed(
-            _count_where_any(s, Invite, (Invite.email, Invite.created_by), email)
+            _count_where_any(s, Invite, (Invite.email, Invite.created_by), email, _w(Invite))
         )
-        s.exec(update(Invite).where(Invite.email == email).values(email=tomb))
-        s.exec(update(Invite).where(Invite.created_by == email).values(created_by=tomb))
+        # Run 2: a pending invitation to the erased address is revoked, never left to
+        # reactivate the tombstone row when its holder accepts it.
+        s.exec(
+            update(Invite)
+            .where(
+                Invite.email == email,
+                Invite.accepted == False,  # noqa: E712
+                Invite.revoked_at.is_(None),
+                *_opt(_w(Invite)),
+            )
+            .values(revoked_at=datetime.utcnow())
+        )
+        s.exec(update(Invite).where(Invite.email == email, *_opt(_w(Invite))).values(email=tomb))
+        s.exec(
+            update(Invite)
+            .where(Invite.created_by == email, *_opt(_w(Invite)))
+            .values(created_by=tomb)
+        )
 
         s.commit()
 
@@ -1195,6 +1434,22 @@ def erase_user(uid: int, actor: str, ip: str = "", caller_org_id: int | None = N
             reason=f"erase_user uid={uid}",
             actor=actor,
         )
+        if caller_org_id is None:
+            # #1287: the operator's erase also reaches the exports the subject requested in
+            # any other org (a former org: no record of former orgs is kept). Only the
+            # subject's own requests there; another org's other artifacts stay (DX-311).
+            from app.models import Organization
+
+            with Session(engine) as s:
+                others = [o for o in s.exec(select(Organization.id)).all() if o != subject_org]
+            for purge_org in others:
+                _dx.purge_artifacts_covering(
+                    org_id=purge_org,
+                    actors={email, tomb},
+                    reason=f"erase_user uid={uid}",
+                    actor=actor,
+                    actors_only=True,
+                )
     except Exception:
         _log.warning("gdpr.erase_user: staged-export artifact purge failed (uid=%s)", uid)
 

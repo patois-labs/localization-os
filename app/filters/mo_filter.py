@@ -48,6 +48,9 @@ from app.filters.base import (
 )
 
 _HEADER_WORDS = 7  # magic, revision, N, O, T, S, H
+# #1366: gettext languages use at most 6 plural forms; each NUL-separated slot becomes a dict
+# key and a PO line, so a msgstr of NUL bytes must not expand into one slot per byte.
+MAX_PLURAL_FORMS = 16
 _SYSDEP_WORDS = 5  # revision minor >= 1: M, offset, sysdep originals count, two offsets
 _CHARSET_RE = re.compile(rb"(?im)^(Content-Type:[^\n]*?\bcharset\s*=\s*)([A-Za-z0-9_.:-]{1,40})")
 
@@ -102,7 +105,16 @@ def _header(buf: bytes) -> tuple[str, int, int, int]:
     return endian, n, o, t
 
 
-def _strings(buf: bytes, endian: str, n: int, table: int) -> list[bytes]:
+_OVERLAP_MSG = (
+    "This MO file references more string bytes than it holds (overlapping "
+    "strings). It is refused; recompile it with msgfmt."
+)
+
+
+def _strings(buf: bytes, endian: str, n: int, table: int, budget: list) -> list[bytes]:
+    """The n strings of one table. `budget` ([bytes left], shared by both tables) is
+    charged before each copy (#1207): overlapping entries could otherwise copy up to
+    800 KB each before any total was checked."""
     from app import config
 
     size = len(buf)
@@ -119,6 +131,9 @@ def _strings(buf: bytes, endian: str, n: int, table: int) -> list[bytes]:
                 f"This MO file has a string longer than {per_string} bytes "
                 "(8 x MAX_SEGMENT_CHARS). Split it into smaller catalogs."
             )
+        budget[0] -= length
+        if budget[0] < 0:
+            raise InputLimitError(_OVERLAP_MSG)
         out.append(buf[off : off + length])
     return out
 
@@ -139,14 +154,10 @@ def read_entries(data: bytes) -> tuple[list[dict], str]:
     work for a header that does not fit the file."""
     buf = bytes(data)
     endian, n, o, t = _header(buf)
-    origs = _strings(buf, endian, n, o)
-    trans = _strings(buf, endian, n, t)
     # Overlapping offsets could make a small file expand into gigabytes of decoded text.
-    if sum(map(len, origs)) + sum(map(len, trans)) > 2 * len(buf):
-        raise InputLimitError(
-            "This MO file references more string bytes than it holds (overlapping "
-            "strings). It is refused; recompile it with msgfmt."
-        )
+    budget = [2 * len(buf)]
+    origs = _strings(buf, endian, n, o, budget)
+    trans = _strings(buf, endian, n, t, budget)
     codec = "utf-8"
     for raw_id, raw_str in zip(origs, trans, strict=True):
         if raw_id == b"":
@@ -159,6 +170,11 @@ def read_entries(data: bytes) -> tuple[list[dict], str]:
             if b"\x04" in raw_id:
                 raw_ctxt, raw_id = raw_id.split(b"\x04", 1)
                 ctxt = raw_ctxt.decode(codec)
+            if raw_str.count(b"\x00") >= MAX_PLURAL_FORMS:  # #1366: before the split
+                raise InputLimitError(
+                    f"This MO file has a message with more than {MAX_PLURAL_FORMS} plural "
+                    "forms. It was not processed."
+                )
             ids = raw_id.decode(codec).split("\x00")
             strs = raw_str.decode(codec).split("\x00")
             if len(ids) > 2 or (len(ids) == 1 and len(strs) > 1):

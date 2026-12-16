@@ -335,14 +335,15 @@ def test_config_retarget_needs_admin():
             )
             assert r.status_code == 403 and "Only an admin" in r.text, (r.status_code, r.text)
         assert _cfg(conn.id)["base_id"] == _IN_BASE and _cfg(conn.id)["table"] == _IN_TABLE
-        # a LINGUIST still edits everything else (and may resend the same base)
+        # a LINGUIST still edits the non-scope settings (and may resend the same base); the
+        # column naming pattern is admin only since #1276
         r = api.post(
             f"/api/connectors/{conn.id}/update",
             headers={"X-Loc-Token": ltok},
-            json={"config": {"base_id": _IN_BASE, "naming_pattern": "{src} [{loc}]"}},
+            json={"config": {"base_id": _IN_BASE, "harvest_context": "0"}},
         )
         assert r.status_code == 200, (r.status_code, r.text[:200])
-        assert _cfg(conn.id)["naming_pattern"] == "{src} [{loc}]"
+        assert _cfg(conn.id)["harvest_context"] == "0"
         # an admin may retarget
         r = api.post(
             f"/api/connectors/{conn.id}/update",
@@ -369,6 +370,8 @@ def test_config_retarget_needs_admin():
             "base_id": _FOREIGN_BASE,
             "table": _FOREIGN_TABLE,
             "source_field": "Body",
+            # the real form re-posts every stored field; the column pattern is admin only
+            "naming_pattern": "{src} ({loc})",
         }
         r = web.post(f"/connectors/connection/{conn.id}", data=form, follow_redirects=False)
         assert r.status_code == 303 and "ok=0" in r.headers["location"], r.headers

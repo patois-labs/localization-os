@@ -53,7 +53,7 @@ def test_refusal_messages():
         "https://10.20.30.40": "Blocked target: 10.20.30.40 is not a public address.",
         "https://jira.internal": "Blocked target: 'jira.internal' is a private/internal name.",
         "https://jira.example.com": (
-            "Blocked target: jira.example.com resolves to non-public address 10.20.30.40."
+            "Blocked target: jira.example.com resolves to a non-public address."
         ),
     }
     with patch.dict(os.environ, {ENV: ""}):

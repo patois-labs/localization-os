@@ -218,6 +218,9 @@ def _clean_options(raw) -> list[str]:
 #: The longest value a key_pattern is ever matched against (defence in depth: even a
 #: pattern the checker admits is only ever run on a short string).
 MAX_MATCH_INPUT = 200
+#: Characters of a URL's last path segment an unanchored key search may scan (search adds
+#: a degree to the admitted backtracking; 48 characters keeps it near 5 ms).
+KEY_SEARCH_MAX = 48
 #: Variable-width repeats (`+`, `*`, `?`, `{n,}`, `{n,m}` with n < m) allowed in one pattern.
 #: Each one adds a degree to the backtracking polynomial, BOUNDED ones included:
 #: `a{0,100}` six times took 13 s on 120 characters (review gate 10-13), so the cap
@@ -775,10 +778,13 @@ def _external_link(defn: CustomFieldDef, raw) -> dict:
     if pattern:
         rx = re.compile(pattern)
         if not key and url:
-            # Pull the key out of the URL (a Jira browse link ends in the issue key); only
-            # the last path segment, capped, is ever searched.
+            # Pull the key out of the URL (a Jira browse link ends in the issue key). The
+            # last path segment is tried whole first (fullmatch, the cost the pattern guard
+            # was sized for). An unanchored search tries every start position, which adds
+            # a degree to the backtracking the guard admits (`\w*\w*\w*-` took over a
+            # second on 200 characters), so it only ever sees KEY_SEARCH_MAX characters.
             tail = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1][:MAX_MATCH_INPUT]
-            m = rx.search(tail)
+            m = rx.fullmatch(tail) or rx.search(tail[:KEY_SEARCH_MAX])
             key = m.group(0) if m else ""
         if key and not _pattern_match(pattern, key):
             raise FieldError(f"the key {key!r} does not match the pattern {pattern!r}.")

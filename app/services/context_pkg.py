@@ -602,9 +602,12 @@ def _profile_context(session: Session, *, org_id, scopes) -> dict:
     if not scopes:
         return out
 
-    org_gated = False
-    if org_id is not None:  # the org narrowing, applied inside _build
-        org_gated = True
+    from app.services import access
+
+    # The org narrowing, applied inside _build. Off-gate the default org also matches a
+    # NULL-org row (access.org_id_clause): a profile made through the API or CLI has no
+    # org until the next restart's backfill, and must not silently stop applying.
+    org_gated = access.org_match_mode(org_id)
 
     def _build():
         q = select(ContextProfile).where(
@@ -620,7 +623,7 @@ def _profile_context(session: Session, *, org_id, scopes) -> dict:
             )
         )
         if org_gated:  # decided by the enclosing function
-            q = q.where(ContextProfile.org_id == sa.bindparam("org_id"))
+            q = q.where(access.org_bind_clause(ContextProfile.org_id, org_gated))
         return q.order_by(ContextProfile.id)
 
     shape = (org_gated, tuple((c is None, t is None, p is None) for c, t, p in scopes))
@@ -668,6 +671,17 @@ def resolve(
             customer_id = getattr(project, "customer_id", None)
         if content_type_id is None:
             content_type_id = getattr(project, "content_type_id", None)
+    if content_type_id is not None and customer_id is not None:
+        # Customer ring (security, #833): a type scoped to ANOTHER
+        # customer is treated as absent, so neither its name/description nor its profile
+        # cards reach a prompt resolved for this customer. Global types stay usable.
+        from app.models import ContentType
+
+        _ct_id = _coerce_id(content_type_id)
+        _ct = session.get(ContentType, _ct_id) if _ct_id is not None else None
+        _ct_cust = getattr(_ct, "customer_id", None) if _ct is not None else None
+        if _ct_cust is not None and _ct_cust != _coerce_id(customer_id):
+            content_type_id = None
     project_id = getattr(project, "id", None) if project is not None else None
 
     # Build each layer's package (already validated/sanitized: request_ctx and stored

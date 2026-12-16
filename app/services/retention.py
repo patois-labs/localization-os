@@ -999,6 +999,14 @@ def delete_document(
     # EVERY FK referrer of this document / its segments / its runs, child-before-parent, in
     # the ONE place that ordering is derived (see `_reap_document_children`'s referrer table).
     counts.update(_reap_document_children(session, doc_id, seg_ids, run_ids))
+    # Background jobs that name this document (no FK; the id lives in the JSON payload) go
+    # with it, with their queue rows, exactly as a project delete purges its jobs: SQLite
+    # reuses document ids, so a still-queued translate job would otherwise run on whichever
+    # document takes this id next (another project's, maybe another org's), and a finished
+    # job's result would resolve its org through that new document.
+    from app.services import jobs as _jobs
+
+    _jobs.purge_jobs_naming(session, "document_id", doc_id)
     # The BLOB delete is irreversible and lives OUTSIDE the transaction, so it is done LAST,
     # once every FK referrer is out of the way -- as late as possible before the row deletes
     # that can still legally fail. Doing it first (as this used to) meant a reap that raised

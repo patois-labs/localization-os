@@ -51,6 +51,7 @@ from app.filters.base import (
     InputLimitError,
     ParseResult,
     TextUnit,
+    check_key_path,
     check_segment_cap,
     check_unit_texts,
     decode_text_lossless,
@@ -157,10 +158,20 @@ class _Scalar:
     end: int
     value: str
     style: str | None
-    path: tuple
+    # #1529: the parent's path tuple is shared by its children; `path` adds the last part
+    # only when a record asks, so a deep file never holds one full tuple per scalar.
+    parent: tuple
+    last: object
     translatable: bool
     flow: bool
     key_line: int | None = None
+
+    @property
+    def path(self) -> tuple:
+        return self.parent if self.last is _NO_PART else (*self.parent, self.last)
+
+
+_NO_PART = object()
 
 
 @dataclass
@@ -261,16 +272,22 @@ def _walk(text: str) -> _Walk:
     root_is_map = False
     count = 0
 
-    def begin():
-        """(path, in_key, is_key, flow) for the node that starts now."""
+    def begin(split=False):
+        """(path, in_key, is_key, flow) for the node that starts now; with `split` the
+        path is (parent path, last part), the parent tuple shared, not copied (#1529)."""
         if not stack:
-            return (), False, False, False
+            return ((), _NO_PART) if split else (), False, False, False
         top = stack[-1]
+        if len(top.path) >= 64:  # #1529: match TOML's bounded path tuples (#1417)
+            raise InputLimitError("This YAML file has a path deeper than 64 parts.")
         if top.kind == "map":
             if top.expecting_key:
-                return top.path, True, True, top.flow
-            return (*top.path, top.cur_key), top.in_key, False, top.flow
-        return (*top.path, top.idx), top.in_key, False, top.flow
+                return ((top.path, _NO_PART) if split else top.path), True, True, top.flow
+            last = top.cur_key
+        else:
+            last = top.idx
+        path = (top.path, last) if split else (*top.path, last)
+        return path, top.in_key, False, top.flow
 
     def finish(key_value=None, value_kind=None, scalar_index=None):
         if not stack:
@@ -294,7 +311,7 @@ def _walk(text: str) -> _Walk:
             if isinstance(ev, yaml.DocumentStartEvent):
                 docs += 1
             elif isinstance(ev, yaml.ScalarEvent):
-                path, in_key, is_key, flow = begin()
+                (parent, last), in_key, is_key, flow = begin(split=True)
                 if is_key:
                     top = stack[-1]
                     top.key_line = ev.end_mark.line
@@ -316,13 +333,16 @@ def _walk(text: str) -> _Walk:
                 start = scalar_starts.get(ev.end_mark.index)
                 ok = start is not None and not in_key and _is_str(ev) and _is_translatable(ev.value)
                 key_line = stack[-1].key_line if stack and stack[-1].kind == "map" else None
+                if len(scalars) >= 20 * config.MAX_DOCUMENT_SEGMENTS:
+                    raise InputLimitError("This YAML file has too many scalar values. Split it.")
                 scalars.append(
                     _Scalar(
                         start=start if start is not None else ev.end_mark.index,
                         end=ev.end_mark.index,
                         value=ev.value,
                         style=ev.style or None,  # libyaml reports plain as ""
-                        path=path,
+                        parent=parent,
+                        last=last,
                         translatable=ok,
                         flow=flow,
                         key_line=key_line,
@@ -542,7 +562,8 @@ def _plural_fill_edits(walk: _Walk, text: str, values: dict, target_locale: str)
         if not missing or sc.key_line >= len(line_starts):
             continue
         bol = line_starts[sc.key_line]
-        line = text[bol : text.find("\n", bol) if "\n" in text[bol:] else len(text)]
+        eol_at = text.find("\n", bol)  # #1262: no copy of text[bol:] per plural map
+        line = text[bol : eol_at if eol_at >= 0 else len(text)]
         indent = line[: len(line) - len(line.lstrip(" "))]
         if not re.match(r"""(other|'other'|"other")\s*:""", line[len(indent) :]):
             continue
@@ -647,11 +668,14 @@ class YamlFilter(Filter):
                 unit_of[idx] = n
                 n += 1
         in_plural: dict[int, tuple] = {}
+        plural_at: dict[tuple, dict] = {}  # #1045: the first plural map per path, in O(1)
         for path, cats in walk.plural_maps:
+            plural_at.setdefault(path, cats)
             for idx in cats.values():
                 in_plural[idx] = path
 
         def dotted(path: tuple) -> str:
+            check_key_path(path[strip_root:])  # #887: no huge parent copied per value
             out = ""
             for seg in path[strip_root:]:
                 if isinstance(seg, int):
@@ -660,15 +684,21 @@ class YamlFilter(Filter):
                     out += ("." if out else "") + str(seg)
             return out
 
+        comments: dict[int, str] = {}
+
         def comment_above(line: int | None) -> str:
+            # Cached per line: every value of a flow mapping shares its line, and rescanning
+            # the comment block above it per value was O(values x comment lines).
             if line is None:
                 return ""
-            got = []
-            j = line - 1
-            while j >= 0 and walk.lines[j].strip().startswith("#"):
-                got.append(walk.lines[j].strip().lstrip("#").strip())
-                j -= 1
-            return "\n".join(reversed(got))
+            if line not in comments:
+                got = []
+                j = line - 1
+                while j >= 0 and walk.lines[j].strip().startswith("#"):
+                    got.append(walk.lines[j].strip().lstrip("#").strip())
+                    j -= 1
+                comments[line] = "\n".join(reversed(got))
+            return comments[line]
 
         records: list[KeyValueRecord] = []
         seen: set = set()
@@ -679,7 +709,7 @@ class YamlFilter(Filter):
                 if path in emitted_plural:
                     continue
                 emitted_plural.add(path)
-                cats = next(c for p, c in walk.plural_maps if p == path)
+                cats = plural_at[path]
                 forms = {cat: walk.scalars[i].value for cat, i in cats.items()}
                 key = dotted(path)
                 records.append(

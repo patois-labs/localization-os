@@ -30,6 +30,23 @@ from httpx._utils import get_environment_proxies
 log = logging.getLogger("loc_tms.egress")
 
 
+class ResolveFailed(httpcore.ConnectError):
+    """A pre-connect name lookup failed or answered nothing (#1269). Still a transport
+    error for callers, but a TERMINAL one: retrying it with backoff made an unresolvable
+    name take ~1.5 s while a blocked one failed at once, a timing oracle for internal DNS."""
+
+
+def resolve_failed(exc) -> bool:
+    """True when `exc` or anything in its cause / context chain is a ResolveFailed."""
+    seen = 0
+    while exc is not None and seen < 10:
+        if isinstance(exc, ResolveFailed):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
 class EgressBlocked(Exception):
     """A target host this server must never egress to (bad scheme, private/loopback/
     metadata literal, internal name, or a name that resolves to a non-public address).
@@ -403,12 +420,24 @@ def _allowlist_entries():
 
 
 def validate_target(
-    base_url: str, *, subsystem: str = "egress", resolver=None, _exceptions=None
+    base_url: str,
+    *,
+    subsystem: str = "egress",
+    resolver=None,
+    _exceptions=None,
+    private_exceptions: bool = True,
+    require_answer: bool = False,
 ) -> str:
     """Check every address and each HTTP hop. Private exceptions never override the
     fixed deny set. GuardedTransport pins a name to its validated answers before the
     connect and re-checks the connected peer before sending bytes.
     The offline resolver seam retains public-name preflight behavior.
+    `private_exceptions=False` (POLICY_PUBLIC_STRICT) ignores egress_private_allowlist: a
+    fetch an anonymous caller chooses must reach public addresses only (#1129).
+    `require_answer=True` (#1442, #1461) refuses a name that resolves to nothing, in the same
+    EgressBlocked as a private answer, so a tenant door cannot tell "exists and private" from
+    "does not exist" (an internal DNS oracle). Only when a resolver is installed: the offline
+    suites run with none, and an IP literal needs no lookup.
     """
     raw = (base_url or "").strip()
     parts = urlsplit(raw)
@@ -427,7 +456,7 @@ def validate_target(
     internal = host.endswith(_INTERNAL_SUFFIXES)
     if _always_name(host):
         raise EgressBlocked(f"Blocked target: {host!r} is a private/internal name.")
-    entries, store_ok = _allowlist_entries()
+    entries, store_ok = _allowlist_entries() if private_exceptions else ([], True)
     exact = next((raw for raw, entry in entries if isinstance(entry, str) and entry == host), None)
     ip = _as_ip_literal(host)
     resolve = resolver or _RESOLVER
@@ -450,6 +479,8 @@ def validate_target(
                 f"Blocked target: {host!r} is a private/internal name. "
                 "not on egress_private_allowlist (resolution required)."
             )
+        if require_answer and resolve is not None:
+            raise EgressBlocked(f"Blocked target: {host!r} did not resolve (resolution required).")
         return raw
     exceptions = []
     for address in addresses:
@@ -464,7 +495,12 @@ def validate_target(
         elif internal:
             message = f"Blocked target: {host!r} is a private/internal name."
         else:
-            message = f"Blocked target: {host} resolves to non-public address {address}."
+            # The address itself is not in the message: a connector test hands this text to
+            # a linguist, and naming the address would let them resolve any internal name
+            # through the server's DNS (security run 2). The server log keeps it for the
+            # admin who builds egress_private_allowlist.
+            message = f"Blocked target: {host} resolves to a non-public address."
+            log.warning("egress blocked: %s resolves to non-public address %s", host, address)
         if _always_ip(rip):
             mapped = getattr(rip, "ipv4_mapped", None)
             if mapped is not None and not _always_ip(mapped):
@@ -683,6 +719,9 @@ def _flush_attempts(rows):
 #: connected-peer check (#327/#354); only the per-address verdict differs.
 POLICY_PUBLIC = "public"
 POLICY_LOCAL_ENGINE = "local_engine"
+#: Public addresses only, with no egress_private_allowlist exception (#1129): for fetches an
+#: anonymous caller aims (the MCP OAuth CIMD client id).
+POLICY_PUBLIC_STRICT = "public_strict"
 
 
 def _check_target(policy, url, *, subsystem, resolver, _exceptions=None):
@@ -691,6 +730,14 @@ def _check_target(policy, url, *, subsystem, resolver, _exceptions=None):
         validate_local_engine_target(url, subsystem=subsystem, resolver=resolver)
     elif policy == POLICY_PUBLIC:
         validate_target(url, subsystem=subsystem, resolver=resolver, _exceptions=_exceptions)
+    elif policy == POLICY_PUBLIC_STRICT:
+        validate_target(
+            url,
+            subsystem=subsystem,
+            resolver=resolver,
+            _exceptions=_exceptions,
+            private_exceptions=False,
+        )
     else:
         raise ValueError(f"unknown egress policy {policy!r}")
     return url
@@ -735,11 +782,15 @@ class _PeerCheckedBackend:
             # A failed lookup is a CONNECTION failure, not a policy block: still no dial
             # (nothing to connect to), but callers' retry/messaging treats it as a
             # transport error (httpcore.ConnectError -> httpx.ConnectError).
-            raise httpcore.ConnectError(
+            if self.subsystem == "engine_tenant":
+                raise self.error_type("Tenant engine target refused.") from exc
+            raise ResolveFailed(
                 f"could not resolve {host} for the pre-connect check: {exc}"
             ) from exc
         if not answers:
-            raise httpcore.ConnectError(f"{host} resolved to no address (pre-connect check)")
+            if self.subsystem == "engine_tenant":
+                raise self.error_type("Tenant engine target refused.")
+            raise ResolveFailed(f"{host} resolved to no address (pre-connect check)")
         try:
             _check_target(
                 self.policy,
@@ -748,7 +799,10 @@ class _PeerCheckedBackend:
                 resolver=lambda _: answers,
             )
         except EgressBlocked as exc:
-            raise self.error_type(str(exc)) from exc
+            message = (
+                "Tenant engine target refused." if self.subsystem == "engine_tenant" else str(exc)
+            )
+            raise self.error_type(message) from exc
         last_error = None
         for answer in answers:
             try:
@@ -846,13 +900,34 @@ class GuardedTransport(httpx.BaseTransport):
         self.error_type = error_type
         self.resolver = resolver
         self.policy = policy
+        self.proxied = False
         if isinstance(self.inner, httpx.HTTPTransport):
             # httpx has no public backend injection API. As with _DeadlineBackend,
             # adapt the pool before any connection is created. Proxy pools must keep
             # their operator-selected route, including private corporate proxies.
             pool = self.inner._pool
-            if not hasattr(pool, "_proxy_url"):
+            if hasattr(pool, "_proxy_url"):
+                self.proxied = True
+            else:
                 _install_peer_backend(pool, subsystem, error_type, self.resolver, policy)
+
+    def _require_answer(self, url):
+        """#1282: behind a proxy there is no pinned dial, so the preflight is the only
+        check, and the proxy resolves the name itself. A name the app cannot resolve is
+        refused here (the direct path refuses it before the dial too)."""
+        resolve = self.resolver or _RESOLVER
+        try:
+            host = _hostname(httpx.URL(url).host or "")
+        except Exception:
+            return
+        if resolve is None or not host or _as_ip_literal(host) is not None:
+            return
+        try:
+            answers = list(resolve(host))
+        except Exception:
+            answers = []
+        if not answers:
+            raise self.error_type(f"{host} resolved to no address (pre-connect check)")
 
     def handle_request(self, request):
         exceptions = []
@@ -866,6 +941,8 @@ class GuardedTransport(httpx.BaseTransport):
             )
         except EgressBlocked as exc:
             raise self.error_type(str(exc)) from exc
+        if self.proxied:
+            self._require_answer(str(request.url))
         with audit_attempts():
             if exceptions:
                 host = exceptions[0][0]
@@ -931,6 +1008,14 @@ class _DeadlineBackend:
 
     def sleep(self, seconds):
         self.inner.sleep(min(seconds, self.remaining()))
+
+
+def total_deadline(seconds: float):
+    """A `remaining` callback for guarded_transport_kwargs: the seconds left of a wall-clock
+    budget that starts now (#1404). Per-read timeouts alone let a peer that sends one byte
+    just inside each timeout hold a request open indefinitely."""
+    end = time.monotonic() + seconds
+    return lambda: max(0.0, end - time.monotonic())
 
 
 def guarded_transport_kwargs(
@@ -1004,3 +1089,58 @@ def guarded_transport_kwargs(
                 else guard(httpx.HTTPTransport(proxy=proxy_url, **base_kwargs))
             )
     return {"transport": guard(httpx.HTTPTransport(**base_kwargs)), "mounts": mounts}
+
+
+class ReplyTooLarge(httpx.DecodingError):
+    """A reply read through `bounded_reply_kwargs` went over its decoded-byte or JSON-token cap
+    (an httpx error, so a caller's `except httpx.HTTPError` treats it as a failed request)."""
+
+
+def reply_deadline(total_s: float):
+    """A `remaining()` callback: seconds left of `total_s`, raising httpx.ReadTimeout once they
+    are spent. Applied to every socket operation (connect, TLS, header and body reads)."""
+    limit = float(total_s)
+    deadline = time.monotonic() + limit
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise httpx.ReadTimeout(f"exceeded {limit:g}s total")
+        return left
+
+    return remaining
+
+
+def bounded_reply_kwargs(
+    subsystem,
+    *,
+    total_s: float,
+    max_bytes: int,
+    max_tokens: int | None = None,
+    transport=None,
+    error_type=EgressBlocked,
+    **guard_kwargs,
+):
+    """httpx.Client kwargs for an outbound call to a target an org user chose (#1388, #1402):
+    `guarded_transport_kwargs` (the SSRF guard on every hop) with a TOTAL wall-clock deadline
+    of `total_s` on every socket operation, and every reply decoded in bounded pieces under
+    `max_bytes` decoded bytes and `max_tokens` JSON structural tokens (the #1233 engine reply
+    bound, providers_common.BoundedReplyTransport), so a dripped reply cannot hold a shared
+    thread past the deadline and a small gzip body cannot inflate in memory. A caller that
+    needs only the status should send with `client.stream(...)` and never read the body."""
+    from app.services.providers_common import _bound_route
+
+    remaining = reply_deadline(total_s)
+    return _bound_route(
+        guarded_transport_kwargs(
+            subsystem,
+            transport=transport,
+            error_type=error_type,
+            remaining=remaining,
+            **guard_kwargs,
+        ),
+        remaining,
+        max_bytes=max_bytes,
+        max_tokens=max_tokens,
+        error=ReplyTooLarge,
+    )

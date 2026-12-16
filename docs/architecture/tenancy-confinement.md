@@ -102,6 +102,43 @@ caught this table asserting there was only one door while the same train added a
   enabled-language catalog (`semantic_tm_enabled`, `enabled_locales`, #479); and the prompt Ledger's
   capture switch and clear (`prompt_tap_enabled`, #538), one shared file. A strict no-op with the gate off (every install
   today).
+- **Every install-wide setting, not a list (#830).** The settings refusal is allow-by-exception:
+  `app/services/settings.py::is_install_wide_key` treats every `DEFAULTS` key, the security groups,
+  `INSTALL_WIDE_EXTRA_KEYS` and the shared `cloud_key_*` provider keys as install-wide, so a new
+  setting is host-only under the gate from the day it ships. This covers the install default
+  engine and model names (#818), the feature flags, the install name and brand and the sweep
+  windows (#835). Per-object keys built at run time (`key_autounverify:<pid>`) are not
+  install-wide.
+- **Engines are ringed where they are used (#817, #818, #820).** Under the gate an org admin's
+  engine base URL, and any URL typed into the Setup AI probes, gets the public egress policy
+  (`engines.tenant_target_refused`: loopback and private addresses refused unless the host's
+  `egress_private_allowlist` admits them); shared host engines and the host CLI keep the
+  local-engine policy. An org-owned engine can never be the install default. The `/api` translate
+  doors and customer defaults answer another org's `engine:<id>` exactly like a missing one
+  (`engines.ref_foreign_to_org`). So do a saved project provider and a routing rule provider
+  (ringed by the row's org) and the context and style A/B doors and harness
+  (`engines.refuse_unavailable_ref`, #882, #914).
+  At run time the ring holds too: `providers_hub._get_engine_provider` resolves an org-owned
+  engine only inside AI scopes of its own org (`ai_optout.scope_project_orgs`), else it reads
+  as dead, and an org-owned engine's calls dial under the public policy with the pinned,
+  peer-checked transport (`providers_common.tenant_egress`), so a rebinding name cannot reach
+  loopback or the private network.
+- **Deleted rows take what names them by a bare id.** SQLite reuses the highest deleted id, so
+  a document or connection delete purges the jobs that name it (`jobs.purge_jobs_naming`), a
+  project or customer delete purges its notification routes, mutes and outbox rows
+  (`notify.purge_scope`), and an org delete revokes its pending invitations and removes its
+  LLM Ledger envelopes; an invitation older than its org is never honoured under the gate. A
+  job's org is stamped on the row at submit (`job.org_id`, read first by `jobs.job_org_id`),
+  so it never follows its creator to another org, and the web job status and leverage routes
+  apply the same project ring as `/api/jobs/{id}`.
+- **Project-ringed references.** A project's segmentation override must be its own org's
+  profile under the gate (whatever the caller passed), a shared workflow's glossary pin is
+  skipped at run time when `access.project_can_use_glossary` refuses it, the data export's
+  Ledger leg is ringed by `TapAction.org_id`, and under the gate an org-less quality lens is
+  visible across orgs only when it is a builtin (a custom lens authored before the gate stays
+  hidden).
+- **Host panels (#834).** The Enterprise panel and its live preflight are refused to every web
+  session under the gate; the host CLI (`enterprise status`, `enterprise preflight`) is the view.
 
 ## 5. Enforced by
 
@@ -111,6 +148,15 @@ caught this table asserting there was only one door while the same train added a
   the LQA rulebooks, the Databricks/SMTP/OAuth egress targets and shared credentials, and the
   Advanced Workflows install ceilings) are host-only while the gate is on, and unchanged with it
   off.
+- `verify_sec_locos2_multiorg`: install-wide settings, the install default engine, foreign
+  engines on the translate doors and customer defaults, foreign segmentation profiles and
+  customers, the Enterprise panel and the tenant engine egress policy (#817-#835).
+- `verify_sec_locos2_settings`: a customer-bound account cannot write any install-wide setting
+  (settings.refuse_request_install_wide, every request door), the S3 region is host-only over
+  /api, the Security page and identity/mail config reads are a host view under multi-org, and
+  the Enterprise panel shows endpoint URLs redacted (security run 2, #895, #900, #905).
+- `verify_sec_locos2_tenancy`: foreign engines on project and routing-rule providers, the A/B
+  doors (#882, #914), and the id-reuse and project-ring cases above.
 - `verify_admin_org_scope` - org scoping across the admin surfaces.
 - `verify_audit_customer` - customer-scoped audit views (shared with the audit chain).
 - `verify_customers` - the customer-360 assembly and the org-guarded lifecycle seams.

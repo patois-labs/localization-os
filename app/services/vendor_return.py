@@ -89,6 +89,7 @@ import hmac
 import json
 import logging
 import math
+import time
 from datetime import datetime, timedelta
 
 import httpx
@@ -112,9 +113,11 @@ from app.services.vendor_return_common import (
     POLL_MAX_PER_SWEEP,
     POLL_MIN_INTERVAL_MINUTES,
     POLL_TIMEOUT_SECONDS,
+    POLL_TOTAL_S,
     PROVENANCE_EXTERNAL,
     PROVENANCE_VENDOR,
     SIGNATURE_HEADER,
+    VENDOR_SWEEP_BUDGET_S,
     ReturnAuthError,
     ReturnContractError,
     ReturnStateError,
@@ -298,13 +301,21 @@ def poll_leg(
             f"vendor {vendor.id} ({vendor.name}) has no `poll_url` in its config, so "
             "polling is off for it. Set config.poll_url to enable the poll transport."
         )
-    url = _guard_poll_target(raw_url)  # F-MED-1: resolve-and-validate SSRF
+    from app.services.connectors.base import ConnectorError
+    from app.services.vendor_dispatch_common import VENDOR_TARGET_REFUSED, target_refusal_text
+
+    try:
+        url = _guard_poll_target(raw_url)  # F-MED-1: resolve-and-validate SSRF
+    except ConnectorError as exc:
+        # #1480: a blocked poll target reads like an unresolvable one (no DNS oracle).
+        if target_refusal_text(exc):
+            raise ConnectorError(VENDOR_TARGET_REFUSED) from exc
+        raise
     # L1: the poll forwards the vendor's bearer auth_token + our claim token, so its host is
     # PINNED to the vendor's dispatch endpoint host. Otherwise a config-only `poll_url` edit
     # (no secret touched) could redirect a live credential to an arbitrary public host.
     # Gate round 1 LOW-1 (#265): pinned to the endpoint's ORIGIN (scheme, host, effective
     # port), not the hostname, so another port on the same host is refused too.
-    from app.services.connectors.base import ConnectorError
     from app.services.credential_origin import endpoint_origin
 
     ep_origin = endpoint_origin(vendor.endpoint_url or "")
@@ -335,11 +346,17 @@ def poll_leg(
     # memory before a single byte was validated. Over the cap -> discarded, never processed.
     cap = config.WEBHOOK_MAX_BODY_BYTES
     try:
+        # #1402: a TOTAL deadline (POLL_TOTAL_S) on every socket read, and the body decoded in
+        # bounded pieces, so a dripped or gzip-bomb answer cannot hold the scheduler thread.
         with httpx.Client(  # noqa: SIM117
             timeout=timeout,
             follow_redirects=False,
-            **egress.guarded_transport_kwargs(
-                "vendor_return", transport=tport, error_type=ConnectorError
+            **egress.bounded_reply_kwargs(
+                "vendor_return",
+                total_s=POLL_TOTAL_S,
+                max_bytes=cap + 64 * 1024,
+                transport=tport,
+                error_type=ConnectorError,
             ),
         ) as client:
             with client.stream("GET", url, headers=headers) as resp:
@@ -360,6 +377,8 @@ def poll_leg(
                     chunks.append(piece)
                 body = b"".join(chunks)
     except httpx.HTTPError as exc:
+        if target_refusal_text(exc):
+            raise ConnectorError(VENDOR_TARGET_REFUSED) from exc
         raise VendorPollError(
             f"poll of dispatch {leg.id} failed: {type(exc).__name__}: {exc}"
         ) from exc
@@ -393,10 +412,18 @@ def poll_due_legs(
     sweep -- and every failure is logged, never raised. Returns a tally."""
     polled = admitted = failed = 0
     results = []
+    from app.services.vendor_return_common import _POLL_ORG_TURNS
+
+    budget_end = time.monotonic() + VENDOR_SWEEP_BUDGET_S
     for leg in pollable_legs(
         session, vendor_id=vendor_id, org_id=org_id, now=now, throttle=throttle
     ):
+        if time.monotonic() > budget_end:
+            # #1402: the rest wait for the next tick (the throttle rotates a vendor's legs).
+            log.info("vendor poll sweep: budget spent; remaining legs wait for the next tick")
+            break
         polled += 1
+        _POLL_ORG_TURNS[getattr(leg, "org_id", None)] = time.monotonic()
         try:
             res = poll_leg(session, leg, transport=transport, actor=actor, resume=resume)
         except Exception as exc:

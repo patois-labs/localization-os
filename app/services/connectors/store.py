@@ -62,6 +62,7 @@ from app.models import (
     WebhookEvent,
 )
 from app.services import audit, ids, providers
+from app.services import project_budgets as _project_budgets
 from app.services.connectors import connector_class, egress_guard, harvest, oauth
 from app.services.connectors.base import Connector, ConnectorError, PulledItem, content_hash
 from app.services.connectors.store_common import (
@@ -135,6 +136,7 @@ from app.services.connectors.store_common import (
     shopify_translate,
     sitecore_translate,
     strapi_translate,
+    undeclared_config_keys,
     unregister_airtable_webhook,
     wordpress_resolve_link,
     zendesk_translate,
@@ -157,7 +159,9 @@ from app.services.connectors.store_part2 import (
     create,
     ensure_fresh_token,
     is_oauth,
+    jira_clear_pending,
     jira_pending,
+    jira_pending_dropped,
     jira_record_pending,
     patch_config,
     patch_config_merge,
@@ -167,6 +171,7 @@ from app.services.connectors.store_part2 import (
     prune_orphaned_config,
     rotate_secret,
     set_oauth_secret,
+    target_safe,
     test_connection,
     update,
     wordpress_translate,
@@ -275,8 +280,10 @@ __all__ = [
     "intercom_translate",
     "is_oauth",
     "jira_auto_translate_on",
+    "jira_clear_pending",
     "jira_count",
     "jira_pending",
+    "jira_pending_dropped",
     "jira_record_pending",
     "jira_translate",
     "json",
@@ -312,8 +319,10 @@ __all__ = [
     "shopify_translate",
     "sitecore_translate",
     "strapi_translate",
+    "target_safe",
     "test_connection",
     "threading",
+    "undeclared_config_keys",
     "unregister_airtable_webhook",
     "update",
     "wordpress_resolve_link",
@@ -346,6 +355,7 @@ def sync_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
     conn = get(cid)
     target = primary_locale(conn)
     try:
+        _project_budgets.connector_record_gate(doc_id)  # #1135
         with Session(engine) as s:
             # Phase 2: let pretranslate resolve the provider per (project, this pair) —
             # UNIFORM projects behave exactly as before (project default), a PER_PAIR
@@ -374,6 +384,54 @@ def sync_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
     return False, f"Translated {translated}, but push failed: {msg2}", summary
 
 
+_JIRA_SPLIT_MAX_RUNS = 64
+
+
+def _jira_bad_query(ok, msg, summary) -> bool:
+    """A release whose search Jira refused outright (HTTP 400, e.g. an unknown key)."""
+    return not ok and not summary and "search failed (400)" in str(msg or "")
+
+
+def _jira_release_split(cid, keys, actor, transport):
+    """Release `keys` in halves until each unknown key stands alone (#1273). Returns
+    (ok, msg, summary, bad_keys); keys not reached within the run budget stay pending."""
+    keys = list(keys)
+    if len(keys) == 1:  # the whole list already failed: that one key is unknown
+        return False, "Nothing released.", {"retain_keys": []}, keys
+    mid = len(keys) // 2
+    stack = [keys[mid:], keys[:mid]]  # the whole list already failed once
+    bad: list[str] = []
+    retain: list[str] = []
+    ok_any, msgs, runs, archived = False, [], 0, False
+    while stack:
+        chunk = stack.pop()
+        if runs >= _JIRA_SPLIT_MAX_RUNS:
+            retain.extend(chunk)
+            continue
+        runs += 1
+        ok, msg, summary = jira_translate(cid, issue_keys=chunk, actor=actor, transport=transport)
+        summary = dict(summary or {})
+        if _jira_bad_query(ok, msg, summary):
+            if len(chunk) == 1:
+                bad.extend(chunk)
+            else:
+                mid = len(chunk) // 2
+                stack += [chunk[mid:], chunk[:mid]]
+            continue
+        archived = archived or bool(summary.get("skipped_archived"))
+        if ok:
+            ok_any = True
+            retain.extend(summary.get("retain_keys") or [])
+        else:
+            retain.extend(chunk)
+        if msg:
+            msgs.append(str(msg))
+    out = {"retain_keys": retain, "split_runs": runs}
+    if archived:
+        out["skipped_archived"] = True
+    return ok_any, " ".join(msgs[:3]) or "Nothing released.", out, bad
+
+
 def jira_translate_pending(cid: int, actor: str = "", transport=None) -> tuple[bool, str, dict]:
     """Release the connection's PENDING issue keys: translate exactly those issues
     (via jira_translate) and clear the pending set on success. The "Translate
@@ -388,15 +446,23 @@ def jira_translate_pending(cid: int, actor: str = "", transport=None) -> tuple[b
     if not pending:
         return True, "No pending issues to translate.", {"pending": 0, "written": 0}
     ok, msg, summary = jira_translate(cid, issue_keys=pending, actor=actor, transport=transport)
+    summary = dict(summary or {})
+    bad: list[str] = []
+    if _jira_bad_query(ok, msg, summary):
+        # #1273: Jira refuses the whole `key in (...)` search when one key does not exist
+        # (a forged or since-deleted key), which used to pin the list forever. Split the
+        # list until the unknown keys stand alone, release the rest, and drop those.
+        ok, msg, summary, bad = _jira_release_split(cid, pending, actor, transport)
     # Issue #446: "ok" only means something was written. Clear just the keys the run
     # really HANDLED: not an issue whose pair failed / was cut by the write ceiling / was
     # held back for review, not a key the fetch cap never reached, and nothing at all when
     # the project is archived and the run was skipped (pending is the only queue then).
-    summary = dict(summary or {})
+    done = set(bad)
     if ok and not summary.get("skipped_archived"):
+        done |= set(pending) - set(summary.get("retain_keys") or [])
+    if done:
         # Remove ONLY the keys we just processed; a concurrent push may have added
         # more since we read the list (read-merge-write under CONFIG_LOCK).
-        done = set(pending) - set(summary.get("retain_keys") or [])
         with CONFIG_LOCK, Session(engine) as s:
             row = s.get(Connection, cid)
             if row:
@@ -405,6 +471,9 @@ def jira_translate_pending(cid: int, actor: str = "", transport=None) -> tuple[b
                 row.config = cfg
                 s.add(row)
                 s.commit()
+    if bad:
+        summary["dropped_unknown_keys"] = len(bad)
+        msg = f"{msg} Dropped {len(bad)} pending key(s) Jira does not know."
     summary["pending"] = len(pending)
     return ok, msg, summary
 

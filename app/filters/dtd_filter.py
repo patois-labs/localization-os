@@ -31,6 +31,7 @@ fetched (no XXE, no billion laughs). UTF-8 only (with or without BOM), as Mozill
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from app import config
 from app.filters.base import (
@@ -240,6 +241,57 @@ def encode_value(new: str, quote: str) -> str:
     return "".join(out)
 
 
+_ALWAYS_REFS = frozenset({"lt", "gt", "amp", "quot", "apos"})
+
+
+def inert_value(new: str, src_raw: str) -> str:
+    """#1256: translator text with only what the entity's source value has: an ``&name;``
+    reference the source value lacks is written ``&amp;name;`` (no added expansion, no
+    self-reference loop), and a ``<`` that does not start one of the source value's own
+    tags is written ``&lt;`` (an EntityValue's markup becomes elements in the document)."""
+    if "&" in new:
+        refs = {m.group(0) for m in _PROTECTED_REF.finditer(src_raw)}
+        new = _PROTECTED_REF.sub(
+            lambda m: (
+                m.group(0)
+                if m.group(0) in refs or m.group(0)[1:-1] in _ALWAYS_REFS
+                else "&amp;" + m.group(0)[1:]
+            ),
+            new,
+        )
+    if "<" not in new:
+        return new
+    tags = Counter(m.group(0) for m in _TAG.finditer(src_raw))
+    out, pos = [], 0
+    for i in [k for k, c in enumerate(new) if c == "<"]:
+        if i < pos:
+            continue
+        m = _TAG.match(new, i)
+        if m and tags[m.group(0)] > 0:
+            tags[m.group(0)] -= 1
+            out.append(new[pos : m.end()])
+            pos = m.end()
+            continue
+        out.append(new[pos:i] + "&lt;")
+        pos = i + 1
+    return "".join(out) + new[pos:]
+
+
+def check_build(before: bytes, after: bytes) -> None:
+    """#1256 export check (Bilingua writer): no entity value gains a tag or an ``&name;``
+    reference its untranslated value does not have."""
+    b = {e.name: e.raw for e in _scan(_decode(bytes(before))[0])}
+    for e in _scan(_decode(bytes(after))[0]):
+        if inert_value(e.raw, b.get(e.name, "")) != e.raw:
+            from app.filters.html_guard import UnsafeMarkupRefused
+
+            raise UnsafeMarkupRefused(
+                "This DTD file cannot be exported safely: a translation adds markup or an "
+                "entity reference that the source value of that entity does not have. Check "
+                "the segments that contain '<' or '&' and export again."
+            )
+
+
 def _escape(s: str, quote: str) -> str:
     s = s.replace("&", "&amp;").replace("%", "&#037;")
     return s.replace(quote, "&quot;" if quote == '"' else "&apos;")
@@ -309,7 +361,8 @@ class DtdFilter(Filter):
             if new == core:
                 continue
             out.append(text[pos : e.start])
-            out.append(encode_value(lead + new + trail, e.quote))
+            # #1256: no markup or entity reference the source value lacks
+            out.append(encode_value(inert_value(lead + new + trail, e.raw), e.quote))
             pos = e.end
         out.append(text[pos:])
         return bom + "".join(out).encode("utf-8")

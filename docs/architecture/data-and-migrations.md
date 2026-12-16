@@ -57,6 +57,14 @@ migration authority, and the transaction mechanics.
 - **A legacy pre-Alembic DB self-heals rather than crashes.** The create-all path widens a
   column a shim-only DB still holds NOT NULL that the model declares nullable via
   `app/db.py::_ensure_nullability`. Enforced by `verify_nullability_selfheal`.
+- **A deleted row's id is never handed out again on SQLite.** Every model table with an integer
+  `id` key is AUTOINCREMENT, so a job that outlives a deleted project, document, segment, TM row,
+  glossary, connection or run can never read or write the stranger's row that would otherwise
+  take the freed id (Postgres sequences already behave so). `app/db.py::_ensure_sqlite_autoincrement`
+  adds the keyword at every SQLite boot by SQLite's documented in-place schema edit (only the
+  CREATE TABLE text and a `sqlite_sequence` row change, no data is copied), in one transaction
+  that rolls back unless every table re-parses to the same columns, keys and indexes. Enforced
+  by `verify_sec_locos5_tenancy`.
 - **A write under contention retries, then sheds honestly.** `app/db.py::commit_with_retry`
   bounded-retries a locked-database error and `app/db.py::commit_launch` surfaces a
   retryable `app/db.py::WriteContentionError` rather than a 500. Enforced by

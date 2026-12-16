@@ -94,7 +94,7 @@ _STATE_SUFFIXES = (
     "_cursor",
 )
 _STATE_PREFIXES = ("sync_", "webhook", "airtable_webhook", "lane_")
-_STATE_KEYS = frozenset({"jira_pending", "last_sync", "lane_of"})
+_STATE_KEYS = frozenset({"jira_pending", "jira_pending_dropped", "last_sync", "lane_of"})
 
 # Scope keys a MANAGER may set on a lane or an adopted connection: they narrow what is read
 # inside the same credential and destination. Everything else a connector declares (hosts,
@@ -279,43 +279,132 @@ _LIST_KEYS = frozenset(
         "source_tag",
     }
 )
+# Run 5 (#1390, #1392, #1462, #1463, #1507): the narrow-only check parses every key exactly
+# the way the connector that reads it does, so a spelling the connector reads as wider can not
+# pass as narrower. List items are compared exactly unless the connector folds them:
+_LIST_FOLD = frozenset(
+    {
+        ("hubspot", "fields"),  # hubspot._field_ok lower-cases both sides
+        ("hubspot", "exclude_fields"),
+        ("hubspot", "content_types"),
+        ("wordpress", "post_types"),  # wordpress._post_types lower-cases (post -> posts)
+    }
+)
+# Lists where every item must match (Zendesk label_names is an AND filter, like an exclusion
+# list): naming MORE items is narrower, so the old items must stay a subset of the new ones.
+_REQUIRE_ALL = frozenset({("zendesk", "label_names")})
+_GIT_KINDS = ("github", "gitlab", "bitbucket")
 
 
-def _items(value) -> set:
+def _scope_items(kind: str, key: str, value) -> frozenset:
+    """The set of names a connector of `kind` reads from list setting `key` (its own split,
+    case and aliases). Empty when the value names nothing (blank, ',' or ' ; ')."""
     if isinstance(value, (list, tuple, set)):
         parts = [str(v) for v in value]
+    elif (kind, key) == ("zendesk", "label_names"):  # zendesk._label_filter: ',' and ';' only
+        parts = str(value or "").replace(";", ",").split(",")
     else:
         parts = str(value or "").replace("\n", ",").replace(";", ",").split(",")
-    return {p.strip().lower() for p in parts if p.strip()}
+    names = [p.strip() for p in parts if p.strip()]
+    if (kind, key) == ("zendesk", "label_names"):
+        names = names[:10]  # the connector sends the first ten labels only
+    if key == "target_locales" or (kind, key) in _LIST_FOLD:
+        names = [n.lower() for n in names]
+    if (kind, key) == ("wordpress", "post_types"):
+        names = [n + "s" if n in ("post", "page") else n for n in names]
+    elif (kind, key) == ("shopify", "resource_types"):
+        names = [n.upper() for n in names]
+    elif (kind, key) == ("msgraph", "extensions"):  # msgraph.extensions(): format names expand
+        from app.services.connectors.msgraph import FORMATS
+
+        out: list[str] = []
+        for n in (x.lower().lstrip(".") for x in names):
+            if n not in FORMATS and n in set(FORMATS.values()):
+                out.extend(e for e, f in FORMATS.items() if f == n)
+            else:
+                out.append(n)
+        names = out
+    return frozenset(names)
 
 
-def _truthy(v) -> bool:
-    return str(v if v is not None else "").strip().lower() in ("1", "true", "yes", "on")
+# Keys whose blank value is the connector's narrow default, not "everything" (#1063): a blank
+# WordPress source_status reads published posts only, a blank Notion source_depth one level.
+_BLANK_MEANS = {"source_status": "publish", "source_depth": "1"}
+# Run 4 (#1232): per-kind keys whose blank value is a narrow connector default too (WordPress
+# reads posts only, Shopify products only, HubSpot site pages only).
+_BLANK_MEANS_KIND = {
+    ("wordpress", "post_types"): "posts",
+    ("shopify", "resource_types"): "PRODUCT",
+    ("hubspot", "content_types"): "site-pages",
+}
+# The fetch cap(s) a max_* value falls back to when the connector's to_int / fetch_cap can not
+# read it (blank, '9.5', 'nan', '1e1'); 50 unless listed. Airtable has two readers: the pull
+# (airtable_part2, 100) and the translate run (store_part3, 500); a change must be no wider
+# under either (#1463).
+_MAX_DEFAULTS = {"airtable": (100, 500), "confluence": (25,), "notion": (25,)}
 
 
-def _widens(key: str, new, old) -> bool:
+def _cap(value, default: int) -> int:
+    """A max_* value as base.fetch_cap / to_int read it (a falsy value is the default, as the
+    `int(cfg.get(...) or 50)` readers have it)."""
+    from app.services.connectors.base import to_int
+
+    return max(0, to_int(value, default)) if value else default
+
+
+def _depth(value) -> int:
+    """notion._source_depth: int() of the value or 1, anything unreadable is 1, at least 1."""
+    try:
+        return max(1, int(str(value or 1).strip()))
+    except ValueError:
+        return 1
+
+
+def _widens(key: str, new, old, kind: str = "") -> bool:
     """Would replacing the connection's current value `old` with `new` read MORE than before?
-    An empty old value means "everything" (nothing to widen); an empty new one after a set old
-    one means everything again (widening)."""
-    new_s = str(new if new is not None else "").strip()
-    old_s = str(old if old is not None else "").strip()
-    if key == "exclude_fields":  # excluding MORE is narrower
-        return not _items(old) <= _items(new)
-    if key in _LIST_KEYS:
-        if not old_s:
-            return False
-        return not new_s or not _items(new) <= _items(old)
-    if key.startswith("max_") or key == "source_depth":
-        if not old_s:
-            return False
-        try:
-            return not new_s or float(new_s) > float(old_s)
-        except ValueError:
-            return True
+    Each side is parsed the way the connector reads it (_scope_items, _cap, _depth,
+    base.flag_on_by_default). An empty old list means "everything" (nothing to widen); an empty
+    new one after a set old one means everything again (widening). Keys with a narrow blank
+    default (_BLANK_MEANS, #1063; _BLANK_MEANS_KIND and the max_* fetch caps, #1232) are the
+    exception: there a blank value is the connector's NARROW default, so both sides compare as
+    that. A `fields` allowlist set where there was none is widening: a blank one means the
+    connector's own automatic selection, which skips excluded and id-like fields an allowlist
+    would name. Git source_paths are exact and a blank stored list is not "everything" (a git
+    run refuses to start without one, #1220/#1462)."""
+    # #1541: readers expect text, not JSON containers. Never approve a different parser.
+    if (key == "exclude_fields" or key in _LIST_KEYS) and not isinstance(new, str):
+        return True
+    if key.startswith("max_"):
+        return any(_cap(new, d) > _cap(old, d) for d in _MAX_DEFAULTS.get(kind, (50,)))
+    if key == "source_depth":
+        return _depth(new) > _depth(old)
     if key == "include_subfolders":
-        return _truthy(new) and not _truthy(old)
-    # ids, views, statuses: a set value may not change to another one (or be cleared)
-    return bool(old_s) and new_s.lower() != old_s.lower()
+        from app.services.connectors.base import flag_on_by_default
+
+        return flag_on_by_default(new) and not flag_on_by_default(old)
+    if key == "source_paths" and kind in _GIT_KINDS:
+        from app.services.connectors.git_core import _split_list
+
+        new_p, old_p = set(_split_list(new)), set(_split_list(old))
+        return new_p != old_p and (not new_p or not new_p <= old_p)
+    if key == "exclude_fields" or key in _LIST_KEYS:
+        new_i, old_i = _scope_items(kind, key, new), _scope_items(kind, key, old)
+        blank = _BLANK_MEANS_KIND.get((kind, key))
+        if blank:
+            new_i = new_i or _scope_items(kind, key, blank)
+            old_i = old_i or _scope_items(kind, key, blank)
+        if key == "exclude_fields" or (kind, key) in _REQUIRE_ALL:  # naming MORE is narrower
+            return not old_i <= new_i
+        if not old_i:
+            return key == "fields" and bool(new_i)
+        return not new_i or not new_i <= old_i
+    blank = _BLANK_MEANS.get(key, "")
+    new_s = str(new if new is not None else "").strip() or blank
+    old_s = str(old if old is not None else "").strip() or blank
+    if key == "source_status":  # wordpress._source_status lower-cases
+        new_s, old_s = new_s.lower(), old_s.lower()
+    # ids, views: a set value may not change to another one (or be cleared); compared exactly
+    return bool(old_s) and new_s != old_s
 
 
 def _scope_refusal(kind: str, scope: dict, is_admin: bool, current: dict | None = None) -> str:
@@ -331,6 +420,14 @@ def _scope_refusal(kind: str, scope: dict, is_admin: bool, current: dict | None 
             return f"'{key}' is not a setting of a {kind} connection."
     if is_admin:
         return ""
+    # #1540: these child ids replace, rather than intersect, the category endpoint.
+    child = {"zendesk": "section_id", "freshdesk": "folder_id"}.get(kind)
+    if (
+        child in scope
+        and (current or {}).get("category_id")
+        and str(scope[child] or "").strip() != str((current or {}).get(child) or "").strip()
+    ):
+        return "Only an admin can change a section or folder under a configured category."
     allowed = set(NARROW_KEYS.get(kind, ())) | set(_ALWAYS_NARROW)
     bad = [k for k in scope if k not in allowed]
     if bad:
@@ -339,7 +436,7 @@ def _scope_refusal(kind: str, scope: dict, is_admin: bool, current: dict | None 
             "connection (it decides what the saved credential reads and writes). "
             f"A manager can narrow: {', '.join(sorted(allowed))}."
         )
-    wide = [k for k, v in scope.items() if _widens(k, v, (current or {}).get(k))]
+    wide = [k for k, v in scope.items() if _widens(k, v, (current or {}).get(k), kind)]
     if wide:
         return (
             f"Only an admin can widen {', '.join(sorted(map(str, wide)))} on a {kind} connection: "
@@ -420,12 +517,28 @@ def _sync_credential_from_lane(feeder_id: int, lane_id: int) -> None:
 # ---------------------------------------------------------------------------------------
 # bind / unbind
 # ---------------------------------------------------------------------------------------
-def _lane_for(session: Session, feeder_id: int, project_id: int) -> Connection | None:
-    for c in session.exec(select(Connection)).all():
+def _lane_for(session: Session, feeder: Connection, project_id: int) -> Connection | None:
+    """The binding project's own lane of `feeder`: the markers alone are not enough (a row in
+    another org could carry them), so the lane must also share the feeder's kind and org and
+    import into no project or this one (security, #1031)."""
+    for c in session.exec(select(Connection).where(Connection.kind == feeder.kind)).all():
         cfg = c.config or {}
-        if cfg.get("lane_of") == feeder_id and cfg.get("lane_project_id") == project_id:
-            return c
+        if cfg.get("lane_of") != feeder.id or cfg.get("lane_project_id") != project_id:
+            continue
+        if c.org_id != feeder.org_id or c.project_id not in (None, project_id):
+            continue
+        return c
     return None
+
+
+def _run_conn_mismatch(conn: Connection | None, row: ProjectAutomation, project) -> bool:
+    """A run connection that imports into another project, or (multi-org) belongs to another
+    org, is never used for this automation (security, #1031)."""
+    if conn is None:
+        return False
+    if conn.project_id is not None and conn.project_id != row.project_id:
+        return True
+    return access.multi_org_active() and conn.org_id != getattr(project, "org_id", None)
 
 
 def _shape_or_refuse(project_id, kind: str, *, session: Session | None = None) -> str | None:
@@ -550,7 +663,7 @@ def bind(
         run_conn_id = feeder.id
         lane_reused = False
         if use_lane:
-            lane = _lane_for(s, feeder.id, project.id)
+            lane = _lane_for(s, feeder, project.id)
             if lane is not None:
                 run_conn_id, lane_reused = lane.id, True
         feeder_cfg = dict(feeder.config or {})
@@ -591,6 +704,12 @@ def bind(
         except registry.ConnectorError as exc:
             raise AutomationError(str(exc), 400) from exc
         run_conn_id = lane.id
+        # the markers bypass the config writers, which drop them for every caller (#1031)
+        with conn_store.CONFIG_LOCK, Session(engine) as s:
+            row_lane = s.get(Connection, run_conn_id)
+            row_lane.config = {**(row_lane.config or {}), "lane_of": cid, "lane_project_id": pid}
+            s.add(row_lane)
+            s.commit()
         _sync_credential_to_lane(cid, run_conn_id, list(scope))
     apply_scope_after = bool(scope) and not (use_lane and not lane_reused)
 
@@ -819,6 +938,10 @@ def configure(
                     cap = float(run_cap_usd)
                 except (TypeError, ValueError):
                     raise AutomationError("run_cap_usd must be a number.", 400) from None
+                # #1185: round first, so a tiny value cannot pass the > 0 test and then be
+                # stored as 0.0 (which the runner reads as no cap at all).
+                if cap == cap and not isinstance(run_cap_usd, bool):
+                    cap = round(cap, 6)
                 if isinstance(run_cap_usd, bool) or not (0 < cap <= MAX_RUN_CAP_USD) or cap != cap:
                     raise AutomationError(
                         f"run_cap_usd must be more than 0 and at most {MAX_RUN_CAP_USD:g}, "
@@ -970,11 +1093,15 @@ def preflight(session: Session, row: ProjectAutomation, *, respect_pause: bool =
         return f"The project '{project.name}' is archived."
     if respect_pause and row.paused_at is not None:
         return "The automation is paused."
+    if _run_conn_mismatch(session.get(Connection, row.run_connection_id), row, project):
+        return "The connection belongs to another project or organization."
     if row.run_connection_id != row.connection_id:
         _sync_credential_to_lane(row.connection_id, row.run_connection_id, list(row.scope or {}))
     conn = session.get(Connection, row.run_connection_id, populate_existing=True)
     if conn is None:
         return "The connection no longer exists."
+    if _run_conn_mismatch(conn, row, project):
+        return "The connection belongs to another project or organization."
     if not registry.kind_enabled(conn.kind):
         return f"{conn.kind} connections are switched off on this install."
     if not access.org_active(getattr(project, "org_id", None)):
@@ -1018,9 +1145,14 @@ def run_now(
     actor: str = "",
     mode: str | None = None,
     trigger: str = "manual",
+    expected: dict | None = None,
 ) -> tuple[int, bool]:
     """Start a run for the project now. Returns (job_id, created); created False = a run was
-    already in flight and that job is handed back. Raises AutomationError."""
+    already in flight and that job is handed back. Raises AutomationError.
+
+    #1188: `expected` holds what an approved plan showed (`connection_id`, `run_cap_usd`).
+    Each key given is compared with the row read here, in the same session the run payload is
+    built from, so a rebind or cap change after the approval is refused (409), never run."""
     _require_enabled()
     with Session(engine) as s:
         project = _project(s, project_id)
@@ -1031,6 +1163,7 @@ def run_now(
             )
         if row.paused_at is not None and trigger != "manual":
             raise AutomationError("The automation is paused.", 409)
+        _check_expected(row, expected)
         why = preflight(s, row)
         if why:
             raise AutomationError(f"Run not started: {why}", 409)
@@ -1056,6 +1189,34 @@ def run_now(
         except Exception:
             log.exception("Audit log failed for automation run (job %s)", jid)
     return jid, created
+
+
+def _cap_value(v):
+    try:
+        return None if v in (None, "") else round(float(v), 6)
+    except (TypeError, ValueError):
+        return "invalid"
+
+
+def _check_expected(row, expected: dict | None) -> None:
+    if not expected:
+        return
+    if "connection_id" in expected and str(row.run_connection_id) != str(
+        expected.get("connection_id")
+    ):
+        raise AutomationError(
+            "Run not started: the project's connection changed since it was approved. "
+            "Review the project and approve the run again.",
+            409,
+        )
+    if "run_cap_usd" in expected and _cap_value(row.run_cap_usd) != _cap_value(
+        expected.get("run_cap_usd")
+    ):
+        raise AutomationError(
+            "Run not started: the project's per-run spend cap changed since it was approved. "
+            "Review the project and approve the run again.",
+            409,
+        )
 
 
 def _record_submit(
@@ -1537,7 +1698,7 @@ def sync_run_locales(project_id: int, *, actor: str = "") -> None:
         cfg = conn.config or {}
         # a language the connection already names keeps the connection's spelling (its wire
         # format: Akeneo fr_FR, Zendesk pt-br); the project's spelling only for a new one
-        active = in_connection_spelling(active, config_locales(cfg, default=""))
+        active = in_connection_spelling(active, config_locales(cfg, default="", org_id=conn.org_id))
         updates: dict = {"target_locales": ", ".join(active)}
         drop = ["language_set_id"] if cfg.get("language_set_id") else []
         keys = {_locale_key(l) for l in active}  # noqa: E741
@@ -1604,13 +1765,18 @@ def connection_language_plan(
     old_cfg, new_cfg = dict(old_cfg or {}), dict(new_cfg or {})
     if all(old_cfg.get(k) == new_cfg.get(k) for k in _LANGUAGE_KEYS):
         return None
-    old_l = config_locales(old_cfg, default="")
-    new_l = dedupe_locales(config_locales(new_cfg, default=""))
+    cid = ids.coerce_id(connection_id)
+    org_id = None
+    if cid is not None:
+        with Session(engine) as s:
+            row = s.get(Connection, cid)
+            org_id = getattr(row, "org_id", None)
+    old_l = config_locales(old_cfg, default="", org_id=org_id)
+    new_l = dedupe_locales(config_locales(new_cfg, default="", org_id=org_id))
     old_keys = {_locale_key(l) for l in old_l}  # noqa: E741
     new_keys = {_locale_key(l) for l in new_l}  # noqa: E741
     if old_keys == new_keys:
         return None
-    cid = ids.coerce_id(connection_id)
     if cid is None:
         return None
     with Session(engine) as s:
@@ -2017,6 +2183,41 @@ def _settle(
         log.exception("Could not settle project automation %s", aid)
 
 
+#: #1391: the pause reason when an automation's run was failed for losing its worker.
+WORKER_LOSS_PAUSE = (
+    "Paused automatically: its last run stopped the server's worker several times in a row "
+    "(the process was killed or crashed). Check the newest files in the source, then resume."
+)
+
+
+def on_worker_loss_failed(job_ids) -> None:
+    """#1391: the durable queue failed these jobs because their worker was lost
+    MAX_WORKER_LOSSES times in a row (jobqueue.recover). An automation's connector run that
+    ends that way counts as a failed run AND pauses the automation at once: the next slot would
+    submit a fresh job for the same unprocessed input and crash the shared process again.
+    Never raises."""
+    found: list[tuple[int, int, int]] = []
+    try:
+        with Session(engine) as s:
+            for jid in job_ids or []:
+                job = s.get(Job, jid)
+                if job is None or job.kind != "connector_translate":
+                    continue
+                aid = ids.coerce_id((job.payload or {}).get("automation_id"))
+                row = s.get(ProjectAutomation, aid) if aid is not None else None
+                if row is not None:
+                    found.append((row.id, row.project_id, jid))
+    except Exception:
+        log.exception("Could not look up automations for lost jobs %s", job_ids)
+        return
+    for aid, pid, jid in found:
+        _settle(aid, ok=False, message="The run's worker was lost repeatedly.", job_id=jid)
+        try:
+            pause(pid, reason=WORKER_LOSS_PAUSE, actor="system", automatic=True)
+        except Exception:
+            log.exception("Could not pause project automation %s after worker losses", aid)
+
+
 def _block_notices(s: Session, row: ProjectAutomation, result: dict) -> list[tuple[Project, dict]]:
     """The messages for a run that was blocked by other projects' claims: to the blocked project
     and to each owning project, ONCE per change of the block (owner set or pair counts), not on
@@ -2335,9 +2536,18 @@ def view(
 _COUNT_KEYS = ("created", "updated", "skipped", "held_back", "partial_held", "claim_conflicts")
 
 
-def history(session: Session, project_id: int, *, limit: int = 20, can_see_cost: bool = False):
+def history(
+    session: Session,
+    project_id: int,
+    *,
+    limit: int = 20,
+    can_see_cost: bool = False,
+    visible=None,
+):
     """Recent automation runs for the project, newest first (Job rows tagged with this
-    automation id). Cost figures only when `can_see_cost` (manager and up, ADR 0042)."""
+    automation id). Cost figures only when `can_see_cost` (manager and up, ADR 0042).
+    `visible(project_id) -> bool` limits which other projects a hand-over row names (None:
+    every project of the same org, the CLI operator)."""
     project = _project(session, project_id)
     row = get(session, project.id)
     if row is None:
@@ -2376,7 +2586,7 @@ def history(session: Session, project_id: int, *, limit: int = 20, can_see_cost:
         out.append(item)
         if len(out) >= limit:
             break
-    handovers = _handover_history(session, project.id, limit)
+    handovers = _handover_history(session, project, limit, visible=visible)
     if can_see_cost:
         for h in handovers:
             h["cost_usd"] = None
@@ -2385,19 +2595,25 @@ def history(session: Session, project_id: int, *, limit: int = 20, can_see_cost:
     return out[:limit]
 
 
-def _handover_history(session: Session, project_id: int, limit: int) -> list[dict]:
-    """Hand-overs this project took part in (as giver or receiver), as history rows."""
+def _handover_history(session: Session, project, limit: int, *, visible=None) -> list[dict]:
+    """Hand-overs this project took part in (as giver or receiver), as history rows.
+
+    #1134: the audit rows name projects by bare id, and SQLite reuses a deleted project's id,
+    so only rows written since this project was created count; the other project is named
+    only when it is in the same org and visible to the caller ("another project" otherwise,
+    with no id)."""
     from app.models import AuditLog
 
+    project_id = project.id
+    conds = [
+        AuditLog.action == "automation.claim_handed_over",
+        (AuditLog.target == f"project:{project_id}")
+        | AuditLog.detail.like(f"to_project:{project_id} %"),
+    ]
+    if getattr(project, "created_at", None) is not None:
+        conds.append(AuditLog.ts >= project.created_at)
     rows = session.exec(
-        select(AuditLog)
-        .where(
-            AuditLog.action == "automation.claim_handed_over",
-            (AuditLog.target == f"project:{project_id}")
-            | AuditLog.detail.like(f"to_project:{project_id} %"),
-        )
-        .order_by(AuditLog.id.desc())
-        .limit(limit)
+        select(AuditLog).where(*conds).order_by(AuditLog.id.desc()).limit(limit)
     ).all()
     out = []
     for a in rows:
@@ -2412,6 +2628,14 @@ def _handover_history(session: Session, project_id: int, limit: int) -> list[dic
         gave = a.target == f"project:{project_id}"
         other_id = to_id if gave else _target_id(a.target)
         other = session.get(Project, other_id) if other_id else None
+        if other is not None and (
+            other.org_id != project.org_id
+            or (visible is not None and not visible(other.id))
+            or (other.created_at and a.ts and other.created_at > a.ts)
+        ):
+            other = None
+        if other is None:
+            other_id = None
         stamp = a.ts.isoformat(timespec="seconds") + "Z" if a.ts else ""
         out.append(
             {
@@ -2423,10 +2647,11 @@ def _handover_history(session: Session, project_id: int, limit: int) -> list[dic
                 "started_at": stamp,
                 "finished_at": stamp,
                 "message": (
-                    f"Handed {pairs} pair(s) over to project {other.name if other else other_id}"
+                    f"Handed {pairs} pair(s) over to "
+                    + (f"project {other.name}" if other else "another project")
                     if gave
-                    else f"Took over {pairs} pair(s) from project "
-                    f"{other.name if other else other_id}"
+                    else f"Took over {pairs} pair(s) from "
+                    + (f"project {other.name}" if other else "another project")
                 )[:300],
                 "failed_items": 0,
                 "spend_cap_hit": False,

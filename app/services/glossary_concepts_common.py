@@ -357,6 +357,27 @@ def _pick_target_term(
     return None
 
 
+def _target_picker(concept_terms: list[GlossaryTerm], target_locale: str, source_locale=None):
+    """#1380: ``f(exclude_id)`` == ``_pick_target_term(concept_terms, target_locale,
+    exclude_id=exclude_id, source_locale=source_locale)`` for a loop over a concept's source
+    terms, in O(terms) for the whole loop instead of O(terms) per source term. Dropping a term
+    that is NOT the pick never changes the pick (the order is total and status-ranked), so the
+    unexcluded pick serves every source term except the pick itself, which is computed once."""
+    first = _pick_target_term(concept_terms, target_locale, source_locale=source_locale)
+    other: dict = {}
+
+    def pick(exclude_id: int | None):
+        if first is None or exclude_id is None or first.id != exclude_id:
+            return first
+        if exclude_id not in other:
+            other[exclude_id] = _pick_target_term(
+                concept_terms, target_locale, exclude_id=exclude_id, source_locale=source_locale
+            )
+        return other[exclude_id]
+
+    return pick
+
+
 def _derive_meta(concept: GlossaryConcept, src_term: GlossaryTerm) -> dict | None:
     """Reproduce the five-key legacy ``entry.meta`` from the concept + source term
     (§4.4). Only non-blank keys are emitted (mirrors clean_meta), so a concept/term with
@@ -921,13 +942,14 @@ def _group_base_id(session: Session, glossary_id: int, concept: GlossaryConcept)
     hg = concept.homonym_group or ""
     if not hg:
         return concept.id
-    ids = session.exec(
-        select(GlossaryConcept.id).where(
+    # #1379: one MIN() in the database, not every member id loaded per call.
+    base = session.exec(
+        select(func.min(GlossaryConcept.id)).where(
             GlossaryConcept.glossary_id == glossary_id,
             GlossaryConcept.homonym_group == hg,
         )
-    ).all()
-    return min(ids) if ids else concept.id
+    ).first()
+    return base if base is not None else concept.id
 
 
 def _touch_draft(session: Session, glossary_id: int) -> None:

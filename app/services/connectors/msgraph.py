@@ -62,6 +62,7 @@ from app.services.connectors.base import (
     FieldSpec,
     PulledItem,
     fetch_cap,
+    flag_on_by_default,
     harvest_context_field,
     to_int,
 )
@@ -519,8 +520,7 @@ class MsGraphConnector(GraphDriveMixin, Connector, ConnectorPlugin):
         return max(1, min(mb, 200)) * 1024 * 1024
 
     def _recursive(self) -> bool:
-        raw = str(self.config.get("include_subfolders") or "1").strip().lower()
-        return raw not in ("0", "false", "no", "off")
+        return flag_on_by_default(self.config.get("include_subfolders"))
 
     def _protect(self) -> bool:
         raw = str(self.config.get("protect_edited_copies") or "1").strip().lower()

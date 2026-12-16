@@ -63,6 +63,13 @@ MAX_PARTS = 500  # MIME parts (every node, containers included)
 MAX_DEPTH = 16  # multipart nesting
 MAX_HEADER_BLOCK = 1024 * 1024  # bytes in one header block
 MAX_LINE = 998  # RFC 5322 section 2.1.1 (excluding CRLF)
+# #1200: the stdlib parses a structured MIME field (Content-Type and friends) in pure Python at
+# tens of microseconds per character on every read, so each one is bounded on its own and
+# across the message, and parsed once.
+MAX_MIME_FIELD = 4096  # bytes in one Content-Type / -Disposition / -Transfer-Encoding field
+MAX_MIME_FIELDS_TOTAL = 32 * 1024  # bytes in those fields across the whole message
+_MIME_FIELDS = ("content-type", "content-disposition", "content-transfer-encoding")
+MAX_SUBJECT_DECODE = 8192  # #1257: decode_header is quadratic on unclosed encoded words
 
 _REFUSED_TYPES = {
     "multipart/signed": "signed",
@@ -140,8 +147,21 @@ def _parse_part(data: bytes, start: int, end: int, depth: int, count: list) -> _
     hdr_end, body_start = _header_end(data, start, end)
     if hdr_end - start > MAX_HEADER_BLOCK:
         raise EmailLimitError("This email has a header block over 1 MB; refused.")
+    block = data[start:hdr_end]
+    for name, raw in _fields(block):
+        if name in _MIME_FIELDS:
+            count[1] += len(raw)
+            if len(raw) > MAX_MIME_FIELD or count[1] > MAX_MIME_FIELDS_TOTAL:
+                raise EmailLimitError(
+                    "This email has a Content-Type, Content-Disposition or "
+                    "Content-Transfer-Encoding header that is far too long; refused."
+                )
     try:
-        headers = BytesHeaderParser(policy=policy.default).parsebytes(data[start:hdr_end])
+        headers = BytesHeaderParser(policy=policy.default).parsebytes(block)
+        for name in _MIME_FIELDS:  # parse once: a stored header object is not re-parsed
+            value = headers.get(name)
+            if value is not None:
+                headers.replace_header(name, value)
         ctype = headers.get_content_type()
     except Exception as exc:  # malformed header block
         raise EmailRefusedError("This email's MIME headers could not be read.") from exc
@@ -294,10 +314,12 @@ def _fields(block: bytes) -> list[list]:
     out: list[list] = []
     for line in block.splitlines(keepends=True):
         if line[:1] in (b" ", b"\t") and out:
-            out[-1][1] += line
+            out[-1][1].append(line)  # #1084: joined once below; bytes += was quadratic
         else:
             name = line.split(b":", 1)[0].strip().lower().decode("latin-1")
-            out.append([name, line])
+            out.append([name, [line]])
+    for entry in out:
+        entry[1] = b"".join(entry[1])
     return out
 
 
@@ -315,6 +337,8 @@ def _subject_slot(data: bytes, top: _Part) -> _Slot | None:
             try:
                 text = value.decode("utf-8") if eight else value.decode("ascii")
                 if "=?" in text:
+                    if len(text) > MAX_SUBJECT_DECODE:  # #1257: left out, like an unreadable one
+                        return None
                     text = str(make_header(decode_header(text)))
             except (UnicodeDecodeError, LookupError, ValueError, binascii.Error):
                 return None
@@ -516,7 +540,7 @@ def _walk(data: bytes) -> tuple[_Part, list[_Slot], str]:
             "This file is not an email message (.eml): it must start with header lines "
             "such as From: and Subject:."
         )
-    top = _parse_part(data, 0, len(data), 0, [0])
+    top = _parse_part(data, 0, len(data), 0, [0, 0])
     eol = "\r\n" if b"\r\n" in data[: top.body_start] else "\n"
     slots: list[_Slot] = []
     subj = _subject_slot(data, top)
@@ -693,7 +717,9 @@ class EmailFilter(Filter):
         delims = _delimiters(top)
         if lang:
             for p in parts.values():
-                if p.headers.get("content-language") is not None:
+                # #1360: a name check only; get() would run the pure-Python header
+                # parser on a value import never bounded (quadratic on encoded words).
+                if "content-language" in p.headers:
                     header_edits.setdefault(p.start, {})["lang"] = lang
         base = 0
         for slot in slots:

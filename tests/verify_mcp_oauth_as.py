@@ -35,7 +35,7 @@ import os
 import re
 import secrets
 import sys
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(_ROOT)
@@ -119,6 +119,15 @@ def qs(url):
     return {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
 
 
+def consent_approve(tc, data):
+    """POST an Allow the way the consent page does: with the page's `shown` stamp (#1495)."""
+    page = tc.get("/oauth/consent?r=" + quote(str(data["r"]), safe=""))
+    m = re.search(r'name="shown" value="([^"]+)"', page.text)
+    return tc.post(
+        "/oauth/consent", data={**data, "shown": m.group(1) if m else ""}, follow_redirects=False
+    )
+
+
 def rs_basic(secret):
     return "Basic " + base64.b64encode(f"loc-os-mcp-server:{secret}".encode()).decode()
 
@@ -126,6 +135,9 @@ def rs_basic(secret):
 def main() -> None:
     init_db()
     tc = TestClient(app)
+    # #1495: the consent dwell gate is covered by verify_sec_locos5_mcp; here an Allow follows
+    # its page at once
+    mcp_as.CONSENT_MIN_DWELL = 0.0
     meta = Meta()
     mcp_as.set_test_transport(httpx.MockTransport(meta.handle))
     egress.set_test_resolver(lambda host: ["93.184.216.34"])
@@ -221,18 +233,25 @@ def main() -> None:
         follow_redirects=False,
     )
     assert r.status_code == 400 and "location" not in r.headers
-    r = tc.get(authorize_url(challenge=""), follow_redirects=False)
-    loc = r.headers.get("location", "")
-    assert r.status_code == 303 and loc.startswith(REDIRECT), (r.status_code, loc)
-    assert qs(loc)["error"] == "invalid_request" and qs(loc)["iss"] == ISSUER
-    assert qs(loc)["state"] == "st-1"
-    r = tc.get(
-        authorize_url(challenge=challenge, resource="https://other.example/mcp"),
-        follow_redirects=False,
+    # Run 2 open redirect: anyone can register a client, so a bad request from a SIGNED-OUT
+    # visitor is shown here, never redirected to the client's URI.
+    bad_requests = (
+        (authorize_url(challenge=""), "invalid_request"),
+        (
+            authorize_url(challenge=challenge, resource="https://other.example/mcp"),
+            "invalid_target",
+        ),
+        (authorize_url(challenge=challenge, scope="api admin"), "invalid_scope"),
     )
-    assert qs(r.headers["location"])["error"] == "invalid_target"
-    r = tc.get(authorize_url(challenge=challenge, scope="api admin"), follow_redirects=False)
-    assert qs(r.headers["location"])["error"] == "invalid_scope"
+    for url, _err in bad_requests:
+        r = tc.get(url, follow_redirects=False)
+        assert r.status_code == 400 and "location" not in r.headers, (r.status_code, r.headers)
+    # #1128: the anonymous error page carries no request text (an unknown scope used to be
+    # echoed in full, a spoofed sentence on the install's own page)
+    spoof = "YOUR·ACCOUNT·IS·SUSPENDED" + "x" * 4000
+    r = tc.get(authorize_url(challenge=challenge, scope="api " + spoof), follow_redirects=False)
+    assert r.status_code == 400 and "location" not in r.headers, r.status_code
+    assert "SUSPENDED" not in r.text and "xxxxxxxx" not in r.text, r.text[:400]
     # signed out: through sign-in, the signed request survives in `next`
     r = tc.get(authorize_url(challenge=challenge, scope="api docs"), follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"].startswith("/auth/login?next="), r.headers
@@ -245,6 +264,23 @@ def main() -> None:
         follow_redirects=False,
     )
     assert r.status_code == 303 and r.headers["location"] == nxt, r.headers
+    # signed in, client not explicitly trusted (blank CIMD trust list, #1176): still shown
+    # here, never redirected to the client's own landing page
+    for url, _err in bad_requests:
+        r = tc.get(url, follow_redirects=False)
+        assert r.status_code == 400 and "location" not in r.headers, (r.status_code, r.headers)
+    # signed in, client host on the trust list: the bad requests go back to the client as
+    # RFC 6749 error redirects
+    settings.set_many({"mcp_oauth_cimd_hosts": "client.example"})
+    try:
+        for url, err in bad_requests:
+            r = tc.get(url, follow_redirects=False)
+            loc = r.headers.get("location", "")
+            assert r.status_code == 303 and loc.startswith(REDIRECT), (r.status_code, loc)
+            assert qs(loc)["error"] == err and qs(loc)["iss"] == ISSUER
+            assert qs(loc)["state"] == "st-1"
+    finally:
+        settings.set_many({"mcp_oauth_cimd_hosts": ""})
     csrf_for(tc)
     page = tc.get(nxt)
     assert page.status_code == 200, page.status_code
@@ -253,18 +289,14 @@ def main() -> None:
     assert 'id="oauth-consent-localhost"' not in page.text
     blob = qs(nxt)["r"]
     # a tampered request blob is refused
-    r = tc.post(
-        "/oauth/consent",
-        data={"r": blob[:-3] + "AAA", "decision": "approve"},
-        follow_redirects=False,
-    )
+    r = consent_approve(tc, {"r": blob[:-3] + "AAA", "decision": "approve"})
     assert r.status_code == 400, r.status_code
     # deny
     r = tc.post("/oauth/consent", data={"r": blob, "decision": "deny"}, follow_redirects=False)
     assert qs(r.headers["location"])["error"] == "access_denied"
     assert qs(r.headers["location"])["iss"] == ISSUER
     # approve, narrowing to api only although docs was requested
-    r = tc.post("/oauth/consent", data={"r": blob, "decision": "approve"}, follow_redirects=False)
+    r = consent_approve(tc, {"r": blob, "decision": "approve"})
     assert r.status_code == 303 and r.headers["location"].startswith(REDIRECT + "?"), r.headers
     cb = qs(r.headers["location"])
     assert cb["iss"] == ISSUER and cb["state"] == "st-1" and cb["code"]
@@ -275,11 +307,7 @@ def main() -> None:
     target = r.headers["location"]
     assert target.startswith("/oauth/consent?r=")
     blob = qs(target)["r"]
-    r = tc.post(
-        "/oauth/consent",
-        data={"r": blob, "decision": "approve", "scope": ["docs"]},
-        follow_redirects=False,
-    )
+    r = consent_approve(tc, {"r": blob, "decision": "approve", "scope": ["docs"]})
     code = qs(r.headers["location"])["code"]
     # loopback redirect: warning shown; any port matches a registered loopback URI
     _v2, c2 = pkce()
@@ -350,7 +378,24 @@ def main() -> None:
     assert grants[0]["scopes"] == "api docs" and "hash" not in json.dumps(grants)
     assert tc.get("/api/mcp-oauth/grants", headers={"X-Loc-Token": access}).status_code == 401
     r = tc.post("/api/apikeys/issue", headers={"X-Loc-Token": api_tok}, json={"scopes": "docs"})
-    assert r.status_code == 403 and "MCP OAuth" in r.json()["error"], r.text
+    # #839: refused by the admin role gate first now; the #753 MCP OAuth refusal stays behind it.
+    assert r.status_code == 403, r.text
+    # #839: the grant an ADMIN approved holds no administration: the admin-role /api routes
+    # behind the docs scope refuse it, and the account behind it keeps its admin role.
+    hdr = {"X-Loc-Token": api_tok}
+    for method, path in (
+        ("post", f"/api/users/{other.id}/disable"),
+        ("post", f"/api/users/{other.id}/unlock"),
+        ("get", "/api/users"),
+        # #889 retest: the manage_admin_ops doors and the audit export refuse it too.
+        ("post", "/api/budgets"),
+        ("post", "/api/lqa/rulebook"),
+        ("get", "/api/audit/export"),
+    ):
+        r = getattr(tc, method)(path, headers=hdr, **({"json": {}} if method == "post" else {}))
+        assert r.status_code == 403, (path, r.status_code, r.text[:200])
+    assert security.get_by_email(other.email).active, "the linguist was not disabled"
+    assert security.get_by_email(admin.email).role == "admin", "the account keeps its role"
     # audience binding: a different configured resource invalidates every token at once
     settings.set_many({"mcp_oauth_resource": "https://mcp2.example.com/mcp"})
     settings.invalidate_cache()
@@ -369,7 +414,7 @@ def main() -> None:
     settings.invalidate_cache()
     print(
         "  (6) exchange only for the resource server; lso_ works on /api, lsm_ does not; "
-        "audience follows mcp_oauth_resource; no key minting"
+        "audience follows mcp_oauth_resource; no key minting; no admin role (#839)"
     )
 
     # ---- (7) refresh ----------------------------------------------------------------------
@@ -411,11 +456,9 @@ def main() -> None:
             "location"
         ]
         b = qs(loc)["r"]
-        loc = tc.post(
-            "/oauth/consent",
-            data={"r": b, "decision": "approve", "scope": ["docs"]},
-            follow_redirects=False,
-        ).headers["location"]
+        loc = consent_approve(tc, {"r": b, "decision": "approve", "scope": ["docs"]}).headers[
+            "location"
+        ]
         t = token({**base, "code": qs(loc)["code"], "code_verifier": v}).json()
         a = token(
             {**ex, "subject_token": t["access_token"]},
@@ -453,9 +496,7 @@ def main() -> None:
     # a reused authorization code revokes the grant it minted
     v, c = pkce()
     loc = tc.get(authorize_url(challenge=c), follow_redirects=False).headers["location"]
-    loc = tc.post(
-        "/oauth/consent", data={"r": qs(loc)["r"], "decision": "approve"}, follow_redirects=False
-    ).headers["location"]
+    loc = consent_approve(tc, {"r": qs(loc)["r"], "decision": "approve"}).headers["location"]
     cd = qs(loc)["code"]
     t = token({**base, "code": cd, "code_verifier": v}).json()
     assert token({**base, "code": cd, "code_verifier": v}).status_code == 400
@@ -505,7 +546,8 @@ def main() -> None:
     settings.set_many({"mcp_oauth_cimd_hosts": "claude.ai, *.trusted.example"})
     settings.invalidate_cache()
     r = tc.get(authorize_url(challenge=c), follow_redirects=False)
-    assert r.status_code == 400 and "client.example" in r.text
+    # the requester-chosen hostname is never echoed onto the install's page (run 2 spoofing)
+    assert r.status_code == 400 and "that host" in r.text and "client.example" not in r.text
     settings.set_many({"mcp_oauth_cimd_hosts": "*.example, client.example"})
     settings.invalidate_cache()
     assert tc.get(authorize_url(challenge=c), follow_redirects=False).status_code == 303
@@ -597,9 +639,7 @@ def _gate_checks(tc) -> None:
     _v, c = pkce()
     loc = tc.get(authorize_url(challenge=c), follow_redirects=False).headers["location"]
     assert loc.startswith("/oauth/consent?r="), loc
-    r = tc.post(
-        "/oauth/consent", data={"r": qs(loc)["r"], "decision": "approve"}, follow_redirects=False
-    )
+    r = consent_approve(tc, {"r": qs(loc)["r"], "decision": "approve"})
     assert r.status_code == 403 and "location" not in r.headers, r.status_code
     assert mcp_as.list_grants(viewer.id, include_revoked=True) == []
     # redirect URIs: printable ASCII host[:port] only
@@ -723,10 +763,8 @@ def _rs_checks(rs_secret, tc) -> None:
     csrf_for(tc)
     v, c = pkce()
     loc = tc.get(authorize_url(challenge=c), follow_redirects=False).headers["location"]
-    loc = tc.post(
-        "/oauth/consent",
-        data={"r": qs(loc)["r"], "decision": "approve", "scope": ["docs"]},
-        follow_redirects=False,
+    loc = consent_approve(
+        tc, {"r": qs(loc)["r"], "decision": "approve", "scope": ["docs"]}
     ).headers["location"]
     t = tc.post(
         "/oauth/token",
@@ -768,11 +806,19 @@ def _rs_checks(rs_secret, tc) -> None:
     # tools/list and friends need only a valid token
     lst = {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
     assert rs.post("/mcp", json=lst, headers={"Authorization": f"Bearer {at}"}).status_code == 200
-    # static per-user keys pass through unchanged (Bearer or X-Loc-Token)
-    rs.post("/mcp", json=lst, headers={"Authorization": "Bearer lsu_" + "a" * 20})
-    assert seen[-1][0]["authorization"] == "Bearer lsu_" + "a" * 20
-    rs.post("/mcp", json=lst, headers={"X-Loc-Token": "lsu_" + "b" * 20})
-    assert seen[-1][0]["x-loc-token"] == "lsu_" + "b" * 20
+    # static per-user keys pass through unchanged (Bearer or X-Loc-Token), but only a key the
+    # app accepts: a made-up lsu_ string is a 401 before the SDK or its admission budget (run 2)
+    owner = security.get_by_email("ada-admin@example.test")
+    _row, real_lsu = apikeys.create_key(owner.id, "rs-static", scopes="api docs")
+    n = len(seen)
+    for hdr in ({"Authorization": "Bearer lsu_" + "a" * 20}, {"X-Loc-Token": "lsu_" + "b" * 20}):
+        r = rs.post("/mcp", json=lst, headers=hdr)
+        assert r.status_code == 401 and 'error="invalid_token"' in r.headers["www-authenticate"]
+    assert len(seen) == n, "a made-up lsu_ key reached the MCP server"
+    rs.post("/mcp", json=lst, headers={"Authorization": f"Bearer {real_lsu}"})
+    assert seen[-1][0]["authorization"] == f"Bearer {real_lsu}"
+    rs.post("/mcp", json=lst, headers={"X-Loc-Token": real_lsu})
+    assert seen[-1][0]["x-loc-token"] == real_lsu
     # an /api token smuggled through the alias header is still exchanged (and refused)
     r = rs.post("/mcp", json=lst, headers={"X-Loc-Token": "lso_" + "c" * 43})
     assert r.status_code == 401

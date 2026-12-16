@@ -90,20 +90,15 @@ def test_identity_routes_refuse_nonscalar(raw):
         after = {k: settings.get(k) for k in body if k != "confirm"}
         assert before == after, (path, before, after)
         assert "None" not in str(after.values()), after
-    # scalars still save
+    # scalars still save (security run 4, #1236: the relay keys are host-only now, so the
+    # scalar path runs on smtp_from, the one SMTP key still writable over /api)
     r = c.post(
         "/api/admin/smtp",
-        json={
-            "smtp_host": "mail.example.test",
-            "smtp_port": 2525,
-            "smtp_tls": True,
-            "confirm": True,
-        },
+        json={"smtp_from": "tms@example.test", "confirm": True},
         headers=_h(raw),
     )
     assert r.status_code == 200, (r.status_code, r.text)
-    assert settings.get("smtp_host") == "mail.example.test"
-    assert str(settings.get("smtp_port")) == "2525"
+    assert settings.get("smtp_from") == "tms@example.test"
     print("  (2) identity routes refuse null/list/object with 400; scalars unchanged path")
 
 
@@ -161,14 +156,15 @@ def test_accepted_request_row_never_sampled(raw, ca):
         mock.patch("app.main.audit.allow_refusal_record", lambda: False),
     ):
         r = c.post(
-            "/api/admin/smtp",
-            json={"smtp_host": "accepted.example.test", "confirm": True},
+            "/api/admin/config",
+            # The SMTP relay is host-only over /api since 1.4; any accepted admin write will do.
+            json={"settings": {"default_source_locale": "en-GB"}, "confirm": True},
             headers=_h(raw),
         )
     assert r.status_code == 200, (r.status_code, r.text)
     with Session(engine) as s:
         rows = s.exec(
-            select(AuditLog).where(AuditLog.id > mark, AuditLog.action == "POST /api/admin/smtp")
+            select(AuditLog).where(AuditLog.id > mark, AuditLog.action == "POST /api/admin/config")
         ).all()
     assert len(rows) == 1, "an accepted mutation lost its audit row to the refusal sampler"
     assert rows[0].actor == f"unauthenticated {PROBE_IP}", rows[0].actor

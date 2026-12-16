@@ -59,6 +59,10 @@ NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 #: secret this session was shown. Another session's set-up replaces the secret, and this
 #: session can then neither see nor confirm it.
 SETUP_FLOW_KEY = "mfa_sf"
+#: The session key naming the door a session signed in through when the door, not the
+#: account's provisioning source, brings it under mfa_required (#1061: "ldap"). The
+#: sign-in wall in app/main.py reads it so the per-request check matches the sign-in one.
+DOOR_KEY = "mfa_door"
 
 
 def _sanitize_next(value) -> str:
@@ -108,7 +112,7 @@ def _read_pending(request: Request):
         or not user.active
         or int(user.session_epoch or 0) != epoch
         or mode not in _MODES
-        or not mfa.applies_to(user)
+        or not mfa.applies_to(user, via)
         or not access.user_org_active(user)
     ):
         request.session.pop(PENDING_KEY, None)
@@ -143,6 +147,17 @@ def _set_flow(request: Request, pending: dict, tag: str) -> None:
     pending["flow"] = tag
 
 
+def session_admission(request: Request, user):
+    """#1612: shared wall/body-cap admission for a valid session identity."""
+    if request.session.get(VERIFIED_KEY) != 1 and mfa.required_for(
+        user, via=request.session.get(DOOR_KEY)
+    ):
+        return "mfa"
+    if request.session.get("pwc"):
+        return "password"
+    return None
+
+
 def end_unverified_session(request: Request, user, path: str):
     """Gate round 1, LOW-3 (called by the sign-in wall in app/main.py): `mfa_required` now
     applies to a signed-in user whose session never proved a second factor (the policy was
@@ -155,6 +170,7 @@ def end_unverified_session(request: Request, user, path: str):
         detail="two-step sign-in is now required for this account; sign in again",
         ip=_ip(request),
     )
+    security.bump_session_epoch(user.id)
     request.session.clear()
     if request.headers.get("x-csrf-token"):
         return JSONResponse({"error": "mfa_required"}, status_code=401, headers=NO_STORE)
@@ -183,10 +199,10 @@ def finish_password_step(request: Request, user, nxt: str, *, via: str, login_ke
     `mfa_required` but not set up -> the pending state and the set-up page (still not signed
     in). Otherwise -> signed in exactly as before."""
     mode = None
-    if mfa.applies_to(user):
+    if mfa.applies_to(user, via):
         if mfa.is_enrolled(user.id):
             mode = "verify"
-        elif mfa.required_for(user):
+        elif mfa.required_for(user, via=via):
             mode = "enroll"
     if mode is None:
         if login_key:
@@ -220,6 +236,8 @@ def complete_sign_in(request: Request, user, nxt: str, *, via: str, factor: str 
     security.login(request, user)
     if factor:
         request.session[VERIFIED_KEY] = 1
+    if via == "ldap":
+        request.session[DOOR_KEY] = via
     ip = _ip(request)
     detail = f"mfa={factor}" if factor else ""
     if via == "ldap":
@@ -366,7 +384,7 @@ def mfa_verify_page(request: Request):
     if pending is None:
         return _to_login(reason)
     if not mfa.is_enrolled(user.id):
-        if mfa.required_for(user):
+        if mfa.required_for(user, via=pending["via"]):
             _set_mode(request, "enroll")
             return RedirectResponse("/auth/mfa/enroll", status_code=303)
         # Turned off in another session while this one waited: the password was the
@@ -475,7 +493,7 @@ def mfa_enroll_page(request: Request):
     if mfa.is_enrolled(user.id):
         _set_mode(request, "verify")
         return RedirectResponse("/auth/mfa", status_code=303)
-    if not mfa.required_for(user):
+    if not mfa.required_for(user, via=pending["via"]):
         # The requirement was lifted while this step waited: the password was enough.
         dest = complete_sign_in(request, user, pending["next"], via=pending["via"])
         return login_throttle.remember_device(

@@ -78,7 +78,7 @@ _DENSE_RANGES = (
 # the segmenter's own placeholder grammar ({..}, %{..}, printf, markup tags, URLs).
 _PROTECTED_RE = re.compile(
     r"⟦[^⟧\s]{1,40}⟧|«[^»\s]{1,64}»|%\{[A-Za-z_][A-Za-z0-9_]*\}"
-    r"|%(?:\d+\$)?[0-9.\-]*[a-zA-Z@]|</?[a-zA-Z][^>]*>|https?://\S+"
+    r"|%(?:\d+\$)?[0-9.\-]*[a-zA-Z@]|</?[a-zA-Z][^<>]*>|https?://\S+"
 )
 
 # Boundary levels, coarsest first. Each match is the SEPARATOR between two pieces (it may
@@ -272,15 +272,30 @@ def _protected(text: str, protect=()) -> list[tuple[int, int]]:
     return spans
 
 
-def _inside(a: int, b: int, spans) -> bool:
+def _covered(text: str, spans) -> list[int]:
+    """covered[p] > 0 when some span has s < p < e. Built once per text, so testing every
+    cut costs O(1) and not O(spans) (#890)."""
+    delta = [0] * (len(text) + 2)
+    for s, e in spans:
+        if e - s > 1:
+            delta[s + 1] += 1
+            delta[e] -= 1
+    run, out = 0, []
+    for d in delta:
+        run += d
+        out.append(run)
+    return out
+
+
+def _inside(a: int, b: int, covered) -> bool:
     """Does the cut (left piece ends at `a`, right piece starts at `b`) fall inside a
     protected span? A separator inside one (a space in an ICU `{count, plural, ...}`) would
     hand the engine half a token."""
-    return any(s < a < e or s < b < e for s, e in spans)
+    return covered[a] > 0 or covered[b] > 0
 
 
 def _cuts(text: str, rx, protect=()) -> list[tuple[int, int]]:
-    spans = _protected(text, protect)
+    spans = _covered(text, _protected(text, protect))
     out = []
     for m in rx.finditer(text):
         g = next((n for n in ("sep", "nl", "cjk") if m.groupdict().get(n) is not None), None)

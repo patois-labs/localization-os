@@ -14,6 +14,9 @@ from app.services.providers_common import (
     _LEADING_THINK_OPEN_RE,
     _SOURCE_THINK_RE,
     _ZERO_WIDTH,
+    ENGINE_LIST_MAX_BYTES,
+    ENGINE_LIST_MAX_TOKENS,
+    ENGINE_PROBE_TOTAL_S,
     LOCAL_TEST_READ_TIMEOUT_S,
     DeadEngineError,
     GenerationRunaway,
@@ -148,6 +151,9 @@ def local_complete(base_url, api_key, model, prompt, system=None, *, transport=N
         read_timeout=LOCAL_TEST_READ_TIMEOUT_S,
         max_retries=0,
         transport=transport,
+        total_s=ENGINE_PROBE_TOTAL_S,
+        max_bytes=ENGINE_LIST_MAX_BYTES,
+        max_tokens=ENGINE_LIST_MAX_TOKENS,
     )
     if adapter is not None:
         # This family burns all output into reasoning_content on the chat endpoint

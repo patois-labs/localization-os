@@ -211,6 +211,76 @@ def _line_width(font, line: str) -> int:
     return bbox[2] - bbox[0]
 
 
+def _fit_prefix(font, s: str, max_w: int, guess: int = 1) -> int:
+    """The longest prefix length of `s` that fits max_w (at least 1). Gallops from `guess`
+    (the previous line's length) and then bisects, so a long word costs a few measures per
+    line, not a re-measure of the whole word per character (#885)."""
+    n = len(s)
+    lo = hi = max(1, min(guess, n))
+    step = 1
+    if _line_width(font, s[:lo]) <= max_w:
+        while True:  # s[:lo] fits: gallop up
+            if lo >= n:
+                return n
+            hi = min(lo + step, n)
+            if _line_width(font, s[:hi]) > max_w:
+                break
+            lo, step = hi, step * 2
+    else:
+        while True:  # s[:hi] does not fit: gallop down
+            if hi == 1:
+                return 1
+            lo = max(1, hi - step)
+            if _line_width(font, s[:lo]) <= max_w:
+                break
+            hi, step = lo, step * 2
+    while hi - lo > 1:  # s[:lo] fits, s[:hi] does not
+        mid = (lo + hi) // 2
+        if _line_width(font, s[:mid]) <= max_w:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _fit_words(font, cur: str, words: list[str], j: int, max_w: int, guess: int = 1) -> int:
+    """How many of words[j:] fit after `cur` on one line (0 when the next one does not):
+    the largest k with cur + " " + words[j:j+k] within max_w. Searches outward from
+    `guess` (an estimate) by galloping and bisecting, so a line costs a few measures, not
+    one per word (#1122)."""
+    n = len(words) - j
+    if n <= 0:
+        return 0
+
+    def fits(k: int) -> bool:
+        return _line_width(font, cur + " " + " ".join(words[j : j + k])) <= max_w
+
+    k = min(max(guess, 1), n)
+    if fits(k):
+        lo, step = k, 1
+        while True:  # words[j:j+lo] fit: gallop up
+            if lo >= n:
+                return n
+            hi = min(lo + step, n)
+            if not fits(hi):
+                break
+            lo, step = hi, step * 2
+    else:
+        hi, step = k, 1
+        while True:  # words[j:j+hi] do not fit: gallop down (0 words always "fit")
+            lo = max(0, hi - step)
+            if lo == 0 or fits(lo):
+                break
+            hi, step = lo, step * 2
+    while hi - lo > 1:  # lo fit, hi does not
+        mid = (lo + hi) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 def _wrap(text: str, font, max_w: int) -> list[str] | None:
     """Wrap text to max_w using getbbox measuring (never per-char sums —
     kerning). Word-wrap for space-delimited scripts, char-wrap for CJK; an
@@ -221,37 +291,59 @@ def _wrap(text: str, font, max_w: int) -> list[str] | None:
         return [""]
     cjk = _is_cjk(text)
     lines: list[str] = []
+    # #1122: each line is the longest run that fits, found by galloping and bisecting over
+    # the run's length (a longer run is never narrower), not by re-measuring the whole line
+    # after every word or character: that was quadratic per line, times the size search.
+    # The lines are the ones the greedy one-at-a-time loop made.
     if cjk:
-        cur = ""
-        for ch in text:
-            cand = cur + ch
-            if cur and _line_width(font, cand) > max_w:
-                lines.append(cur)
-                cur = ch
-            else:
-                cur = cand
-        if cur:
-            lines.append(cur)
+        pos, guess = 0, 1
+        while pos < len(text):
+            cut = guess = _fit_prefix(font, text[pos:], max_w, guess)
+            lines.append(text[pos : pos + cut])
+            pos += cut
     else:
-        cur = ""
-        for word in text.split(" "):
-            cand = (cur + " " + word) if cur else word
-            if cur and _line_width(font, cand) > max_w:
+        words = text.split(" ")
+        # Advance widths (cheap, no kerning across words) only aim the search; every
+        # line is still decided by getbbox measures.
+        adv: dict[str, float] = {}
+        ends = [0.0]
+        for w in words:
+            if w not in adv:
+                adv[w] = font.getlength(w)
+            ends.append(ends[-1] + adv[w])
+        space = font.getlength(" ")
+        cur, guess, j = "", 1, 0
+        while j < len(words):
+            if cur:
+                room = max_w - font.getlength(cur)
+                # The estimate: most words[j:j+k] whose advances plus k spaces fit.
+                est, top = 0, len(words) - j
+                while est < top:
+                    mid = (est + top + 1) // 2
+                    if ends[j + mid] - ends[j] + mid * space <= room:
+                        est = mid
+                    else:
+                        top = mid - 1
+                k = _fit_words(font, cur, words, j, max_w, est)
+                if k:
+                    cur = cur + " " + " ".join(words[j : j + k])
+                    j += k
+                    continue
                 lines.append(cur)
-                cur = word
-            else:
-                cur = cand
+            cur = words[j]
+            j += 1
             # An overlong single word: char-wrap it.
-            while _line_width(font, cur) > max_w and len(cur) > 1:
-                cut = len(cur)
-                while cut > 1 and _line_width(font, cur[:cut]) > max_w:
-                    cut -= 1
+            while len(cur) > 1:
+                cut = guess = _fit_prefix(font, cur, max_w, guess)
+                if cut >= len(cur):
+                    break
                 lines.append(cur[:cut])
                 cur = cur[cut:]
         if cur:
             lines.append(cur)
+    # Every longer line was measured to fit above; only a lone character is ever forced.
     for ln in lines:
-        if _line_width(font, ln) > max_w:
+        if len(ln) == 1 and _line_width(font, ln) > max_w:
             return None
     return lines
 

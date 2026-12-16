@@ -420,7 +420,7 @@ def test_apikey_verify_uses_x_loc_token_header(env, monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"ok": True, "role": "admin"}
+            return {"ok": True, "role": "admin", "sees_all_projects": True}
 
     class _FakeClient:
         def __init__(self, *a, **k):
@@ -499,6 +499,145 @@ def test_advice_batch_is_capped(env, session):
     out = c.post(f"/projects/{proj.id}/qa/advice", json={}).json()
     assert len(out["suggestions"]) <= 25, len(out["suggestions"])
     assert out["capped"] is True and out["remaining"] >= 1
+
+
+def test_live_advice_does_not_block_the_event_loop(env, session, monkeypatch):
+    """#1348: a slow (live) advisor run must not stall /health or other users' requests."""
+    import asyncio
+    import time
+
+    import httpx
+    from vstudio import advisor
+    from vstudio.app import app
+
+    proj = _intake(session, claim="c-loop")
+
+    def slow_advise(*a, **k):
+        time.sleep(0.4)  # a blocking live HTTP call
+        return {"segment_id": a[0], "suggested": "", "findings": []}
+
+    monkeypatch.setattr(advisor, "advise", slow_advise)
+    cookie = security.encode_session({"authed": True, "user": "t", "name": "t", "role": "Reviewer"})
+
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://vs.test", cookies={security.COOKIE_NAME: cookie}
+        ) as c:
+            t0 = time.perf_counter()
+            advice = asyncio.create_task(c.post(f"/projects/{proj.id}/qa/advice", json={}))
+            await asyncio.sleep(0.05)  # the advice run is under way
+            health = await c.get("/health")
+            waited = time.perf_counter() - t0
+            r = await advice
+            total = time.perf_counter() - t0
+        return health, waited, r, total
+
+    health, waited, r, total = asyncio.run(run())
+    assert health.status_code == 200
+    assert r.status_code == 200, r.text
+    assert len(r.json()["suggestions"]) >= 1 and total >= 0.4, (r.json(), total)
+    assert waited < 0.3, f"/health waited {waited:.2f}s behind the advice run"
+
+
+def test_live_advice_concurrency_is_capped_1513(env, session, monkeypatch):
+    """#1513: advice runs on its own small limiter; extra concurrent requests (and a second one
+    from the same session) get 429 at once, and /health never waits for a worker thread."""
+    import asyncio
+    import time
+
+    import httpx
+    from vstudio import advisor
+    from vstudio import app as vapp
+
+    proj = _intake(session, claim="c-cap")
+
+    def slow_advise(*a, **k):
+        time.sleep(0.5)
+        return {"segment_id": a[0], "suggested": "", "findings": []}
+
+    monkeypatch.setattr(advisor, "advise", slow_advise)
+    cookies = [
+        security.encode_session({"authed": True, "user": f"u{i}", "name": "t", "role": "Reviewer"})
+        for i in range(6)
+    ]
+
+    async def run():
+        transport = httpx.ASGITransport(app=vapp.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://vs.test") as c:
+
+            def post(ck):
+                return c.post(
+                    f"/projects/{proj.id}/qa/advice",
+                    json={},
+                    cookies={security.COOKIE_NAME: ck},
+                )
+
+            # Six sessions at once plus a second request from the first session.
+            tasks = [asyncio.create_task(post(ck)) for ck in cookies]
+            tasks.append(asyncio.create_task(post(cookies[0])))
+            await asyncio.sleep(0.1)
+            t0 = time.perf_counter()
+            health = await c.get("/health")
+            waited = time.perf_counter() - t0
+            return [await t for t in tasks], health, waited
+
+    results, health, waited = asyncio.run(run())
+    codes = sorted(r.status_code for r in results)
+    assert codes.count(200) == vapp._ADVICE_MAX_CONCURRENT, codes
+    assert codes.count(429) == len(results) - vapp._ADVICE_MAX_CONCURRENT, codes
+    assert health.status_code == 200 and waited < 0.2, waited
+    assert not vapp._ADVICE_IN_FLIGHT
+
+
+def test_advice_slot_is_per_account_not_per_cookie_1626(env, session, monkeypatch):
+    """#1626: two cookies minted for one account share ONE advice slot, so that account
+    cannot hold both global slots; a second account still gets advice meanwhile."""
+    import asyncio
+    import time
+
+    import httpx
+    from vstudio import advisor
+    from vstudio import app as vapp
+
+    proj = _intake(session, claim="c-principal")
+
+    def slow_advise(*a, **k):
+        time.sleep(0.5)
+        return {"segment_id": a[0], "suggested": "", "findings": []}
+
+    monkeypatch.setattr(advisor, "advise", slow_advise)
+
+    def cookie(user, name):
+        return security.encode_session(
+            {"authed": True, "user": user, "name": name, "role": "Reviewer"}
+        )
+
+    first, again = cookie("one@example.test", "tab 1"), cookie("ONE@example.test", "tab 2")
+    other = cookie("two@example.test", "t")
+    assert first != again
+
+    async def run():
+        transport = httpx.ASGITransport(app=vapp.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://vs.test") as c:
+
+            def post(ck):
+                return c.post(
+                    f"/projects/{proj.id}/qa/advice",
+                    json={},
+                    cookies={security.COOKIE_NAME: ck},
+                )
+
+            a = asyncio.create_task(post(first))
+            b = asyncio.create_task(post(again))
+            await asyncio.sleep(0.1)  # both of the first account's requests are admitted or refused
+            c2 = asyncio.create_task(post(other))
+            return [await t for t in (a, b, c2)]
+
+    r_first, r_again, r_other = asyncio.run(run())
+    assert sorted((r_first.status_code, r_again.status_code)) == [200, 429]
+    assert r_other.status_code == 200, "a second account was denied while one held both slots"
+    assert not vapp._ADVICE_IN_FLIGHT
 
 
 # ============================================================================

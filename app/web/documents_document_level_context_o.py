@@ -84,6 +84,20 @@ def _editor_doc(session, doc_id):
     return doc
 
 
+def _hidden_key_doc(request, session, doc) -> bool:
+    """True when `doc` is a key project's namespace document this session may not open in
+    the editor or write through `/segments/*` (#1076): the project
+    holds a live key hidden from translators and the caller is below manager, the rule the
+    run doors apply (#907). Callers answer it like a missing document. A document install
+    pays one attribute compare."""
+    if doc is None or doc.fmt != "keys":
+        return False
+    from app.kernel import keys as _keys
+
+    sees = (not security.auth_required()) or security.can_manage(security.session_user(request))
+    return _keys.run_doc_hides_keys(session, doc, sees_hidden=sees)
+
+
 def _deleted_key_block(session, seg):
     """A JSONResponse refusing a write to a SOFT-DELETED key's value row, or None.
 
@@ -137,7 +151,28 @@ def glossary_suggest(doc_id: int, request: Request, session: Session = Depends(g
     ai_optout.refuse(session, doc.project_id, "glossary suggestions")
     units = (doc.skeleton or {}).get("units", [])
     text = "\n".join(u["text"] for u in units)
-    suggestions = glossary.build_from_text(text)
+    # #1490: at most a few helper calls in flight per caller, org and process.
+    slot = deps.editor_ai_admit(request)
+    if slot is None:
+        return _error_page(request, 429, deps.EDITOR_AI_BUSY_MESSAGE)
+    try:
+        from app.kernel import jobs, providers
+
+        project = session.get(Project, doc.project_id)
+        with jobs.reserved_call(
+            doc.id,
+            "glossary_suggest",
+            text=text[:6000],
+            actor=_actor_email(request),
+            org_id=_my_org_id(request),
+        ):
+            suggestions = glossary.build_from_text(
+                text, providers.get_provider(project.default_provider or None)
+            )
+    except jobs.LiveBudgetRefused as exc:
+        return _error_page(request, 429, str(exc))
+    finally:
+        slot.release()
     project = session.get(Project, doc.project_id)
     from app.models import TargetLocale
 
@@ -153,6 +188,9 @@ def glossary_suggest(doc_id: int, request: Request, session: Session = Depends(g
             "suggestions": suggestions,
             "project": project,
             "locales": locales,
+            # The add buttons need the same role as POST /projects/{id}/glossary/add (#822).
+            "can_edit_glossary": (not security.auth_required())
+            or security.can_configure_customer(security.session_user(request)),
         },
     )
 
@@ -177,7 +215,8 @@ def document_context_save(
     """Set/edit this document's context override (Document.context). Routes through
     context_pkg.validate_and_sanitize (invalid -> clean error, nothing saved); a fully
     cleared form stores None (the doc falls back to the resolved profile chain). Gated
-    by project visibility AND a write role (mirrors the document write routes)."""
+    by project visibility AND can_tune_ai (admin, linguist), as its /api twin: the
+    document layer outranks every stored context card (#1000)."""
     doc = _visible_doc(session, doc_id)
     if not doc:
         return _missing_or(request, session, RedirectResponse("/", status_code=303))
@@ -185,8 +224,10 @@ def document_context_save(
     if blocked:
         return blocked
     me = security.session_user(request)
-    if security.auth_required() and not security.can_write(me):
-        return _error_page(request, 403, "Editing document context requires a write role.")
+    if security.auth_required() and not security.can_tune_ai(me):
+        return _error_page(
+            request, 403, "Editing document context requires an admin or linguist role."
+        )
     from urllib.parse import quote
 
     from app.kernel import context_pkg
@@ -292,7 +333,7 @@ def translate_document(
             loc_payload = {
                 "document_id": doc_id,
                 "locale": loc,
-                "est_tokens": jobs.estimate_translate_tokens(doc_id, loc),
+                **jobs.estimate_translate_stamp(doc_id, loc),
             }
             if dept:
                 loc_payload["department"] = dept
@@ -323,7 +364,7 @@ def translate_document(
     job_payload = {
         "document_id": doc_id,
         "locale": locale,
-        "est_tokens": jobs.estimate_translate_tokens(doc_id, locale or ""),
+        **jobs.estimate_translate_stamp(doc_id, locale or ""),
     }
     if dept:
         job_payload["department"] = dept
@@ -340,14 +381,21 @@ def translate_document(
     return RedirectResponse(f"/documents/{doc_id}?locale={locale}&job={jid}", status_code=303)
 
 
+def _ab_role_block(request):
+    """An A/B run fires live calls on an engine the caller picks: can_tune_ai (admin,
+    linguist), the gate its /api twin applies (#1001). A ready 403, or None."""
+    if not security.auth_required() or security.can_tune_ai(security.session_user(request)):
+        return None
+    return _error_page(request, 403, "An A/B comparison requires an admin or linguist role.")
+
+
 @router.post("/documents/{doc_id}/context-ab")
-def document_context_ab(
+async def document_context_ab(
     doc_id: int,
     request: Request,
     locale: str | None = Form(None),
     provider: str | None = Form(None),
     max_segments: int | None = Form(None),
-    session: Session = Depends(get_session),
 ):
     """Context A/B measurement (SPEC-context-metadata phase 4 — Measurement): run the
     same segments with context ON vs OFF, score both with the QE judge, show the delta
@@ -359,12 +407,30 @@ def document_context_ab(
     spend, so it must be a CSRF-protected form action (like /documents/{id}/translate),
     never a bare link a browser prefetch / crawler / retry could trigger, and the
     unvalidated `provider` must not ride in on a GET query string."""
+    # #1492: the whole run (up to 4xN sequential engine calls) is a capped long holder off
+    # the event loop and the sync-route pool, as on its /api twin (#1321).
+    try:
+        return await deps.offload_long(
+            request, _context_ab_blocking, doc_id, request, locale, provider, max_segments
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+
+
+def _context_ab_blocking(doc_id, request, locale, provider, max_segments):
+    from app.db import engine
+
+    with Session(engine) as session:
+        return _context_ab_run(doc_id, request, locale, provider, max_segments, session)
+
+
+def _context_ab_run(doc_id, request, locale, provider, max_segments, session):
     from app.kernel import context_ab
 
     doc = _visible_doc(session, doc_id)
     if not doc:
         return _missing_or(request, session, RedirectResponse("/", status_code=303))
-    blocked = _visibility_block(request, session, doc.project_id)
+    blocked = _visibility_block(request, session, doc.project_id) or _ab_role_block(request)
     if blocked:
         return blocked
     # AI opt-out (DPAI-08): refuse before any work when the project opted out.
@@ -382,6 +448,7 @@ def document_context_ab(
                 max_segments if max_segments is not None else context_ab.DEFAULT_MAX_SEGMENTS
             ),
             org_id=_my_org_id(request),
+            actor=_actor_email(request),  # #1170: reserved on the budgets
         )
     except context_ab.ABError as exc:
         return _error_page(request, 400, str(exc))
@@ -393,13 +460,12 @@ def document_context_ab(
 
 
 @router.post("/documents/{doc_id}/style-ab")
-def document_style_ab(
+async def document_style_ab(
     doc_id: int,
     request: Request,
     locale: str | None = Form(None),
     provider: str | None = Form(None),
     max_segments: int | None = Form(None),
-    session: Session = Depends(get_session),
 ):
     """Style-guide A/B measurement (SPEC-workflows-redesign Track B, B3): run the same
     segments with the resolved style guide ON vs OFF, score both with the QE judge, show
@@ -408,13 +474,31 @@ def document_style_ab(
     same `style_ab.run_ab` service seam the CLI calls (parity), same POST-not-GET
     rationale (each run fires up to 4xN live LLM calls + real spend, so it must be a
     CSRF-protected form action, never a bare link a prefetch/crawler could trigger)."""
+    # #1492: the whole run (up to 4xN sequential engine calls) is a capped long holder off
+    # the event loop and the sync-route pool, as on its /api twin (#1321).
+    try:
+        return await deps.offload_long(
+            request, _style_ab_blocking, doc_id, request, locale, provider, max_segments
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+
+
+def _style_ab_blocking(doc_id, request, locale, provider, max_segments):
+    from app.db import engine
+
+    with Session(engine) as session:
+        return _style_ab_run(doc_id, request, locale, provider, max_segments, session)
+
+
+def _style_ab_run(doc_id, request, locale, provider, max_segments, session):
     from app.kernel import style_ab
     from app.kernel.context_ab import ABError
 
     doc = _visible_doc(session, doc_id)
     if not doc:
         return _missing_or(request, session, RedirectResponse("/", status_code=303))
-    blocked = _visibility_block(request, session, doc.project_id)
+    blocked = _visibility_block(request, session, doc.project_id) or _ab_role_block(request)
     if blocked:
         return blocked
     # AI opt-out (DPAI-08): refuse before any work when the project opted out.
@@ -432,6 +516,7 @@ def document_style_ab(
                 max_segments if max_segments is not None else style_ab.DEFAULT_MAX_SEGMENTS
             ),
             org_id=_my_org_id(request),
+            actor=_actor_email(request),  # #1170: reserved on the budgets
         )
     except ABError as exc:
         return _error_page(request, 400, str(exc))
@@ -546,7 +631,13 @@ def translate_stream(
             # Runs on normal end, an engine error, and a client cut-off (GeneratorExit).
             jobs.settle_live_translate(jid, stats, done=done, error=error, partial=dict(running))
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    # #1410: a stream refused (429/503) or cut off before its body started never runs the
+    # generator's finally; release the reservation instead, so nothing stays charged.
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        on_unstarted=lambda: jobs.release_live_translate(jid),
+    )
 
 
 @router.post("/documents/{doc_id}/apply-tm")
@@ -823,6 +914,8 @@ def segment_unlock(seg_id: int, request: Request, session: Session = Depends(get
     blocked = _visibility_block(request, session, doc.project_id if doc else None)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     # REVIEWER+ gate (task_223abc28 / task_938f801f): the shared mutating-request
     # middleware only enforces can_write (>= translator), so without this a translator
     # could clear a hard TM lock. can_review raises the bar to reviewer+ and mirrors the
@@ -860,6 +953,8 @@ def segment_approve(
     blocked = _visibility_block(request, session, project)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     # chip task_9c665111: the WHOLE approve-and-write-TM policy (deleted-key refusal,
     # APPROVED + QE-badge clear, the refusal/language perimeter, the guarded write_back)
     # now lives in ONE seam so /api + CLI + MCP run the identical guards -- see
@@ -902,7 +997,11 @@ def concordance(
     blocked = _visibility_block(request, session, project_id)
     if blocked:
         return blocked
-    return JSONResponse({"results": tm.concordance(session, project_id, q, source, target)})
+    # #1145: values of keys hidden from translators stay out below manager.
+    hide = security.auth_required() and not security.can_manage(security.session_user(request))
+    return JSONResponse(
+        {"results": tm.concordance(session, project_id, q, source, target, hide_hidden_keys=hide)}
+    )
 
 
 @router.post("/segments/{seg_id}/propagation")
@@ -923,6 +1022,8 @@ def segment_propagation(
     blocked = _visibility_block(request, session, doc.project_id if doc else None)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     if action not in ("unlink", "link", "undo"):
         return JSONResponse(
             {"ok": False, "error": "action must be unlink, link or undo."}, status_code=400

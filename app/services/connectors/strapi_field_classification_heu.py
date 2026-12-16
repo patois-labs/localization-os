@@ -11,6 +11,7 @@ import re
 from app.services.connectors import (
     flow,
 )
+from app.services.connectors.base import EMAIL_SHAPE
 
 log = logging.getLogger("loc_tms.connectors")
 
@@ -99,7 +100,7 @@ _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 _CAMEL_ID_RE = re.compile(r"[a-z0-9]Id$")
 
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = EMAIL_SHAPE  # linear, length-capped (#1377)
 
 
 _URL_RE = re.compile(r"^(?:https?|ftp)://|^www\.", re.I)
@@ -231,6 +232,10 @@ def _strapi_prepare(ctx, art):
     aid = ctx.connector._aid(art)
     fields = art.get("fields") or {}
     disp = str(fields.get(title_field) or "") if title_field else ""
+    # #938: the markdown (richtext) fields; None when the schema cannot be read, and then
+    # every field is treated as markdown (fail closed)
+    sch = ctx.connector._i18n_schema(art.get("_ct"))
+    md_fields = list(sch["markdown"]) if sch is not None and "markdown" in sch else None
     return flow.ArticlePrep(
         aid=aid,
         chash=chash,
@@ -238,7 +243,12 @@ def _strapi_prepare(ctx, art):
         body_units=body_units,
         extra_skeleton={"article_id": aid, "title": disp or None, "content_type": art.get("_ct")},
         doc_title=f"{(disp or art.get('_ct') or 'entry')[:50]} ({aid})",
-        extra={"title_field": title_field, "title_text": title_text, "body_names": body_names},
+        extra={
+            "title_field": title_field,
+            "title_text": title_text,
+            "body_names": body_names,
+            "md_fields": md_fields,
+        },
     )
 
 
@@ -252,16 +262,25 @@ def _strapi_build_payload(prep, loc, seg0_target, mapping):
     emitted as a real value — it rides a private fallback key that _build_data honours
     ONLY on CREATE (source seed), so an UPDATE keeps the current stored title (H2).
     Held-back body fields are omitted entirely (never write source as a stand-in)."""
+    from app.filters.md_safety import inert_field
+
+    # #938: a string or richtext (markdown) value is rendered by the customer's frontend:
+    # markup the source value lacks is written as text, and so is a script link a
+    # markdown value lacks
+    src = {u.p_index: u.text for u in prep.body_units}
+    md = prep.extra.get("md_fields")
     title_field = prep.extra["title_field"]
     out: dict = {}
     if title_field is not None:
         if seg0_target is not None:
-            _stash(out, title_field, seg0_target)
+            val = inert_field(prep.title_text, seg0_target, md is None or title_field in md)
+            _stash(out, title_field, val)
         else:
             out[_TITLE_FALLBACK_KEY] = (title_field, prep.extra["title_text"])
     for name in prep.extra["body_names"]:
         if name in mapping:
-            _stash(out, name, mapping[name])
+            val = inert_field(src.get(name, ""), mapping[name], md is None or name in md)
+            _stash(out, name, val)
     return out
 
 

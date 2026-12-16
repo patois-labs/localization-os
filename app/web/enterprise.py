@@ -4,7 +4,8 @@ durable job queue) plus the S3 chain on and off.
 
 AUTH MODEL (two rungs):
   * VIEW (GET, "Run preflight" POST): admin SESSION -- the same `_admin_block` gate the
-    rest of the /settings surface uses.
+    rest of the /settings surface uses. Under multi-org both are refused (#834): the CLI on
+    the host (`enterprise status` / `enterprise preflight`) is the view door then.
   * ENABLE / DISABLE (POST): admin session PLUS an OPERATOR-KEY step-up -- the operator key
     is verified against the existing `operator_key_hash` (SHA-256), entered PER ACTION in
     the form and NEVER stored in the session. When no `operator_key_hash` is set the panel
@@ -57,12 +58,17 @@ def _cards():
                     }
                 )
             else:
+                stored = settings.get(fld.setting_key, "") or ""
+                if settings.is_redacted_url_key(fld.setting_key):
+                    # Security run 2: an endpoint URL setting may carry userinfo or a
+                    # query token; show it through the same redaction every read surface uses.
+                    stored = settings.redact_url_value(stored)
                 fields.append(
                     {
                         "form_name": fld.form_name,
                         "label": fld.label,
                         "kind": fld.kind,
-                        "value": settings.get(fld.setting_key, "") or "",
+                        "value": stored,
                         "is_set": bool(settings.get(fld.setting_key)),
                         "placeholder": fld.placeholder,
                         "help": fld.help,
@@ -82,11 +88,33 @@ def _cards():
     return cards
 
 
+#: #834: the panel's view rung shows install-wide host configuration (S3, OTLP, SAML), the
+#: host's optional libraries and an install-wide admin count, and its preflight makes the host
+#: run live probes. Under multi-org an org admin is a tenant, so both are host-operator actions.
+ENTERPRISE_HOST_ONLY = (
+    "The Enterprise panel shows and probes install-wide host configuration, so under "
+    "multi-org it is a host-operator action. Use the CLI on the host: `enterprise status` "
+    "and `enterprise preflight <feature>`."
+)
+
+
+def _host_only_refusal(request: Request):
+    """A 403 page while multi-org is active (a strict no-op with the gate off), else None."""
+    from app.kernel import access
+
+    if access.multi_org_active():
+        return _error_page(request, 403, ENTERPRISE_HOST_ONLY)
+    return None
+
+
 @router.get("/settings/enterprise")
 def enterprise_page(request: Request):
     _me, blocked = _admin_block(request)
     if blocked:
         return blocked
+    refused = _host_only_refusal(request)
+    if refused:
+        return refused
     net_pf = _consume_flash_preflight(request)
     return templates.TemplateResponse(
         request,
@@ -121,6 +149,9 @@ def enterprise_preflight(request: Request, feature: str = Form(...)):
     _me, blocked = _admin_block(request)
     if blocked:
         return blocked
+    refused = _host_only_refusal(request)
+    if refused:
+        return refused
     try:
         pf = ee.preflight(feature, run_network=True)
     except ee.EnterpriseError:
@@ -215,6 +246,14 @@ async def enterprise_enable(request: Request):
     for fld in f.fields:
         if fld.form_name in form:
             proposed[fld.form_name] = form.get(fld.form_name)
+            stored = settings.get(fld.setting_key, "") or ""
+            if (
+                settings.is_redacted_url_key(fld.setting_key)
+                and stored
+                and proposed[fld.form_name] == settings.redact_url_value(stored)
+            ):
+                # The page showed the redacted URL; re-posting it unchanged keeps the stored one.
+                proposed[fld.form_name] = stored
     try:
         # The operator-key step-up above IS the host-operator credential, so this write is
         # exempt from the request-door multi-org refusal (settings.host_operator_scope).

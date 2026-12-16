@@ -1668,7 +1668,10 @@ def _reset_anchor_locked(actor):
 
 def _build_actor_org():
     t = User.__table__
-    return sa_select(t.c.org_id).where(func.lower(t.c.email) == bindparam("who"))
+    return sa_select(t.c.org_id).where(
+        func.lower(t.c.email) == bindparam("who"),
+        t.c.active == True,  # noqa: E712 (#1103: a disabled account stamps nothing)
+    )
 
 
 def _actor_org_id(actor) -> int | None:
@@ -1677,6 +1680,12 @@ def _actor_org_id(actor) -> int | None:
     any read failure. Never raises: stamping is a view column, not a reason to lose a row."""
     who = (actor or "").strip().lower()
     if not who or who == "system":
+        return None
+    # #1103: a synthetic actor (ingest, gdpr, human_review, vendor-quote-callback, ...) writes
+    # rows for every org; a same-named account must never pull them into its own org.
+    from app.services.security_client_ip_one_authority_ import is_reserved_actor
+
+    if is_reserved_actor(who):
         return None
     try:
         # One prebuilt Core statement on a plain connection (S9, WP-AUDIT): this runs on the
@@ -1694,6 +1703,23 @@ def _actor_org_id(actor) -> int | None:
         return None
 
 
+def _org_lifetime(org_id):
+    """#1096: rows written since org `org_id` was created. AuditLog keeps a deleted org's rows
+    (append-only) and SQLite hands its id to the next org created, which must not read them.
+    The root (lowest-id) org is exempt: it is seeded at upgrade, after older rows were written."""
+    from sqlalchemy import or_
+
+    from app.models import Organization
+
+    root = sa_select(func.min(Organization.id)).scalar_subquery()
+    born = (
+        sa_select(Organization.created_at)
+        .where(Organization.id == org_id, Organization.id != root)
+        .scalar_subquery()
+    )
+    return or_(born.is_(None), AuditLog.ts >= born)
+
+
 def _filtered(q, actor=None, action=None, org_id=None, customer_id=None):
     if actor:
         q = q.where(func.lower(AuditLog.actor) == actor.lower())
@@ -1706,7 +1732,7 @@ def _filtered(q, actor=None, action=None, org_id=None, customer_id=None):
     # unauthenticated) never match. The audit service itself is gate-agnostic; the
     # CUSTOMER surface passes the admin's org, the unscoped operator view passes None.
     if org_id is not None:
-        q = q.where(AuditLog.org_id == org_id)
+        q = q.where(AuditLog.org_id == org_id, _org_lifetime(org_id))
     # R2-3 (item 3): a CUSTOMER-BOUND user's /audit view is confined to rows stamped
     # with EXACTLY their customer_id. This is a hard column equality (NOT actor-set
     # membership like org above): system/NULL rows are EXCLUDED and another

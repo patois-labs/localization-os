@@ -98,10 +98,15 @@ class IcmlError(ValueError):
 
 
 def _parse(data: bytes):
+    from app.filters import zip_guard
+
     raw = bytes(data)
     if _DOCTYPE_RE.search(raw):
         raise IcmlError("This InCopy file declares a DOCTYPE or entity; ICML never needs one.")
-    if raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    if (
+        raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or zip_guard.attribute_count(raw) > zip_guard.attribute_budget()
+    ):
         raise InputLimitError(
             "This InCopy file has far more markup than MAX_DOCUMENT_SEGMENTS allows "
             f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split the document."

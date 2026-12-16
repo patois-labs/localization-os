@@ -133,6 +133,7 @@ GUARD_TAILS = frozenset(
         "GuardedTransport",
         "local_engine_client_kwargs",
         "local_engine_route_kwargs",
+        "bounded_reply_kwargs",
     }
 )
 

@@ -90,6 +90,7 @@ from app.services.security_client_ip_one_authority_ import (
     _lockout_key,
     _ph,
     _rank,
+    _source_bucket,  # noqa: F401 -- re-export: body_limit buckets pending bodies (#1409)
     _switch_to_local,
     _validate_customer_binding,
     admin_set_password,
@@ -604,7 +605,15 @@ def client_ip(request) -> str:
 
 
 def auth_required() -> bool:
-    return not config.loopback_bind() or settings.get("security_auth_required") == "1"
+    """#1164: an armed trust-host-auth door (embedded boot + switch) keeps the wall on, so
+    every role gate that short-circuits on a wall-off install still applies to the trust
+    principal's declared LOC_TMS_TRUST_ROLE (the boot already turns the wall on there; this
+    stops a later host-side wall-off from opening the gates to that principal)."""
+    if not config.loopback_bind() or settings.get("security_auth_required") == "1":
+        return True
+    from app.services import trust_auth
+
+    return trust_auth.active()
 
 
 def _mfa_takeover_refusal(existing, via: str, ip: str = "") -> str | None:
@@ -827,6 +836,33 @@ def get_or_create_sso_user(claims: dict, ip: str = ""):
     return row, None
 
 
+def other_provider_owner(existing, door: str) -> str:
+    """#840: the provider that owns `existing` when it is not `door` ("saml" or "ldap"), as
+    the label for _SSO_OTHER_PROVIDER, else "". An account bound to an OIDC subject (or
+    marked sso) belongs to OIDC, and an LDAP or SAML account to that provider; the SAML and
+    LDAP doors key on a mutable email, so they must not sign into such an account (the
+    rule get_or_create_sso_user already applies the other way round). Local passwordless and
+    SCIM-managed accounts that no other provider owns stay adoptable."""
+    source = auth_source_of(existing)
+    if getattr(existing, "sso_subject", None) or source == "sso":
+        return "SSO"
+    if source in ("ldap", "saml") and source != door:
+        return source.upper()
+    return ""
+
+
+def provider_refused(existing, door: str, owner: str, ip: str = "") -> str:
+    """Audit a #840 refusal and return the message for the person."""
+    audit.log(
+        actor=existing.email,
+        action=f"login.{door}_refused",
+        target=existing.email,
+        detail=f"{door} sign-in refused: account belongs to {owner}",
+        ip=ip,
+    )
+    return _SSO_OTHER_PROVIDER.format(via=owner)
+
+
 def get_or_create_saml_user(email: str, name: str = "", ip: str = ""):
     """Map a verified SAML assertion (email + display name) to a local account (Train I).
     Returns (user, None) or (None, error). Mirrors get_or_create_sso_user, with two SAML
@@ -861,6 +897,9 @@ def get_or_create_saml_user(email: str, name: str = "", ip: str = ""):
         if not existing.active:
             # Honors a SCIM deactivation (active=false) as well as any manual disable.
             return None, "This account has been disabled."
+        owner = other_provider_owner(existing, "saml")
+        if owner:
+            return None, provider_refused(existing, "saml", owner, ip)
         # SCIM-managed: authenticate WITHOUT mutating SCIM-owned lifecycle fields.
         if auth_source_of(existing) == "scim" or getattr(existing, "external_id", None):
             with Session(_engine()) as s:
@@ -1312,6 +1351,13 @@ def accept_invite(
         inv = s.exec(select(Invite).where(Invite.token == token)).first()
         if not inv or inv.accepted or inv.revoked_at or inv.expires_at < datetime.utcnow():
             return None
+        from app.services.security_client_ip_one_authority_ import (
+            invite_creator_lost_admin,
+            invite_org_replaced,
+        )
+
+        if invite_org_replaced(s, inv) or invite_creator_lost_admin(s, inv):
+            return None
         inv_id, inv_email, inv_role = inv.id, inv.email, inv.role
         existing = s.exec(select(User).where(User.email == inv_email)).first()
         existing_id = existing.id if existing else None
@@ -1353,7 +1399,7 @@ def accept_invite(
             # becoming an IdP account, and whoever holds it picks the password, so it is
             # not an admin's decision to take the account off the IdP (an admin reset is,
             # and stays available). Refused, the invitation revoked, and audited.
-            refusal = invite_refusal(row, inviter_org)  # #536: cross-org refused
+            refusal = invite_refusal(row, inviter_org, invite_role=inv_role)  # #536, #1396
             if refusal:
                 invrow = s.get(Invite, inv_id)
                 invrow.revoked_at = datetime.utcnow()

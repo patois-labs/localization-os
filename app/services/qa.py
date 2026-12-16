@@ -134,6 +134,58 @@ _MASK_REST_PATTERN = "|".join(
 )
 _MASK_URL_RE = re.compile(_MASK_URL_PATTERN, re.UNICODE)
 _MASK_REST_RE = re.compile(_MASK_REST_PATTERN, re.UNICODE)
+# Security (#1234): the same URL alternatives with only their HEAD
+# matched. The unbounded tails (\S+, [^\s<>]+, /\S*) are extended by _next_url, which
+# remembers the end of the last tail run, so a tag or token that keeps swallowing a URL
+# start no longer makes every rescan walk the whole blank-free tail again (O(n^2) on
+# '<ahttp://x>' runs). Matches are identical to _MASK_URL_RE.
+_MASK_URL_HEAD_RE = re.compile(
+    "|".join(
+        (
+            r"https?://(?=\S)",
+            r"www\.(?=[^\s<>])",
+            r"(?<![\w:./-])//(?=[^\s<>])",
+            r"(?<![\w./-])(?:[A-Za-z][A-Za-z0-9-]{0,62}\.)+[A-Za-z]{2,}(?::\d{2,5})?/?",
+            r"(?<![\w./-])(?:/[A-Za-z0-9._~%+-]+){2,}",
+        )
+    ),
+    re.UNICODE,
+)
+_TAIL_NONSPACE_RE = re.compile(r"\S*")
+_TAIL_NO_ANGLE_RE = re.compile(r"[^\s<>]*")
+
+
+def _url_finder():
+    """A fresh URL finder(text, pos) with its own tail-end memo (one per finditer call).
+
+    Which alternative matched is read from the head text (no capture groups, which cost
+    about 50% on long runs): "http://"/"https://" is the scheme row (tail \\S), "www." and
+    "//" are the www and protocol-relative rows (tail [^\\s<>]), and any other head that
+    ends in "/" is a host with a path (tail \\S). A root-relative path never ends in "/"."""
+    memo: dict = {}
+
+    def tail_end(rx, text: str, at: int) -> int:
+        lo, hi = memo.get(rx, (-1, -1))
+        if lo <= at <= hi:
+            return hi
+        end = rx.match(text, at).end()
+        memo[rx] = (at, end)
+        return end
+
+    def find(text: str, pos: int):
+        m = _MASK_URL_HEAD_RE.search(text, pos)
+        if m is None:
+            return None
+        head = m.group()
+        if head in ("www.", "//"):
+            return m.start(), tail_end(_TAIL_NO_ANGLE_RE, text, m.end())
+        if head.endswith("/"):
+            return m.start(), tail_end(_TAIL_NONSPACE_RE, text, m.end())
+        return m.span()
+
+    return find
+
+
 # An email's local and domain parts are runs of this class.
 _EMAIL_RUN_RE = re.compile(r"[^\s<>()\[\]]+")
 _ASCII_LETTERS_RE = re.compile(r"[A-Za-z]+")
@@ -225,7 +277,6 @@ class _LinearMask:
     the scan passes its start, so no source is rescanned from the same text twice."""
 
     _FINDERS = (
-        _regex_finder(_MASK_URL_RE),
         _next_email,
         _regex_finder(_MASK_REST_RE),
         _next_tag,
@@ -235,10 +286,12 @@ class _LinearMask:
         text = text or ""
         pos, n = 0, len(text)
         unset = object()
-        cache: list = [unset] * len(self._FINDERS)
+        # The URL finder carries a per-text tail memo (#1234), so it is built per call.
+        finders = (_url_finder(), *self._FINDERS)
+        cache: list = [unset] * len(finders)
         while pos <= n:
             best = None
-            for k, find in enumerate(self._FINDERS):
+            for k, find in enumerate(finders):
                 hit = cache[k]
                 if hit is unset or (hit is not None and hit[0] < pos):
                     hit = cache[k] = find(text, pos)
@@ -594,24 +647,43 @@ def number_findings(
         return []
     used_s, used_t = [False] * len(src), [False] * len(tgt)
     ambiguous: list[tuple[str, str]] = []
+    # #1066: both passes pick, for each source token in order, the LOWEST unused target
+    # index that qualifies. They did it with an all-pairs scan (S x T, _shape per pair), so a
+    # segment of a few thousand non-matching numbers held the GIL for seconds to minutes.
+    # Indexing the target by shape and by value gives the same matches in near-linear time.
+    from collections import deque
+
     # Pass 1 — identical rendering SHAPE (a pure separator-glyph swap). Run first so an
     # exact counterpart is never stolen by a looser value match elsewhere in the segment.
+    by_shape: dict[tuple, deque] = {}
+    for j, (tt, _tv, _ta) in enumerate(tgt):
+        by_shape.setdefault(_shape(tt), deque()).append(j)
     for i, (st, _sv, _sa) in enumerate(src):
-        for j, (tt, _tv, _ta) in enumerate(tgt):
-            if not used_t[j] and _shape(st) == _shape(tt):
-                used_s[i] = used_t[j] = True
-                break
+        free = by_shape.get(_shape(st))
+        if free:
+            used_s[i] = used_t[free.popleft()] = True
     # Pass 2 — VALUE compatibility (the value sets intersect).
+    by_value: dict[float, deque] = {}
+    for j, (_tt, tv, _ta) in enumerate(tgt):
+        if not used_t[j]:
+            for v in tv:
+                by_value.setdefault(v, deque()).append(j)
     for i, (st, sv, sa) in enumerate(src):
         if used_s[i]:
             continue
-        for j, (tt, tv, ta) in enumerate(tgt):
-            if used_t[j] or not (sv & tv):
-                continue
-            used_s[i] = used_t[j] = True
-            if sa or ta:
-                ambiguous.append((st, tt))
-            break
+        best = None
+        for v in sv:
+            free = by_value.get(v)
+            while free and used_t[free[0]]:
+                free.popleft()
+            if free and (best is None or free[0] < best):
+                best = free[0]
+        if best is None:
+            continue
+        tt, _tv, ta = tgt[best]
+        used_s[i] = used_t[best] = True
+        if sa or ta:
+            ambiguous.append((st, tt))
     lost = [src[i][0] for i in range(len(src)) if not used_s[i]]
     gained = [tgt[j][0] for j in range(len(tgt)) if not used_t[j]]
     if lost and gained and _is_regrouping(lost, gained):

@@ -3,7 +3,6 @@
 Documented in: docs/architecture/connectors.md
 """
 
-import re
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
@@ -435,8 +434,21 @@ def _form_to_cfg_secret(spec, form) -> tuple[dict, dict]:
     return cfg, secret
 
 
+def _complete_and_store_oauth(request, code, state, cid, scope, user):
+    """#1550 + #599: the token exchange and the secret write both run in the one offloaded
+    worker, so neither blocks the event loop. Returns (result, error, stored)."""
+    result, error = conn_oauth.complete_authorize(request, code, state)
+    if error or not result:
+        return result, error, False
+    result_cid, oauth_dict = result
+    stored = result_cid == cid and bool(
+        conn_store.set_oauth_secret(cid, oauth_dict, expected_scope=scope, user=user)
+    )
+    return result, error, stored
+
+
 @router.get("/connectors/oauth/callback")
-def connector_oauth_callback(request: Request):
+async def connector_oauth_callback(request: Request):
     """Finish the OAuth flow: validate state (one-shot, in complete_authorize),
     exchange the code, persist the v2 OAuth secret, mark CONNECTED.
 
@@ -489,7 +501,9 @@ def connector_oauth_callback(request: Request):
             refusal = conn_oauth.mcp_iss_refusal(mcp_facts, request.query_params.get("iss"))
             if refusal:
                 return _fail(refusal)
-        code = err if re.fullmatch(r"[a-z][a-z_]{0,63}", err) else "not a standard error code"
+        from app.kernel import oidc
+
+        code = oidc.oauth_error_code(err) or "not a standard error code"
         return _fail(f"OAuth was cancelled or failed: {code}")
     code = request.query_params.get("code") or ""
     state = request.query_params.get("state") or ""
@@ -502,13 +516,24 @@ def connector_oauth_callback(request: Request):
         if cid is None:
             return _fail("OAuth state mismatch - please start the connection again.")
         return _error_page(request, 404, "Not found.")
-    result, error = conn_oauth.complete_authorize(request, code, state)
+    from app.web import deps
+
+    try:
+        result, error, stored = await deps.offload_long(
+            request,
+            _complete_and_store_oauth,
+            request,
+            code,
+            state,
+            cid,
+            scope,
+            security.session_user(request),
+        )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     if error or not result:
-        return _fail(error or "OAuth failed - please try again.")
-    result_cid, oauth_dict = result
-    if result_cid != cid or not conn_store.set_oauth_secret(
-        cid, oauth_dict, expected_scope=scope, user=security.session_user(request)
-    ):
+        return _fail(conn_store.target_safe(error, cid) or "OAuth failed - please try again.")
+    if not stored:
         return _error_page(request, 404, "Not found.")
     audit.log(
         actor=_actor_email(request),

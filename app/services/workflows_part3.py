@@ -287,6 +287,7 @@ _DEAD_FIELD_LABELS = _FieldLabels(
         "memory_mode": "LLMemory recall opt-out",
         "doc_agent_mode": "doc_agent_mode",
         "doc_agent_chunk": "doc_agent_chunk",
+        "doc_agent_options": "doc_agent_options",
         "parallel_group": "parallel group",
         "vendor_id": "vendor",
         "external_wait_hours": "external wait window",
@@ -415,6 +416,12 @@ def _dead_field_is_meaningful(field: str, value) -> bool:
         return bool(str(value or "").strip())
     if field == "doc_agent_chunk":
         return value not in (None, "")
+    if field == "doc_agent_options":
+        # A dict of blank values (the web form posts every field) is inert; only a real
+        # setting is a deliberate choice worth refusing on a step type that never uses it.
+        if isinstance(value, dict):
+            return any(x is not None and str(x).strip() for x in value.values())
+        return bool(value)
     if field == "glossary_concept_cap":
         # Terminology T3: NOT-NULL default 10. A value that resolves to something other than
         # the default is a deliberate choice worth refusing on a dead-for-it step type; the

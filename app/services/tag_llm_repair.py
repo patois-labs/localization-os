@@ -637,6 +637,7 @@ def repair_stored_segments(
     results: list[dict] = []
     scanned = attempted = repaired = verified = 0
     cost = 0.0
+    tokens_in = tokens_out = 0
     truncated = False
     plan: dict = {"providers": {}, "projects": []}
     # AI opt-out (DPAI-08): an org-wide or project sweep never sends an opted-out
@@ -761,7 +762,7 @@ def repair_stored_segments(
                 }
             )
             continue
-        _acc = [0.0]
+        _acc = [0.0, 0, 0]  # cost, tokens in, tokens out (the editor books them, #999)
         _tok = _SWEEP_SPEND.set(_acc)
         try:
             with ai_optout.scope(project_id=project.id, document_id=doc.id):
@@ -778,6 +779,8 @@ def repair_stored_segments(
         # #546: count what the provider billed even when no repair certified; fall back to
         # the result's own cost only if nothing was recorded (a stubbed repair()).
         cost += _acc[0] if _acc[0] else ((res.cost_usd or 0.0) if res is not None else 0.0)
+        tokens_in += _acc[1]
+        tokens_out += _acc[2]
         row = {
             "segment_id": seg.id,
             "document_id": doc.id,
@@ -858,6 +861,8 @@ def repair_stored_segments(
         "repaired": repaired,
         "verified": verified,
         "cost_usd": round(cost, 6),
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
         "applied": bool(apply),
         "truncated": truncated,
         "limit": limit,

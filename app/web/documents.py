@@ -47,6 +47,7 @@ from app.kernel import (
     reports,
     security,
     segment_review,
+    spend,
     tag_llm_repair,
     tm,
     tm_delivery,
@@ -61,6 +62,7 @@ from app.kernel.providers import (
     get_provider,
     provider_is_live,
     run_completion,
+    usage_token_counts,
 )
 from app.models import (
     Document,
@@ -91,6 +93,7 @@ from app.web.documents_document_level_context_o import (
     _deleted_key_block,
     _editor_doc,
     _fulltext_residual_reason,
+    _hidden_key_doc,
     apply_tm,
     concordance,
     document_context_ab,
@@ -150,6 +153,7 @@ __all__ = [
     "_deleted_key_block",
     "_editor_doc",
     "_fulltext_residual_reason",
+    "_hidden_key_doc",
     "_lqa_finding_error",
     "_my_org_id",
     "apply_tm",
@@ -421,7 +425,8 @@ def document_detail(
             "context_block": context_block,
             "style_guide_block": style_guide_block,
             "style_guide_name": style_guide_name,
-            "can_edit_context": (not security.auth_required()) or security.can_write(me),
+            # Document context override and the A/B runs: can_tune_ai, as /api (#1000 #1001).
+            "can_edit_context": (not security.auth_required()) or security.can_tune_ai(me),
             "segments": segments,
             "rows": rows,
             "locales": locales,
@@ -594,6 +599,8 @@ def editor(
     blocked = _visibility_block(request, session, project)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):  # #1076
+        return _missing_block(request, session)
     all_segments = session.exec(select(Segment).where(Segment.document_id == doc_id)).all()
     locales = sorted({s.target_locale for s in all_segments})
     selected = locale if locale in locales else (locales[0] if locales else None)
@@ -841,6 +848,75 @@ router.include_router(documents_part3_router)
 router.prefix, router.tags, router.dependencies = _srp_router_options
 
 
+def _editor_ai_reserve(
+    request: Request, seg, what: str, calls: int = 1
+) -> tuple[int | None, JSONResponse | None]:
+    """Security (#999): the editor's paid AI helpers (alternates, tag
+    repair) answer to the same department token cap and project USD budget as the translate
+    routes, and their spend is booked like theirs: a RUNNING Job row for the segment's
+    document, opened in one locked transaction with the checks (jobs.reserve_editor_call) and
+    settled with the call's real tokens and cost. Returns (job id, None), or (None, a 429
+    JSON refusal) before any engine call."""
+    me = security.session_user(request)
+    dept = (getattr(me, "department", "") or "").strip()
+    try:
+        jid = jobs.reserve_editor_call(
+            seg.source_text or "",
+            seg.document_id,
+            what,
+            department=dept,
+            actor=_actor_email(request),
+            org_id=_my_org_id(request),
+            calls=calls,
+        )
+    except jobs.LiveBudgetRefused as exc:
+        return None, JSONResponse({"ok": False, "error": str(exc)}, status_code=429)
+    return jid, None
+
+
+def _editor_ai_stats(tokens_in, tokens_out, cost_usd, provider: str = "") -> dict:
+    """The settle summary for an editor AI call: real tokens and the ledger's cost."""
+    stats = {
+        "tokens_in": int(tokens_in or 0),
+        "tokens_out": int(tokens_out or 0),
+        "provider_used": {provider: 1} if provider else {},
+    }
+    if cost_usd is not None:
+        stats["cost_usd"] = float(cost_usd)
+    return stats
+
+
+def _editor_ai_settle_stats(tokens_in, tokens_out, cost_usd, provider: str = "", *, failed=False):
+    """#1327: the settle summary, or None when the call failed or booked a cost with no token
+    count (run_completion's failure shape after billed attempts). None keeps the reservation's
+    token estimate on the row, so the department token meter still sees that spend."""
+    if failed or (
+        not int(tokens_in or 0) and not int(tokens_out or 0) and float(cost_usd or 0) > 0
+    ):
+        return None
+    return _editor_ai_stats(tokens_in, tokens_out, cost_usd, provider)
+
+
+def _editor_ai_settle(jid, stats, sink, error: str) -> None:
+    """Settle an editor AI reservation. #1491: a failed call keeps what its attempts billed
+    (the scope's booked cost and the larger of the estimate and the billed tokens), not only
+    the reservation's estimate."""
+    if stats:
+        stats = dict(stats)
+        for key, actual in zip(("tokens_in", "tokens_out"), sink.tokens, strict=True):
+            stats[key] = max(int(stats.get(key) or 0), actual)
+        jobs.settle_live_translate(jid, stats)
+        return
+    tin, tout = sink.tokens
+    jobs.settle_live_translate(
+        jid,
+        None,
+        error=error,
+        partial={"tokens_in": tin, "tokens_out": tout},
+        billed_usd=sink.total,
+    )
+
+
 @router.post("/segments/{seg_id}/tag-repair")
 def segment_tag_repair(seg_id: int, request: Request, session: Session = Depends(get_session)):
     """AI Tagging 1.5c, the HUMAN-REVIEW half: repair one reviewed segment's broken
@@ -867,6 +943,8 @@ def segment_tag_repair(seg_id: int, request: Request, session: Session = Depends
     blocked = _visibility_block(request, session, project)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     # AI opt-out (DPAI-08): refuse before any work when the project opted out.
     from app.kernel import ai_optout
 
@@ -889,7 +967,31 @@ def segment_tag_repair(seg_id: int, request: Request, session: Session = Depends
         )
     if not tag_llm_repair.enabled():
         return JSONResponse({"ok": False, "error": "AI tag repair is turned off."}, status_code=400)
-    rep = tag_llm_repair.repair_stored_segments(session, segment_id=seg_id, apply=True, limit=1)
+    # #1490: at most a few helper calls in flight per caller, org and process.
+    slot = deps.editor_ai_admit(request)
+    if slot is None:
+        return deps.editor_ai_busy_response()
+    try:
+        jid, blocked = _editor_ai_reserve(request, seg, "tag_repair", calls=2)
+        if blocked:
+            return blocked
+        rep = None
+        with spend.cost_scope() as sink:
+            try:
+                rep = tag_llm_repair.repair_stored_segments(
+                    session, segment_id=seg_id, apply=True, limit=1
+                )
+            finally:
+                stats = (
+                    _editor_ai_settle_stats(
+                        rep.get("tokens_in"), rep.get("tokens_out"), rep.get("cost_usd")
+                    )
+                    if rep is not None
+                    else None
+                )
+                _editor_ai_settle(jid, stats, sink, "tag repair failed")
+    finally:
+        slot.release()
     row = (rep["segments"] or [None])[0]
     if row is None:
         return JSONResponse(
@@ -947,6 +1049,8 @@ def segment_alternates(seg_id: int, request: Request, session: Session = Depends
     blocked = _visibility_block(request, session, project)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     # AI opt-out (DPAI-08): refuse before any work when the project opted out.
     from app.kernel import ai_optout
 
@@ -960,20 +1064,46 @@ def segment_alternates(seg_id: int, request: Request, session: Session = Depends
         # #705: no translatable text (only tags / placeholders): the copy is the only right
         # answer, and asking an engine for three of it is spend for nothing.
         return JSONResponse({"alternates": [seg.source_text]})
-    spec = ProviderSpec(
-        provider=project.default_provider, model=config.DEFAULT_MODELS.get(project.default_provider)
-    )
-    prompt = (
-        f"Give 3 distinct alternative {project.source_locale}->{seg.target_locale} "
-        f"translations of:\n{seg.source_text}\nReturn ONLY a JSON array of strings."
-    )
-    res = run_completion(
-        spec,
-        prompt,
-        system="Output only a JSON array of strings.",
-        task="alternates",
-        payload={"text": seg.source_text, "target": seg.target_locale, "n": 3},
-    )
+    # #1490: at most a few helper calls in flight per caller, org and process.
+    slot = deps.editor_ai_admit(request)
+    if slot is None:
+        return deps.editor_ai_busy_response()
+    try:
+        jid, blocked = _editor_ai_reserve(request, seg, "alternates", calls=3)
+        if blocked:
+            return blocked
+        spec = ProviderSpec(
+            provider=project.default_provider,
+            model=config.DEFAULT_MODELS.get(project.default_provider),
+        )
+        prompt = (
+            f"Give 3 distinct alternative {project.source_locale}->{seg.target_locale} "
+            f"translations of:\n{seg.source_text}\nReturn ONLY a JSON array of strings."
+        )
+        res = None
+        with spend.cost_scope() as sink:
+            try:
+                res = run_completion(
+                    spec,
+                    prompt,
+                    system="Output only a JSON array of strings.",
+                    task="alternates",
+                    payload={"text": seg.source_text, "target": seg.target_locale, "n": 3},
+                )
+            finally:
+                stats = None
+                if isinstance(res, dict):
+                    tin, tout = usage_token_counts(res.get("usage"))
+                    stats = _editor_ai_settle_stats(
+                        tin,
+                        tout,
+                        res.get("cost_usd"),
+                        spec.provider or "",
+                        failed=res.get("error") is not None,
+                    )
+                _editor_ai_settle(jid, stats, sink, "alternates call failed")
+    finally:
+        slot.release()
     try:
         alts = json.loads(res["text"])
         if not isinstance(alts, list):

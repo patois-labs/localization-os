@@ -131,10 +131,12 @@
         <form method="post" action="/connectors/connection/{{ conn.id }}/push">
           {% include "_csrf.html" %}<button class="small ghost" type="submit" data-busy-label="{{ t(request, 'busy.pushing') }}"><span aria-hidden="true">⬆</span> Push only</button></form>
       {% endif %}
+      {% if can_delete %}
       <form method="post" action="/connectors/connection/{{ conn.id }}/delete"
             data-action-confirm="Delete this connection? (Its synced project/documents stay.)">
         {% include "_csrf.html" %}
         <button class="small ghost danger-btn" type="submit">Delete</button></form>
+      {% endif %}
     </div>
   </details>
   {% endif %}
@@ -330,6 +332,9 @@
     {% set field_label_1 %}Settings{% endset %}
 {% call m.form_section("connection-fields-1", field_label_1) %}
 
+      <p class="muted small">Once this connection holds a saved credential, only an admin can widen what
+        it reads: anyone else can narrow the content scope settings (types, fields, paths, views, caps)
+        but not add to them, clear them or raise a cap.</p>
       {% for f in spec.config_fields %}
       <label>{{ f.label }}{% if not f.required %} <span class="muted small">(optional)</span>{% endif %}
         <input type="text" name="{{ f.name }}" value="{{ conn.config.get(f.name, '') }}" placeholder="{{ f.placeholder }}" />
@@ -441,6 +446,10 @@
 
   <h3 style="margin-top:1rem">Pending issues
     <span class="muted small">· {{ jira_pending|length }} queued{% if auto_on %} · auto-translate is ON (pushes translate immediately){% endif %}</span></h3>
+  {% if jira_pending_dropped %}
+    <p class="warn-text" role="alert">&#9888; The pending list is full: {{ jira_pending_dropped }} pushed issue key(s)
+      were not recorded. Release the list, or ask an admin to clear it if it holds keys nobody pushed.</p>
+  {% endif %}
   {% if jira_pending %}
     <p class="help">Recorded by verified pushes while auto-translate is off. Release them (translates
       exactly these issues, then clears the list):</p>
@@ -449,6 +458,12 @@
       {% include "_csrf.html" %}
       <button type="submit" data-busy-label="{{ t(request, 'busy.translating') }}">Translate pending now ({{ jira_pending|length }})</button>
     </form>
+    {% if can_delete %}
+    <form method="post" action="/connectors/connection/{{ conn.id }}/jira-clear-pending" style="margin-top:.5rem">
+      {% include "_csrf.html" %}
+      <button type="submit" class="secondary">Clear pending list (admin)</button>
+    </form>
+    {% endif %}
   {% else %}
     <p class="help">No pending issues.{% if not auto_on %} Verified pushes will queue changed issues here.{% endif %}</p>
   {% endif %}

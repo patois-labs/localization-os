@@ -21,6 +21,7 @@
             <td class="muted">{{ s.target_term or '-' }}</td>
             <td class="muted">{{ s.note or '' }}</td>
             <td colspan="2">
+              {% if can_edit_glossary %}
               <form method="post" action="/projects/{{ project.id }}/glossary/add" class="form inline-form">
                 {% include "_csrf.html" %}
                 <input type="hidden" name="source_term" value="{{ s.source_term }}" />
@@ -32,12 +33,17 @@
                 {% endif %}
                 <button type="submit" class="small" aria-label="+ Add to glossary: {{ s.source_term }}">+ Add to glossary</button>
               </form>
+              {% endif %}
             </td>
           </tr>
         {% endfor %}
       {% endcall %}
+    {% if can_edit_glossary %}
     <p class="muted">One-click adds a term to this project's glossary; or add them in bulk
       via CSV import on the <a href="/projects/{{ project.id }}">project page</a>.</p>
+    {% else %}
+    <p class="muted">Adding terms to the project glossary is limited to admins, managers and linguists.</p>
+    {% endif %}
   {% else %}
     {{ m.empty_state('No candidate terms found.') }}
   {% endif %}

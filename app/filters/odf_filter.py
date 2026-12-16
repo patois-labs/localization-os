@@ -148,6 +148,7 @@ def _refuse(msg: str) -> InputLimitError:
 def _open_package(data: bytes) -> zipfile.ZipFile:
     data = bytes(data)
     zip_guard.check(data, "OpenDocument file")
+    zip_guard.check_package_markup(data, "OpenDocument file")
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, ValueError, OSError) as exc:
@@ -181,7 +182,13 @@ def check_odf_budget(raw: bytes) -> None:
     """Pre-parse budget for one XML part: forty tags per allowed segment (the same
     bound as xliff_filter.check_markup_budget), counted at C speed before lxml builds
     a tree roughly ten times the part's size."""
-    if raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS:
+    from app.filters.xml_guard import check_declared_encoding
+
+    check_declared_encoding(raw, what="This OpenDocument file")  # #1213: UTF-7 hides '<'
+    if (
+        raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or zip_guard.attribute_count(raw) > zip_guard.attribute_budget()  # #1374
+    ):
         raise _refuse(
             "This OpenDocument file has far more markup than MAX_DOCUMENT_SEGMENTS allows "
             f"({config.MAX_DOCUMENT_SEGMENTS}). Split it into smaller files."

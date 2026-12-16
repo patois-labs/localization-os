@@ -109,7 +109,7 @@
                 {% if j.type == 'job' and j.kind == 'translate_document' %}<a href="/jobs/{{ j.id }}/leverage">Leverage</a>{% endif %}
                 {% set cr = (j.result or {}).get('tokens_cache_read', 0) %}
                 {% set cw = (j.result or {}).get('tokens_cache_write', 0) %}
-                {% if cr or cw %}
+                {% if (cr or cw) and can_see_ai_spend(current_user(request)) %}
                   <span class="badge" title="Prompt-cache tokens: read is billed ~0.1x, write ~1.25x of normal input">cache: {{ cr }} read / {{ cw }} write</span>
                 {% endif %}
               {% endif %}

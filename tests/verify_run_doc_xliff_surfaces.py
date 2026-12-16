@@ -475,10 +475,9 @@ def test_run_view_banner_escapes_reflected_segment_id():
     assert r.status_code == 303, (r.status_code, r.text[:200])
     landed = c.get(r.headers["location"])
     assert landed.status_code == 200, (landed.status_code, landed.text[:200])
-    assert "never sent" in landed.text, "the refusal reason (which reflects the id) must render"
-    assert "&lt;img src=x" in landed.text, (
-        "the reflected attacker id must appear HTML-ESCAPED on the landed page"
-    )
+    assert "never sent" in landed.text, "the refusal reason must render"
+    # #1180: the vendor's id is not shown at all (only the product's words), escaped or not
+    assert "img src=x" not in landed.text, "the vendor-written id must not reach the page"
     assert xss not in landed.text, (
         "the RAW <img> tag must NEVER reach the page -- the err banner must not be `| safe`"
     )

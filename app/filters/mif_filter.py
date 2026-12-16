@@ -75,6 +75,7 @@ _LEX_RE = re.compile(
     re.X | re.S,
 )
 _ATOM_RE = re.compile(r"[^\s<>`#']+")
+_FACET_RE = re.compile(r"[=&][^\n\r]*")
 
 #: Target locale -> FrameMaker language keyword (PgfLanguage / FLanguage). The list is
 #: the MIF Reference's PgfLanguage keyword list (FrameMaker 2019+, "Pgf statement").
@@ -215,7 +216,23 @@ def _parse_tree(text: str) -> _Node:
     root = _Node("", 0)
     stack = [root]
     pos, n = 0, len(text)
+    # #1041: whether only blanks lie between the last newline and `pos`, kept as tokens
+    # are consumed. A facet was matched to the end of the line and then the line was
+    # rescanned back to its start for every '=' or '&' atom, so one long line of '=a'
+    # atoms made the lexer quadratic.
+    at_line_start = True
     while pos < n:
+        if text[pos] in "=&":
+            if at_line_start:
+                m = _FACET_RE.match(text, pos)  # an inset facet line: skipped
+            else:
+                # Not at the start of a line: an ordinary atom such as `=x` inside a
+                # statement. Lex it as an atom so a later `>` on the line still closes.
+                m = _ATOM_RE.match(text, pos)
+                stack[-1].args.append(("atom", m.start(), m.end()))
+            at_line_start = False
+            pos = m.end()
+            continue
         m = _LEX_RE.match(text, pos)
         if m is None:
             raise ValueError(
@@ -236,15 +253,15 @@ def _parse_tree(text: str) -> _Node:
                 )
             node = stack.pop()
             node.end = m.end()
-        elif kind == "facet":
-            line_start = text.rfind("\n", 0, pos) + 1
-            if text[line_start:pos].strip():
-                # Not at the start of a line: an ordinary atom such as `=x` inside a
-                # statement. Lex it as an atom so a later `>` on the line still closes.
-                m = _ATOM_RE.match(text, pos)
-                stack[-1].args.append(("atom", m.start(), m.end()))
         elif kind in ("str", "atom"):
             stack[-1].args.append((kind, m.start(), m.end()))
+        if kind == "ws":
+            at_line_start = at_line_start or "\n" in m.group(0)
+        elif kind == "str":
+            nl = text.rfind("\n", m.start(), m.end())
+            at_line_start = nl >= 0 and not text[nl + 1 : m.end()].strip()
+        else:
+            at_line_start = False
         pos = m.end()
     if len(stack) != 1:
         raise ValueError(
@@ -329,7 +346,7 @@ def _font_props(text: str, node: _Node) -> dict[str, str] | None:
     """A Font statement as {property: value} (whitespace-normalised raw text). An empty
     FTag (no character format) is the paragraph default and is left out. None when the
     statement has loose arguments instead of a property list."""
-    if node.args:
+    if node.args or len(node.children) > _MAX_FONT_PROPS:  # #1206: bounded state copies
         return None
     props: dict[str, str] = {}
     for c in node.children:
@@ -393,6 +410,10 @@ def _pgf_font(text: str, pgf: _Node) -> tuple[str | None, dict[str, str] | None]
     return tag, font
 
 
+_MAX_FONT_PROPS = 64  # property statements in one Font; more is a point token (#1206)
+_MAX_FONT_DEPTH = 16  # open font changes _pair_fonts tracks in one paragraph (#1206)
+
+
 def _pair_fonts(text: str, items: list, fonts: list[int], base: dict) -> dict[int, int]:
     """{opener item index: closer item index} for the paragraph's font changes that a
     later Font statement restores (#680). A restore of an outer change while an inner
@@ -413,7 +434,9 @@ def _pair_fonts(text: str, items: list, fonts: list[int], base: dict) -> dict[in
                 state = before
                 break
         else:
-            if g != state:
+            # #1206: past _MAX_FONT_DEPTH open changes a further one stays a point token, so
+            # each Font checks a bounded stack (the scan was O(n^2) for n distinct Fonts).
+            if g != state and len(stack) < _MAX_FONT_DEPTH:
                 stack.append((i, state, g))
                 state = {**state, **g}
     return pairs
@@ -621,9 +644,13 @@ def _drop_empty_pairs(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
 def _render(doc: _Doc, p: _Para, translated: str) -> str:
     text, nl = doc.text, doc.nl
     first_line = p.lines[0]
-    line_start = text.rfind("\n", 0, first_line.start) + 1
-    ind = text[line_start : first_line.start]
-    ind = ind if not ind.strip() else ""
+    # The indent: the whitespace back to the line's LF. #1262: step back over it instead of
+    # rfind of an LF, which scanned a CR-only file back to its start for every paragraph.
+    line_start = first_line.start
+    while line_start > 0 and text[line_start - 1] != "\n" and text[line_start - 1].isspace():
+        line_start -= 1
+    at_bol = line_start == 0 or text[line_start - 1] == "\n"
+    ind = text[line_start : first_line.start] if at_bol else ""
     cind = ind + " "
     body: list[str] = []
     rect_done = False

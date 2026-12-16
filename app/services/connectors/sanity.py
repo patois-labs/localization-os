@@ -56,6 +56,7 @@ import re
 import httpx
 
 from app.filters import sanity_portable_text as pt
+from app.filters.base import InputLimitError
 from app.services.connectors import flow, harvest, idmap, webhooks  # noqa: F401
 from app.services.connectors.base import (
     Connector,
@@ -632,7 +633,12 @@ class SanityConnector(Connector, ConnectorPlugin):
                         continue
                 plain[name] = sv
             elif pt.is_portable_text(sv):
-                if not pt.extract(sv) and not scope_only:
+                try:
+                    pt_units = pt.extract(sv)
+                except InputLimitError as exc:  # #1026: nested too deep to walk
+                    skipped[name] = str(exc)
+                    continue
+                if not pt_units and not scope_only:
                     skipped[name] = "no translatable text in the Portable Text"
                     continue
                 if not allow and _name_looks_id(name):
@@ -1033,13 +1039,18 @@ def _extra_held(prep, loc, mapping):
 def _build_payload(prep, loc, seg0_target, mapping):
     """{field: translated value} for the fields translated THIS run. A held-back field is OMITTED,
     never source-seeded, so the delta write keeps the stored translation (taxonomy B)."""
+    from app.filters.md_safety import inert_field
+
+    # #1219 (as #938 in the other CMS connectors): a string field may be rendered as HTML or
+    # markdown, so markup or a script link the source value lacks is written as text
+    src = {u.p_index: u.text for u in prep.body_units}
     out: dict = {}
     tf = prep.extra["title_field"]
     if tf is not None and seg0_target is not None:
-        out[tf] = seg0_target
+        out[tf] = inert_field(prep.title_text, seg0_target, True)
     for name in prep.extra["body_names"]:
         if name in mapping:
-            out[name] = mapping[name]
+            out[name] = inert_field(src.get(name, ""), mapping[name], True)
     docs, _held = _rich_rebuild(prep, mapping)
     out.update(docs)
     if prep.extra.get("model") == "document":

@@ -157,16 +157,24 @@ def test_med3_root_path():
     try:
         for prefix in ("", "/tms"):
             req = request(prefix + "/routing", root_path="/tms")
-            assert asyncio.run(_feature_gate(req, reachable)).status_code == 404
+            # security run 4 (#1349): an anonymous caller with the wall on is passed to the
+            # wall, so the gate's own root_path handling is proven for a signed-in caller.
+            with patch.object(security, "session_user", return_value=object()):
+                assert asyncio.run(_feature_gate(req, reachable)).status_code == 404
+            assert asyncio.run(_feature_gate(req, reachable)).status_code == 200
             req = request(prefix + "/api/projects", root_path="/tms")
-            assert asyncio.run(_security_audit(req, reachable)).status_code == 200
+            # #1628: the anonymous /api wall now answers inside this layer. A 401 JSON (not
+            # the 303 login wall) proves the root_path-normalized path was seen as /api.
+            response = asyncio.run(_security_audit(req, reachable))
+            assert response.status_code == 401 and response.media_type == "application/json"
             assert _error_page(req, 503, "busy").media_type == "application/json"
             response = asyncio.run(_write_contention_error(req, WriteContentionError()))
             assert response.status_code == 503 and response.media_type == "application/json"
             req = request(prefix + "/customers", root_path="/tms", method="POST")
             _audit_mutating_request(req)
             assert audit.recent()[0].action == "POST /customers"
-            assert TestClient(app, root_path="/tms").get(prefix + "/routing").status_code == 404
+            r = TestClient(app, root_path="/tms").get(prefix + "/routing", follow_redirects=False)
+            assert r.status_code == 303 and "/auth/login" in r.headers["location"], r.headers
     finally:
         settings.set_many({"routing_enabled": "1"})
 
@@ -727,8 +735,10 @@ def test_host_and_route_matrix():
     async def public(req):
         return Response("public")
 
-    for path in ("/health", "/static/a.css", "/auth/login", "/api/projects", "/metrics"):
+    for path in ("/health", "/static/a.css", "/auth/login", "/metrics"):
         assert asyncio.run(_security_audit(request(path), public)).status_code == 200
+    # #1628: an anonymous /api request is refused by this layer before any route runs.
+    assert asyncio.run(_security_audit(request("/api/projects"), public)).status_code == 401
     assert c.get("/api/projects").status_code == 401
     u = security.get_by_email("ingress-admin")
     _, token = apikeys.create_key(u.id, "ingress", scopes="api docs admin")

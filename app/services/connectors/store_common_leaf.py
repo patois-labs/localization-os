@@ -6,6 +6,7 @@ Documented in: docs/architecture/connectors.md
 from __future__ import annotations
 
 import logging
+import re
 import threading
 
 from cryptography.fernet import Fernet
@@ -24,6 +25,31 @@ from app.models import (
 from app.services import ids
 
 log = logging.getLogger("loc_tms.connectors")
+
+# #1117: what a blocked or unresolvable target says (egress refusal, pinned-dial lookup
+# failure, resolver error text). Each outcome used to read differently, so a connector test
+# told a linguist whether an internal name exists and which address class it has.
+_TARGET_OUTCOME_RE = re.compile(
+    r"Blocked target|pre-connect check|resolved to no address|egress_private_allowlist|"
+    r"Name or service not known|nodename nor servname|getaddrinfo|"
+    r"Temporary failure in name resolution|No address associated",
+    re.IGNORECASE,
+)
+TARGET_UNREACHABLE = (
+    "Blocked or unreachable target: the server could not connect to this address. "
+    "An admin can see the reason in the server log."
+)
+
+
+def target_safe(message, cid=None) -> str:
+    """#1277: the one text every connector path shows or stores for a blocked or
+    unresolvable target (pull, push, sync, rotate, OAuth start, the status line and the run
+    log); the detail goes to the server log only."""
+    text = str(message or "")
+    if _TARGET_OUTCOME_RE.search(text):
+        log.warning("connector %s: target blocked or unreachable: %s", cid, text[:500])
+        return TARGET_UNREACHABLE
+    return text
 
 
 # --- secret encryption ---
@@ -120,8 +146,12 @@ def is_lane(conn) -> bool:
 
 
 def get(cid: int) -> Connection | None:
+    from app.services.connectors import run_ctx
+
     with Session(engine) as s:
-        return s.get(Connection, cid)
+        row = s.get(Connection, cid)
+    # #1216 #1275: a run pinned to this id reads a different (reused-id) row as missing
+    return None if run_ctx.pin_refuses(cid, row) else row
 
 
 def _coerce_id(value):
@@ -316,6 +346,12 @@ def delete(cid: int) -> str | None:
             # has no dependency edge to order a single commit's DELETEs by and could
             # emit DELETE connection first, tripping the FK. The flush pins order.
             s.flush()
+            # Jobs that name this connection (scheduler, webhook and connector runs) go with
+            # it: SQLite reuses connection ids, and a pseudo-actor job resolves its org through
+            # the connection, so another org's new connection would inherit them.
+            from app.services import jobs as _jobs
+
+            _jobs.purge_jobs_naming(s, "connection_id", cid)
             s.delete(conn)
             s.commit()
     for lane_id in sorted(lane_ids):
@@ -324,14 +360,18 @@ def delete(cid: int) -> str | None:
 
 
 def _log(cid: int, direction: str, ok: bool, count: int, message: str, actor: str) -> None:
+    from app.services.connectors import run_ctx
+
     with Session(engine) as s:
+        if run_ctx.pin_active(cid) and run_ctx.pin_refuses(cid, s.get(Connection, cid)):
+            return  # #1216 #1275: never log a run onto the row that reused its id
         s.add(
             SyncLog(
                 connection_id=cid,
                 direction=direction,
                 ok=ok,
                 count=count,
-                message=message[:500],
+                message=target_safe(message, cid)[:500],
                 actor=actor,
             )
         )

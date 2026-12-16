@@ -90,6 +90,25 @@ def _gate_release_mask_in_scope(
     return [p == t for p, t in zip(parts, unit_texts, strict=True)]
 
 
+def _step_cache_prefix(prompt, template, ctx, brief_block, *, per_segment_front) -> int | None:
+    """The cache_prefix of one llm_agent step call: how many leading characters of `prompt`
+    are the same for every segment of the run. The assembled prompt is
+    brief -> TM examples -> memory -> feedback -> injected context/guide -> template, so the
+    head is the brief, plus (when no per-segment block sits in front) the injected context
+    and guide and the template up to its first per-segment placeholder. None when there is
+    no head or the prompt does not start with it (the call is then unchanged)."""
+    head = ""
+    if not per_segment_front:
+        head = _inject_missing_prefixes(
+            template, "", ctx.get("context", ""), ctx.get("style_guide", "")
+        ) + prompts.step_prompt_head(template, ctx)
+    if brief_block:
+        head = brief_block + "\n\n" + head
+    if head.strip() and len(prompt) > len(head) and prompt.startswith(head):
+        return len(head)
+    return None
+
+
 def _run_step_on_segment(
     spec: ProviderSpec,
     template: str,
@@ -386,6 +405,13 @@ def _run_step_on_segment(
         # Change 1: append the correction-loop LQA findings at the very END (freshest
         # task instruction nearest the output); "" for a non-fix step / no findings.
         prompt = prompt + findings_suffix
+        _cp = _step_cache_prefix(
+            prompt,
+            template,
+            ctx,
+            brief_block,
+            per_segment_front=bool(feedback_block or memory_block or tm_examples_block),
+        )
         # GitHub #43 (see the FULL_TEXT twin): language pair unconditionally, notation
         # keyed on THIS segment's own tokens. `seg_text` is the pre-mask working text;
         # `source_locale` rides base_ctx (this function is session-free by contract).
@@ -415,6 +441,7 @@ def _run_step_on_segment(
             payload={"text": eng_text, "target": locale, "glossary": _seg_mt_terms},
             tap_meta=tap_meta,
             images=images if _ci == 0 else None,
+            cache_prefix=_cp,
         )
         # run-190 Item D: OVER-TRANSLATION (page-dump) HARD guard. When an llm_agent step's
         # candidate for this chunk looks like the WHOLE PAGE (fence / cross-language table /

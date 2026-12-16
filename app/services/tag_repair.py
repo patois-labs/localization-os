@@ -85,10 +85,13 @@ def _dedup(source: str, target: str) -> str | None:
     kept_seen: Counter = Counter()
     allowed = {t: src_ct[t] for t in surplus}
     out_parts: list[str] = []
+    last = ""  # the last character emitted so far (never re-join the prefix: #896)
     idx = 0
     for m in segment._PLACEHOLDER_RE.finditer(target):
         tok = m.group(0)
-        out_parts.append(target[idx : m.start()])
+        gap = target[idx : m.start()]
+        out_parts.append(gap)
+        last = gap[-1:] or last
         idx = m.end()
         if tok in remaining and remaining[tok] > 0:
             kept_seen[tok] += 1
@@ -98,11 +101,11 @@ def _dedup(source: str, target: str) -> str | None:
                 # horizontal space on BOTH sides, drop the one that now follows so the
                 # seam does not read as a doubled space. Targeted (only the removal
                 # site) so unrelated whitespace elsewhere is untouched.
-                prev = "".join(out_parts)
-                if prev[-1:] in (" ", "\t") and idx < len(target) and target[idx] in (" ", "\t"):
+                if last in (" ", "\t") and idx < len(target) and target[idx] in (" ", "\t"):
                     idx += 1
                 continue  # drop this surplus copy
         out_parts.append(tok)
+        last = tok[-1:]
     out_parts.append(target[idx:])
     return "".join(out_parts)
 

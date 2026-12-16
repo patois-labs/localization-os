@@ -3,8 +3,12 @@
 Documented in: docs/architecture/surfaces-and-parity.md
 """
 
+import asyncio
 import base64
+import contextvars
 import json
+import re
+import threading
 from functools import wraps
 
 from fastapi import Request
@@ -35,7 +39,7 @@ from app.models import (
 )
 from app.web import deps
 from app.web.route_path import route_path
-from app.web.streaming import retry_after, stream_slot
+from app.web.streaming import long_hold, principal_for, retry_after, stream_slot
 
 _NOT_FOUND = {"ok": False, "error": "not found"}
 
@@ -84,8 +88,10 @@ def _role_block(ident, predicate, body=_FORBIDDEN):
     fails `predicate` (security.can_write / can_manage / can_tune_ai / can_review),
     else None. `body` lets a stricter gate name its required role (e.g. _review_block);
     it defaults to the generic role refusal. No-op when the login wall is off (mirrors
-    the web routes' `auth_required()` guard) so single-tenant behavior is unchanged."""
-    if not security.auth_required():
+    the web routes' `auth_required()` guard) so single-tenant behavior is unchanged.
+    The trust principal is the exception (#872): its role is the operator's declared
+    LOC_TMS_TRUST_ROLE, which must hold on a loopback embedded install with the wall off."""
+    if not security.auth_required() and (ident or {}).get("auth_kind") != "trust":
         return None
     if predicate((ident or {}).get("user")):
         return None
@@ -163,8 +169,38 @@ def _gate(request: Request):
         return None, None, blocked
     ident["_cust_id"] = deps._ident_customer_id(ident)
     org_id = deps._ident_org_id(ident)
-    blocked = _path_project_block(request, ident, org_id)
+    blocked = _path_project_block(request, ident, org_id) or _key_run_block(request, ident)
     return ident, org_id, blocked
+
+
+def _key_run_block(request, ident):
+    """404 for a /api/runs/{run_id}... door whose run is over a key project's internal
+    namespace document, when the caller may not reach that document (#907).
+
+    Such a run shows and edits key text, so it takes what the key routes take: the `keys`
+    scope (a docs-only token reaches no key internals, as `_visible_document` rules), and,
+    while the project holds a key hidden from translators, a manager-and-up caller (the
+    rule `keys.launch_translation` applies to a below-manager launch)."""
+    params = request.path_params
+    if "run_id" not in params or not route_path(request.scope).startswith("/api/runs/"):
+        return None
+    rid = _int_id(params["run_id"])
+    if rid is None:
+        return None
+    from app.kernel import apikeys
+
+    with Session(_db.relief_engine_or(engine)) as session:
+        run = session.get(WorkflowRun, rid)
+        doc = session.get(Document, run.document_id) if run is not None else None
+        if not keys_svc.is_internal_key_document(doc):
+            return None
+        has_keys_scope = "keys" in apikeys.scope_set((ident or {}).get("scopes", ""))
+        sees_hidden = (not security.auth_required()) or security.can_manage(
+            (ident or {}).get("user")
+        )
+        if not has_keys_scope or keys_svc.run_doc_hides_keys(session, doc, sees_hidden=sees_hidden):
+            return JSONResponse(_NOT_FOUND, status_code=404)
+    return None
 
 
 def _path_project_block(request, ident, org_id):
@@ -728,9 +764,17 @@ def _stream_wait_route(handler):
         body = await _json(request)
         if not body.get("wait"):
             return await handler(*args, **kwargs)
-        async with stream_slot() as admitted:
-            request.state.stream_wait_admitted = admitted
-            response = await handler(*args, **kwargs)
+        # #1243: a wait is a long holder: per-principal (and per-org) cap and only the long
+        # half of the stream pool. Over the cap or with the half full, the launch still
+        # happens and answers waited:false (poll it), the same arm as a saturated pool.
+        async with long_hold(*await principal_for(request.scope)) as refused:
+            if refused is None:
+                async with stream_slot() as admitted:
+                    request.state.stream_wait_admitted = admitted
+                    response = await _until_disconnect(request, handler(*args, **kwargs))
+            else:
+                admitted = request.state.stream_wait_admitted = False
+                response = await handler(*args, **kwargs)
             if not admitted and isinstance(response, JSONResponse) and response.status_code == 200:
                 out = json.loads(response.body)
                 if out.get("run_id"):
@@ -762,6 +806,36 @@ def _stream_wait_route(handler):
     return wrapped
 
 
+#: #1243: set when the client of a wait=true request left; the drain stops polling then.
+_wait_abort: contextvars.ContextVar = contextvars.ContextVar("loc_wait_abort", default=None)
+#: How often a waiting request checks that its client is still there.
+_WAIT_DISCONNECT_CHECK_S = 1.0
+
+
+async def _until_disconnect(request: Request, work):
+    """Await `work` (a wait=true handler) while watching the client: when it disconnects,
+    the run drain in the worker thread stops at its next poll and gives its stream tokens
+    back (#1243). The run itself carries on; only the waiting ends."""
+    abort = threading.Event()
+    marker = _wait_abort.set(abort)
+
+    async def watch():
+        while not abort.is_set():
+            await asyncio.sleep(_WAIT_DISCONNECT_CHECK_S)
+            try:
+                if await request.is_disconnected():
+                    abort.set()
+            except Exception:
+                return
+
+    watcher = asyncio.create_task(watch())
+    try:
+        return await work
+    finally:
+        watcher.cancel()
+        _wait_abort.reset(marker)
+
+
 def _drain_run_to_terminal(run_id: int) -> dict:
     """Poll a launched run to a terminal/paused state and fold the observer's events into
     the finished-run summary shape the `wait=true` response returns:
@@ -784,9 +858,17 @@ def _drain_run_to_terminal(run_id: int) -> dict:
         "paused_step": None,
         "error": None,
     }
+    abort = _wait_abort.get()
     for _run, ev in orchestrator.observe_run(
-        run_id, poll_interval=_WAIT_POLL_INTERVAL_S, max_seconds=_WAIT_POLL_CEILING_S
+        run_id,
+        poll_interval=_WAIT_POLL_INTERVAL_S,
+        max_seconds=_WAIT_POLL_CEILING_S,
+        heartbeat_s=_WAIT_DISCONNECT_CHECK_S if abort is not None else None,
     ):
+        if abort is not None and abort.is_set():
+            break  # #1243: the client left; stop waiting (the run carries on)
+        if ev is None:
+            continue
         t = ev.get("type")
         if t == "step":
             summary["steps"].append(ev)
@@ -817,7 +899,16 @@ def _drain_run_to_terminal(run_id: int) -> dict:
 
 # AI spend and token fields on run and batch JSON are manager-and-above data (ADR 0042, #540
 # on the web pages, #574 here): the same figures the run page hides below manager.
-_SPEND_FIELDS = frozenset({"cost_usd", "tokens_in", "tokens_out", "total_cost_usd", "run_cost_usd"})
+_SPEND_FIELDS = frozenset(
+    {
+        "cost_usd",
+        "tokens_in",
+        "tokens_out",
+        "total_cost_usd",
+        "run_cost_usd",
+        "estimated_cost_usd",  # #832
+    }
+)
 
 
 def _sees_spend(ident) -> bool:
@@ -851,9 +942,174 @@ def _batch_wait_response(batch_id, *, detail=False, retried=None, ident=None):
 
 
 # --- helpers -----------------------------------------------------------------
-async def _json(request: Request) -> dict:
+#: #1073: a JSON body larger than this is parsed in the bounded worker pool, never on the
+#: event loop (json.loads holds the loop, and every other request, for seconds on a big body).
+JSON_INLINE_MAX = 64 * 1024
+
+
+#: #1407: the most fields a JSON body over REQUEST_MAX_JSON_BODY_BYTES may carry.
+UPLOAD_JSON_MAX_FIELDS = 64
+UPLOAD_JSON_SHAPE_MESSAGE = (
+    "A JSON body this large may only be a flat object of fields (the file as one base64 "
+    "string). Send structured data in smaller requests, or the file as a multipart upload."
+)
+_JSON_WS = " \t\n\r"
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?")
+_JSON_LITERALS = {"true": True, "false": False, "null": None}
+
+
+class UploadJsonShapeError(ValueError):
+    """#1407: a large JSON body that is not a flat object of scalar fields."""
+
+
+#: #1607: the longest string value of a large JSON body that may hold characters above
+#: U+00FF, and the most raw non-ASCII bytes such a body may carry (names, not content).
+UPLOAD_JSON_WIDE_MAX = 64 * 1024
+UPLOAD_JSON_RAW_NON_ASCII_MAX = 64 * 1024
+UPLOAD_JSON_WIDE_MESSAGE = (
+    "A JSON body this large may carry non-Latin text only in short fields. Send the file "
+    "base64-encoded, or as a multipart upload."
+)
+_JSON_STR_BODY = re.compile(r'(?:[^"\\]++|\\.)*+')
+_JSON_WIDE_ESCAPE = re.compile(r"\\u(?!00)[0-9a-fA-F]{4}")
+_NON_ASCII_RUN = re.compile(rb"[\x80-\xff]+")
+_ASCII_BYTES = bytes(range(128))
+
+
+def _ascii_escaped(raw: bytes) -> bytes:
+    """#1607: a UTF-8 body with its (few) raw non-ASCII characters rewritten as JSON \\u
+    escapes, so it decodes to a one-byte-per-character str. Non-ASCII can only be valid
+    inside a JSON string, where the escape means the same character."""
+    if len(raw.translate(None, _ASCII_BYTES)) > UPLOAD_JSON_RAW_NON_ASCII_MAX:
+        raise UploadJsonShapeError(UPLOAD_JSON_WIDE_MESSAGE)
+    if json.detect_encoding(raw) not in ("utf-8", "utf-8-sig"):
+        raise UploadJsonShapeError(UPLOAD_JSON_WIDE_MESSAGE)
+    return _NON_ASCII_RUN.sub(
+        lambda m: json.dumps(m.group().decode("utf-8")).encode("ascii")[1:-1], raw
+    )
+
+
+def _loads_flat(raw: bytes) -> dict:
+    """#1407: parse a JSON body over REQUEST_MAX_JSON_BODY_BYTES. Only the base64 import
+    routes get a body that large, and theirs is a flat object of scalar fields, so this
+    parses exactly that and refuses anything else at the first nested container (or past
+    UPLOAD_JSON_MAX_FIELDS fields) before building it. A body of tiny containers costs
+    json.loads about 24 times its size in memory; here memory stays about the size of
+    the strings. Strings use the stdlib C scanner, so a legitimate upload parses as fast
+    as json.loads."""
+    from json.decoder import scanstring
+
+    # #1607: one character above U+00FF makes Python store the whole str at 2 or 4 bytes
+    # a character, so a raw one would widen the decoded body and a raw or \u-escaped one
+    # would widen the value holding it. Raw non-ASCII (a file name, a namespace) is
+    # rewritten as \u escapes first, so the body text stays one byte a character, and a
+    # LARGE string value may carry no escape above U+00FF (checked before it is built).
+    if not raw.isascii():
+        raw = _ascii_escaped(raw)
+    text = raw.decode("ascii")
+    del raw
+    n = len(text)
+
+    def skip(i):
+        while i < n and text[i] in _JSON_WS:
+            i += 1
+        return i
+
+    i = skip(0)
+    if i < n and text[i] == "\ufeff":
+        raise ValueError("Unexpected UTF-8 BOM")
+    if i >= n or text[i] != "{":
+        raise UploadJsonShapeError(UPLOAD_JSON_SHAPE_MESSAGE)
+    out: dict = {}
+    i = skip(i + 1)
+    if i < n and text[i] == "}":
+        i += 1
+    else:
+        while True:
+            if len(out) >= UPLOAD_JSON_MAX_FIELDS:
+                raise UploadJsonShapeError(UPLOAD_JSON_SHAPE_MESSAGE)
+            if i >= n or text[i] != '"':
+                raise ValueError(f"Expecting property name at {i}")
+            key, i = scanstring(text, i + 1)
+            i = skip(i)
+            if i >= n or text[i] != ":":
+                raise ValueError(f"Expecting ':' at {i}")
+            i = skip(i + 1)
+            ch = text[i] if i < n else ""
+            if ch == '"':
+                end = _JSON_STR_BODY.match(text, i + 1).end()
+                if end - i > UPLOAD_JSON_WIDE_MAX and _JSON_WIDE_ESCAPE.search(text, i, end):
+                    raise UploadJsonShapeError(UPLOAD_JSON_WIDE_MESSAGE)
+                value, i = scanstring(text, i + 1)
+            elif ch in ("{", "["):
+                raise UploadJsonShapeError(UPLOAD_JSON_SHAPE_MESSAGE)
+            else:
+                word = next((w for w in _JSON_LITERALS if text.startswith(w, i)), None)
+                if word is not None:
+                    value = _JSON_LITERALS[word]
+                    i += len(word)
+                else:
+                    m = _JSON_NUMBER.match(text, i)
+                    if m is None:
+                        raise ValueError(f"Expecting value at {i}")
+                    value = json.loads(m.group(0))
+                    i = m.end()
+            out[key] = value
+            i = skip(i)
+            if i < n and text[i] == ",":
+                i = skip(i + 1)
+                continue
+            if i < n and text[i] == "}":
+                i += 1
+                break
+            raise ValueError(f"Expecting ',' delimiter at {i}")
+    if skip(i) != n:
+        raise ValueError(f"Extra data at {i}")
+    return out
+
+
+async def _loads(raw: bytes):
+    """json.loads of a request body; off the event loop when it is not small. No worker
+    free: a retryable 503 (nothing was done). A body over REQUEST_MAX_JSON_BODY_BYTES (only
+    a base64 import route accepts one, #1246) must be a flat object of fields: anything
+    else is a 413 before it is built (#1407)."""
+    if len(raw) <= JSON_INLINE_MAX:
+        return json.loads(raw)
+    from fastapi import HTTPException
+
+    from app import config
+    from app.web.deps import UPLOAD_CAPACITY_MESSAGE, WorkerBusy, offload_parse
+
+    parse = _loads_flat if len(raw) > config.REQUEST_MAX_JSON_BODY_BYTES else json.loads
     try:
-        body = await request.json()
+        return await offload_parse(parse, raw)
+    except UploadJsonShapeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except WorkerBusy:
+        raise HTTPException(
+            status_code=503, detail=UPLOAD_CAPACITY_MESSAGE, headers={"Retry-After": "5"}
+        ) from None
+
+
+async def _off_loop(work, request: Request):
+    """#1320: run a route's blocking DB and CPU work (`work`, a sync callable that returns
+    the response) in the bounded worker pool, never inline on the event loop, so one large
+    approve, add-locale or TM scan cannot stall every other request. #1403: the work is
+    data-sized, so it is a capped long holder (deps.offload_long): one key or org cannot
+    fill the pool. Over its cap: 429; no worker free: the retryable 503 (nothing was done)."""
+    try:
+        return await deps.offload_long(request, work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
+
+
+async def _json(request: Request) -> dict:
+    from fastapi import HTTPException
+
+    try:
+        body = await _loads(await request.body())
+    except HTTPException:
+        raise
     except Exception:
         return {}
     return body if isinstance(body, dict) else {}
@@ -869,7 +1125,7 @@ async def _json_object(request: Request):
     if not raw.strip():
         return {}, None
     try:
-        body = json.loads(raw)
+        body = await _loads(raw)
     except ValueError:
         return None, JSONResponse(
             {"ok": False, "error": "request body is not valid JSON (send a JSON object)."},
@@ -922,11 +1178,15 @@ def glossary_import_error_response(exc: Exception) -> JSONResponse:
     )
 
 
-def _b64(raw):
-    if not raw:
+async def _b64(raw):
+    from fastapi import HTTPException
+
+    if not isinstance(raw, str) or not raw:
         return None
     try:
-        return base64.b64decode(raw)
+        return await deps.offload_parse(base64.b64decode, raw)
+    except deps.WorkerBusy as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     except Exception:
         return None
 
@@ -1009,7 +1269,14 @@ def _mock_spend_block_for_doc(s, project, locale, caller_provider):
             eff = pair_providers.resolve_provider(s, project, project.source_locale, locale).lower()
         except Exception:
             return None
-    if eff != "mock" and not providers.provider_is_live(eff):
+    # #914: under multi-org a caller-named engine:<id> of another org answers exactly like a
+    # dead one (the same 409), so the A/B and image doors never run or enumerate it.
+    from app.kernel import engines as _engines
+
+    foreign = bool(caller_provider) and _engines.ref_foreign_to_org(
+        str(caller_provider).strip(), getattr(project, "org_id", None)
+    )
+    if eff != "mock" and (foreign or not providers.provider_is_live(eff)):
         return JSONResponse(
             {
                 "ok": False,

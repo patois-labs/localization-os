@@ -372,21 +372,29 @@ def _iter_units(
     counter = 0  # per-block token id (shared paired+point -> unique)
     scope = _translate_scope(tokens)
     run_id = 0  # #734: id of the point token the current no-translate run extends, or 0
+    # #1258: a run's pieces, joined once in flush(); += on the dict value copied the whole
+    # run for every tag in it (quadratic).
+    run_parts: dict[str, list[str]] = {}
 
     def protect(ti: int, tok: str) -> None:
         nonlocal counter, run_id
         if run_id:
-            inline_map[str(run_id)]["point"] += tok
+            run_parts[str(run_id)].append(tok)
         else:
             counter += 1
             run_id = counter
             inline_map[str(counter)] = {"point": str(tok)}
+            run_parts[str(counter)] = [str(tok)]
             buf_parts.append(_Ph(ph_point("x", counter)))
         buf_indices.append(ti)
 
     def flush():
         nonlocal buf_parts, buf_indices, inline_map, stack, counter, run_id
         run_id = 0
+        for key, parts in run_parts.items():
+            if len(parts) > 1:
+                inline_map[key]["point"] = "".join(parts)
+        run_parts.clear()
         if buf_indices:
             # #814.1: the unit's own codes skip the numbers token look-alike text in it uses
             reserved = reserved_numbers("".join(p for p in buf_parts if not isinstance(p, _Ph)))
@@ -889,6 +897,18 @@ def escape_fragment_translation(
     return "".join(out)
 
 
+_TAG_START = re.compile(r"<[A-Za-z!/?]")
+
+
+def escape_added_markup(original: str, target: str, template_pattern=None) -> str:
+    """``escape_fragment_translation`` for a whole field a connector writes back raw (#876,
+    #881): a target with nothing that can open a tag (``Size < 10``) is written as it is;
+    otherwise only the original's own tags stay markup."""
+    if not _TAG_START.search(target):
+        return target
+    return escape_fragment_translation(original, target, template_pattern)
+
+
 # --- accessibility: alt text units, target language, missing-alt findings ---------
 # Attributes whose value is HUMAN text a screen reader speaks, per element. They are
 # extracted as `a11y:*` units APPENDED after every body unit (see app/filters/a11y.py),
@@ -1061,7 +1081,7 @@ def _apply_attr_units(
 
 def _missing_alt_findings(tokens: list[str], units: list[dict]) -> tuple[int, list[dict]]:
     """(image count, findings) for <img> elements whose alt is missing or blank."""
-    spans = [(u["start"], u["end"], k) for k, u in enumerate(units)]
+    anchor = a11y.AnchorIndex([(u["start"], u["end"], k) for k, u in enumerate(units)])  # #860
     count = 0
     found: list[dict] = []
     for ti, name in _iter_start_tags(tokens):
@@ -1069,13 +1089,15 @@ def _missing_alt_findings(tokens: list[str], units: list[dict]) -> tuple[int, li
             continue
         count += 1
         attrs = {a: raw for a, _s, _e, raw in _tag_attrs(tokens[ti])}
+        if len(found) >= a11y.MAX_MISSING_ALT:  # #865: the count stays exact
+            continue
         src = _html.unescape(attrs.get("src", "")).rsplit("/", 1)[-1]
         if "alt" not in attrs and _BARE_ALT_RE.search(tokens[ti]) is None:
-            found.append(a11y.missing_alt("missing", a11y.anchor_for(ti, spans), src))
+            found.append(a11y.missing_alt("missing", anchor(ti), src))
         elif "alt" not in attrs and _UNQUOTED_ALT_RE.search(tokens[ti]):
             continue  # unquoted alt=value is non-empty
         elif not _html.unescape(attrs.get("alt", "")).strip():
-            found.append(a11y.missing_alt("empty", a11y.anchor_for(ti, spans), src))
+            found.append(a11y.missing_alt("empty", anchor(ti), src))
     return count, found
 
 

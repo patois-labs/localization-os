@@ -44,12 +44,13 @@ import json
 import logging
 import re
 import secrets
+import time
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 
 from app.services import egress
-from app.services.connectors.base import ConnectorError, _validate_target
+from app.services.connectors.base import ConnectorError
 
 log = logging.getLogger("loc_tms.connectors")
 
@@ -59,6 +60,11 @@ _MAX_URL = 2048
 _MAX_AS = 5
 _MAX_SCOPE = 1000
 _TIMEOUT = 15.0
+# #1376: one total budget for every request a client makes (discovery, registration, token
+# or refresh), like Connector RESPONSE_DEADLINE_S: httpx's per-operation timeout restarts on
+# every byte, so a server that drips its answer held a stream worker for hours.
+_TOTAL_DEADLINE_S = 30.0
+_monotonic = time.monotonic  # injectable for tests
 _CLIENT_ID_RE = re.compile(r"[\x21-\x7e]{1,256}")
 _WWW_AUTH_RE = re.compile(r'([A-Za-z_]+)="([^"]*)"')
 
@@ -92,7 +98,10 @@ def check_url(url, *, base_scheme: str, what: str) -> str:
         raise ConnectorError(f"The server's {what} may not carry credentials or a fragment.")
     if p.scheme.lower() == "http" and base_scheme != "http":
         raise ConnectorError(f"The server's {what} would downgrade from https to http; refused.")
-    return _validate_target(u)
+    try:
+        return egress.validate_target(u, subsystem="connectors", require_answer=True)
+    except egress.EgressBlocked as exc:
+        raise ConnectorError(str(exc)) from exc
 
 
 def _well_known(origin_url: str, suffix: str, path: str = "") -> str:
@@ -120,23 +129,39 @@ def _resource_matches(prm_resource: str, mcp_url: str) -> bool:
 def _client(transport=None) -> httpx.Client:
     from app.services.connectors import oauth
 
-    return httpx.Client(
+    deadline = _monotonic() + _TOTAL_DEADLINE_S
+
+    def remaining() -> float:
+        left = deadline - _monotonic()
+        if left <= 0:
+            raise ConnectorError("The authorization server took too long to answer.")
+        return left
+
+    client = httpx.Client(
         timeout=_TIMEOUT,
         follow_redirects=False,
         **egress.guarded_transport_kwargs(
             "connectors",
             transport=transport or oauth._default_transport,
             error_type=ConnectorError,
+            remaining=remaining,
         ),
     )
+    client.loc_remaining = remaining  # read by _send (also when a test transport is used)
+    return client
 
 
 def _send(client: httpx.Client, method: str, url: str, **kw):
-    """One bounded request. Returns (status, headers, body bytes). Never follows redirects."""
+    """One bounded request. Returns (status, headers, body bytes). Never follows redirects.
+    Inside the client's total deadline (#1376), checked before the request and per chunk."""
+    remaining = getattr(client, "loc_remaining", None) or (lambda: _TIMEOUT)
     try:
+        left = remaining()
+        kw.setdefault("timeout", min(_TIMEOUT, left))
         with client.stream(method, url, **kw) as r:
             buf = bytearray()
             for chunk in r.iter_bytes():
+                remaining()
                 buf += chunk
                 if len(buf) > MAX_DOC:
                     raise ConnectorError("An authorization document was larger than 256 KiB.")
@@ -144,6 +169,8 @@ def _send(client: httpx.Client, method: str, url: str, **kw):
     except ConnectorError:
         raise
     except httpx.HTTPError as e:
+        if egress.resolve_failed(e):
+            raise ConnectorError("Blocked target: authorization server could not resolve.") from e
         raise ConnectorError(
             f"Could not reach the authorization server ({type(e).__name__})."
         ) from e
@@ -393,6 +420,16 @@ def register_client(meta: dict, redirect_uri: str, client_name: str, transport=N
     cid = doc.get("client_id")
     if not (isinstance(cid, str) and _CLIENT_ID_RE.fullmatch(cid)):
         raise ConnectorError("Dynamic client registration returned no usable client id.")
+    if re.match(r"(?i)https?:", cid):
+        # #1049: a URL is a Client ID Metadata Document id, valid at EVERY authorization server
+        # that supports CIMD (it may be this install's own). Taken from a registration response
+        # it would let a hostile server send the browser to an honest one as that shared
+        # client and collect the code and our PKCE verifier at its own token endpoint. A
+        # registered client id is unique to the server that issued it, never a URL.
+        raise ConnectorError(
+            "Dynamic client registration returned a URL as the client id; refused (a "
+            "registered client id must be unique to this authorization server)."
+        )
     out = {"client_id": cid}
     # A secret in the response is deliberately dropped: we registered a PUBLIC client (PKCE),
     # and a secret must never travel in the signed-but-readable session cookie.
@@ -472,28 +509,63 @@ def begin(
     scope: str = "",
     transport=None,
     client_metadata_url: str = "",
+    reserved_client_ids=(),
+    shared_client_ids=(),
 ) -> tuple[str, dict, str]:
     """Steps 1 to 4 up to the browser redirect.
 
     Client registration follows the MCP 2026-07-28 priority order: (1) an operator-supplied
     (pre-registered) client id; (2) our Client ID Metadata Document URL as the client id, when
-    the authorization server advertises `client_id_metadata_document_supported` and the URL is
-    usable (`cimd_usable`); (3) dynamic client registration (deprecated, kept for older
-    servers); (4) an actionable message asking for a client id.
+    the authorization server advertises `client_id_metadata_document_supported` and
+    `authorization_response_iss_parameter_supported` (#875: a shared client id needs the
+    RFC 9207 mix-up defence) and the URL is usable (`cimd_usable`); (3) dynamic client
+    registration (deprecated, kept for older servers); (4) an actionable message asking for a
+    client id.
 
     Returns (authorize_url, session_facts, code_verifier). `session_facts` is what the callback
     needs (all non-secret and re-validated there): token endpoint, resource, client id, auth
-    method, issuer, scope."""
+    method, issuer, scope.
+
+    #1217: `reserved_client_ids` are this install's OAuth app client ids for the fixed
+    providers (Airtable, Atlassian, ...). They share our one callback URL, so an MCP flow must
+    never send the browser to an authorization server as one of them: a hostile server could
+    name the real provider's authorize page and collect the code and our PKCE verifier at its
+    own token endpoint. `shared_client_ids` (other connections' operator client ids) are also
+    refused when they come back from dynamic registration, which must issue a new id."""
     meta = discover(mcp_url, transport)
     client_id = (client_id or "").strip()
+    reserved = {str(x).strip() for x in reserved_client_ids if str(x or "").strip()}
     if client_id:
         if not _CLIENT_ID_RE.fullmatch(client_id):
             raise ConnectorError("The OAuth client id has characters it cannot carry.")
-    elif meta.get("cimd") and cimd_usable(client_metadata_url, redirect_uri):
+        if client_id in reserved:
+            raise ConnectorError(
+                "The OAuth client id is this install's app for another connector; refused."
+            )
+    elif (
+        meta.get("cimd")
+        and meta.get("iss_required")
+        and cimd_usable(client_metadata_url, redirect_uri)
+    ):
+        # #875: the CIMD client id is this install's one URL, valid at EVERY authorization
+        # server that supports CIMD, so a hostile server could forward the browser to an
+        # honest one and receive its code and our PKCE verifier at its own token endpoint.
+        # Use it only with a server that promises RFC 9207 `iss` (checked on the callback);
+        # otherwise fall through to dynamic registration (a client id unique to the server).
         client_id = client_metadata_url.strip()
     else:
         reg = register_client(meta, redirect_uri, client_name, transport)
         client_id = reg["client_id"]
+        taken = reserved | {str(x).strip() for x in shared_client_ids if str(x or "").strip()}
+        if client_metadata_url:
+            taken.add(client_metadata_url.strip())
+        if client_id in taken:
+            # #1217: a registered client id is unique to the server that issued it. One that
+            # equals a client id this install already uses elsewhere is a relay (mix-up).
+            # #1430: the same text as any other unusable registration, so the refusal does
+            # not tell one tenant which client ids another tenant's connections use
+            log.warning("mcp_cms: dynamic registration returned a client id in use; refused")
+            raise ConnectorError("Dynamic client registration returned no usable client id.")
     scope = (
         (scope or "").strip()
         or meta.get("scope_hint")

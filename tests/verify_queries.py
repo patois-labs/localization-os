@@ -806,6 +806,7 @@ def test_vendor_idempotency():
     leg = _vendor_leg(pid, did)
     # reply_to branch: two calls, same (thread, external_id) -> one post
     tid = _open(pid, segment_id=sid, subject="buyer q")
+    leg.contract_ids = {"queries": [str(tid)]}  # #1466: the thread shipped with the leg
     with Session(engine) as s:
         p1 = qt.record_vendor_post(
             s,
@@ -916,6 +917,7 @@ def test_vendor_key_reply():
             document_id=kdoc,
             target_locale="de-DE",
             status=VendorDispatchStatus.RETURNED,
+            contract_ids={"queries": [str(ktid)]},  # #1466: the thread shipped with the leg
         )
         s.add(leg)
         s.commit()
@@ -965,6 +967,7 @@ def test_post_count():
     sid = _seg(did, "de-DE")
     leg = _vendor_leg(pid, did)
     tid = _open(pid, segment_id=sid)  # 1 post
+    leg.contract_ids = {"queries": [str(tid)]}  # #1466: the thread shipped with the leg
     with Session(engine) as s:
         qt.add_post(s, user=None, thread_id=tid, body="human2", trusted_operator=True)  # 2
         qt.record_vendor_post(

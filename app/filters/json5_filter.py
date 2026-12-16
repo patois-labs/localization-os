@@ -36,6 +36,7 @@ from app.filters.base import (
     InputLimitError,
     ParseResult,
     TextUnit,
+    check_key_path,
     check_segment_cap,
     check_unit_texts,
     decode_text_lossless,
@@ -374,6 +375,7 @@ class Json5Filter(Filter):
         seen: set = set()
         n = 0
         for s in self._strings(text):
+            check_key_path(s.path)  # #887: no huge parent copied per value
             key = ""
             for seg in s.path:
                 key += f"[{seg}]" if isinstance(seg, int) else ("." if key else "") + str(seg)

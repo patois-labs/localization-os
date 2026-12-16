@@ -8,7 +8,7 @@ from app.web.api_discovery_common.
 Documented in: docs/architecture/surfaces-and-parity.md
 """
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from sqlmodel import Session, select
 
@@ -19,6 +19,7 @@ from app.kernel import (
     access,
     audit,
     budgets,
+    connected_projects,
     content,
     export,
     jobs,
@@ -189,7 +190,7 @@ def _job_readable(ident: dict, job) -> bool:
         with Session(engine) as session:
             if not access.can_view_job_projects(session, ident["user"], job):
                 return False
-        return security.can_manage(ident["user"]) or job.created_by == ident["actor"]
+        return security.can_manage(ident["user"]) or access.owns_job(ident["user"], job)
     return False
 
 
@@ -266,6 +267,30 @@ def project_locale_spellings(s: Session, project_id, locales) -> list:
         want = languages_catalog.normalize(locale)
         out.append(next((t for t in stored if languages_catalog.normalize(t) == want), locale))
     return out
+
+
+def locale_add_block(s: Session, ident: dict, doc: Document, locales):
+    """403 when translating `doc` into `locales` would ADD a language to a project with a
+    connected source and the caller is below manager, else None (#909).
+
+    prepare_translate_locale registers a new target as a TargetLocale row, and a bound
+    project's next connector run translates and writes back every active one, so the
+    translate doors apply the rule add-locale and apply-langset apply
+    (connected_projects.LOCALE_ADD_MANAGER_ONLY). A language the project already has
+    (active or stopped, any spelling) adds nothing and is not refused here."""
+    if not security.auth_required() or security.can_manage((ident or {}).get("user")):
+        return None
+    have = {
+        languages_catalog.normalize(tl.locale)
+        for tl in s.exec(select(TargetLocale).where(TargetLocale.project_id == doc.project_id))
+    }
+    if all(languages_catalog.normalize(loc) in have for loc in locales):
+        return None
+    if not connected_projects.is_bound(s, doc.project_id):
+        return None
+    return JSONResponse(
+        {"ok": False, "error": connected_projects.LOCALE_ADD_MANAGER_ONLY}, status_code=403
+    )
 
 
 def prepare_translate_locale(s: Session, doc: Document, locale: str, has_source=None):
@@ -518,9 +543,16 @@ def _translate_launch_gate(s, ident, doc, project, targets, caller_provider):
     # The 409 hard-fail evaluates the FINAL effective provider per locale, so a
     # rule (or a per-pair mapping) routing to a keyless real provider still
     # 409s. A "mock" resolution is the dev escape hatch.
+    # #820: under multi-org a caller-named engine:<id> owned by another org is answered
+    # exactly like a missing (not live) one, before anything is enqueued or spent.
+    from app.kernel import engines as _engines
+
+    foreign = bool(caller_provider) and _engines.ref_foreign_to_org(
+        caller_provider, _ident_org_id(ident)
+    )
     for loc in targets:
         eff = _provider_for(loc)
-        if eff != "mock" and not providers.provider_is_live(eff):
+        if foreign or (eff != "mock" and not providers.provider_is_live(eff)):
             raise _LaunchRefused(
                 {
                     "ok": False,
@@ -549,7 +581,9 @@ async def api_translate_document(doc_id: int, request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -615,6 +649,9 @@ async def api_translate_document(doc_id: int, request: Request):
         # Both API launch doors register and seed only after the same gates.
         # The source-segment check runs for the first language only: seeding adds rows, so
         # once it passed it holds for the rest of this request.
+        blocked = locale_add_block(s, ident, doc, targets)
+        if blocked:
+            return blocked
         _has_source = None
         for loc in targets:
             try:
@@ -628,21 +665,13 @@ async def api_translate_document(doc_id: int, request: Request):
             _has_source = True
 
         # Per-locale estimated token cost, for the in-flight budget accounting
-        # (Finding 2). Heuristic: total source characters for that locale's segments
-        # / 4 (a common ~4-chars-per-token rule of thumb, in+out lumped together and
-        # deliberately conservative). Stamped on the job payload so budgets.spend_
-        # this_month can count a QUEUED/RUNNING job's estimate before it produces
-        # real token stats.
-        # S4 follow-up: every requested language's source text in one read.
-        _chars = dict.fromkeys(targets, 0)
-        for _loc, st in s.exec(
-            select(Segment.target_locale, Segment.source_text).where(
-                Segment.document_id == doc_id, Segment.target_locale.in_(list(targets))
-            )
-        ).all():
-            if _loc in _chars:
-                _chars[_loc] += len(st or "")
-        est_by_locale = {loc: max(1, _chars[loc] // 4) for loc in targets}
+        # (Finding 2). Stamped on the job payload so budgets.spend_this_month and the
+        # project budget can count a QUEUED/RUNNING job's estimate before it produces
+        # real token stats. #1229: the live stream's estimate (per-segment prompt
+        # overhead plus source, and output), not source chars / 4.
+        est_by_locale = {
+            loc: jobs.estimate_translate_stamp(doc_id, loc, session=s) for loc in targets
+        }
 
     # Department stamped on the job so budget accounting sums by the SUBMIT-TIME
     # department, not the actor's current (possibly later-changed) User.department
@@ -670,7 +699,7 @@ async def api_translate_document(doc_id: int, request: Request):
         job_payload = {
             "document_id": doc_id,
             "locale": loc,
-            "est_tokens": est_by_locale.get(loc, 1),
+            **est_by_locale.get(loc, {"est_tokens": 1}),
         }
         if dept_stamp:
             job_payload["department"] = dept_stamp

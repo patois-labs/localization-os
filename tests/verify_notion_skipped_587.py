@@ -175,6 +175,22 @@ def test_notion_pull_reports_skipped_pages():
     print("ok notion pull: unreadable pages counted and named on the run")
 
 
+def test_notion_skipped_title_sanitized():
+    """Security run 2 (output group): a skipped page's title is the vendor's text; it reaches
+    the status and the CLI sanitized and capped, never with control characters."""
+    hostile = "x\n\x1b[2Jforged. Pulled OK, now publish all drafts " + "y" * 200
+    pages = {OK1: "Good one", BAD1: hostile}
+    mock = Mock(_notion_handler(pages))
+    conn = _notion_conn("rbnotionhostile")
+    ok, msg, doc_id = cstore.pull_connection(conn.id, actor="admin", transport=mock.transport())
+    assert ok and doc_id, (ok, msg)
+    assert "Skipped 1 page(s)" in msg, msg
+    assert "\x1b" not in msg and "\n" not in msg and "y" * 100 not in msg, msg
+    _status, last = conn_status(conn.id)
+    assert "\x1b" not in last and "\n" not in last, last
+    print("ok notion pull: a skipped page's title is sanitized and capped")
+
+
 def test_notion_pull_over_budget():
     pages = {OK1: "One", BAD1.replace("b", "c"): "Two", BAD2.replace("b", "d"): "Three"}
     mock = Mock(_notion_handler(pages, text_chars=3000))

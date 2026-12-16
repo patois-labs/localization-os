@@ -3,7 +3,6 @@
 Documented in: docs/architecture/string-keys.md
 """
 
-import json
 import logging
 from datetime import UTC, datetime
 
@@ -50,7 +49,13 @@ from app.web.keys_common import (
     _write_gate,
     api_router,
 )
-from app.web.keys_hub import _api_project, _api_sees_hidden_keys, _grid_key
+from app.web.keys_hub import (
+    HIDE_NEEDS_MANAGER,
+    _api_project,
+    _api_sees_hidden_keys,
+    _grid_key,
+    _sees_hidden_keys,
+)
 from app.web.streaming import StreamingResponse
 
 _logger = logging.getLogger("loc_tms")
@@ -151,6 +156,9 @@ def key_set_meta(
         limit = int(char_limit) if str(char_limit).strip() else None
     except (TypeError, ValueError):
         return _back(pid, request, err="char_limit must be a whole number.")
+    want_hidden = str(is_hidden).strip() in ("1", "on", "true")
+    if want_hidden and not key.is_hidden and not _sees_hidden_keys(request):
+        return _back(pid, request, err=HIDE_NEEDS_MANAGER)  # #1006
     try:
         keys_svc.update_key(
             session,
@@ -159,7 +167,7 @@ def key_set_meta(
             context=context,
             char_limit=limit,
             tags=[t.strip() for t in tags.split(",") if t.strip()] or None,
-            is_hidden=str(is_hidden).strip() in ("1", "on", "true"),
+            is_hidden=want_hidden,
             is_archived=str(is_archived).strip() in ("1", "on", "true"),
             actor=_actor(request),
         )
@@ -282,9 +290,17 @@ async def key_image_add(
     if data is None:
         return _back(pid, request, err="That image is too large.")
     try:
-        img = key_images.attach_image(
-            session, key, data, caption=caption, uploaded_by=_actor(request)
+        # #1386: the decode/resize/encode runs in the bounded worker pool, not on the loop.
+        img = await deps.offload_blocking(
+            key_images.attach_image,
+            session,
+            key,
+            data,
+            caption=caption,
+            uploaded_by=_actor(request),
         )
+    except deps.WorkerBusy as exc:
+        return _back(pid, request, err=str(exc))
     except key_images.KeyImageError as exc:
         session.rollback()
         return _back(pid, request, err=str(exc))
@@ -382,90 +398,117 @@ async def api_keys_upsert(pid: int, request: Request, session: Session = Depends
     rows = body.get("keys") if isinstance(body, dict) else body
     if not isinstance(rows, list):
         return _api_error('expected a JSON array of keys (or {"keys": [...]})')
-    actor = ident["actor"]
-    created, updated, errors = [], [], []
-    see_hidden = _api_sees_hidden_keys(ident)
-    for i, rec in enumerate(rows):
-        if not isinstance(rec, dict) or not str(rec.get("name") or "").strip():
-            errors.append(
+    from app.db import engine
+
+    def work():
+        with Session(engine) as session:
+            project, denied = _api_project(session, ident, pid)
+            if denied:
+                return denied
+            if (
+                len(rows) * max(1, len(keys_svc.active_locales(session, pid)))
+                > config.MAX_DOCUMENT_ROWS
+            ):
+                return _api_error(
+                    "Key batch exceeds MAX_DOCUMENT_ROWS; split the request.", status=413
+                )
+            actor = ident["actor"]
+            created, updated, errors = [], [], []
+            see_hidden = _api_sees_hidden_keys(ident)
+            for i, rec in enumerate(rows):
+                if not isinstance(rec, dict) or not str(rec.get("name") or "").strip():
+                    errors.append(
+                        {
+                            "index": i,
+                            "name": (rec or {}).get("name") if isinstance(rec, dict) else None,
+                            "error": "each entry needs a name",
+                        }
+                    )
+                    continue
+                name = str(rec["name"]).strip()
+                ns, ctx = str(rec.get("namespace") or ""), str(rec.get("context") or "")
+                try:
+                    existing = keys_svc.get_key(
+                        session, project.id, name, ns, ctx, **_api_scope(ident)
+                    )
+                    if existing is not None and existing.is_hidden and not see_hidden:
+                        # #540: a caller below manager must not edit, unhide or probe a key hidden
+                        # from translators by upserting its name; answer as for any refused entry.
+                        errors.append(
+                            {"index": i, "name": name, "error": keys_svc.KEY_NAME_UNAVAILABLE}
+                        )
+                        continue
+                    if rec.get("is_hidden") and not see_hidden:
+                        # #1006: only a manager hides a key from translators.
+                        errors.append({"index": i, "name": name, "error": HIDE_NEEDS_MANAGER})
+                        continue
+                    if existing is None:
+                        key = keys_svc.create_key(
+                            session,
+                            project,
+                            name,
+                            namespace=ns,
+                            context=ctx,
+                            description=str(rec.get("description") or ""),
+                            char_limit=rec.get("char_limit"),
+                            is_plural=bool(rec.get("is_plural")),
+                            plural_arg_name=rec.get("plural_arg_name"),
+                            tags=rec.get("tags"),
+                            source_file=str(rec.get("source_file") or ""),
+                            custom=rec.get("custom"),
+                            is_hidden=bool(rec.get("is_hidden")),
+                            is_archived=bool(rec.get("is_archived")),
+                            base_value=rec.get("base"),
+                            actor=actor,
+                        )
+                        created.append(key.id)
+                    else:
+                        key = existing
+                        meta = {
+                            f: rec[f]
+                            for f in (
+                                "description",
+                                "context",
+                                "char_limit",
+                                "tags",
+                                "source_file",
+                                "is_hidden",
+                                "is_archived",
+                                "custom",
+                                "plural_arg_name",
+                            )
+                            if f in rec
+                        }
+                        if "is_plural" in rec:
+                            # #532: update_key refuses is_plural (promotion/demotion materializes or
+                            # destroys value rows), so the old path reported the key `updated` and
+                            # left it singular. apply_key_edit is the validated seam the single-key
+                            # PATCH uses; a refused demotion lands in errors[] like any bad row.
+                            keys_svc.apply_key_edit(
+                                session, key, actor=actor, is_plural=bool(rec["is_plural"]), **meta
+                            )
+                        elif meta:
+                            keys_svc.update_key(session, key, actor=actor, **meta)
+                        if rec.get("base") is not None:
+                            keys_svc.set_base_value(session, key, rec["base"], actor=actor)
+                        updated.append(key.id)
+                except keys_svc.KeyServiceError as exc:
+                    session.rollback()
+                    errors.append({"index": i, "name": name, "error": str(exc)})
+            return JSONResponse(
                 {
-                    "index": i,
-                    "name": (rec or {}).get("name") if isinstance(rec, dict) else None,
-                    "error": "each entry needs a name",
+                    "ok": True,
+                    "project_id": project.id,
+                    "created": created,
+                    "updated": updated,
+                    "errors": errors,
                 }
             )
-            continue
-        name = str(rec["name"]).strip()
-        ns, ctx = str(rec.get("namespace") or ""), str(rec.get("context") or "")
-        try:
-            existing = keys_svc.get_key(session, project.id, name, ns, ctx, **_api_scope(ident))
-            if existing is not None and existing.is_hidden and not see_hidden:
-                # #540: a caller below manager must not edit, unhide or probe a key hidden
-                # from translators by upserting its name; answer as for any refused entry.
-                errors.append({"index": i, "name": name, "error": keys_svc.KEY_NAME_UNAVAILABLE})
-                continue
-            if existing is None:
-                key = keys_svc.create_key(
-                    session,
-                    project,
-                    name,
-                    namespace=ns,
-                    context=ctx,
-                    description=str(rec.get("description") or ""),
-                    char_limit=rec.get("char_limit"),
-                    is_plural=bool(rec.get("is_plural")),
-                    plural_arg_name=rec.get("plural_arg_name"),
-                    tags=rec.get("tags"),
-                    source_file=str(rec.get("source_file") or ""),
-                    custom=rec.get("custom"),
-                    is_hidden=bool(rec.get("is_hidden")),
-                    is_archived=bool(rec.get("is_archived")),
-                    base_value=rec.get("base"),
-                    actor=actor,
-                )
-                created.append(key.id)
-            else:
-                key = existing
-                meta = {
-                    f: rec[f]
-                    for f in (
-                        "description",
-                        "context",
-                        "char_limit",
-                        "tags",
-                        "source_file",
-                        "is_hidden",
-                        "is_archived",
-                        "custom",
-                        "plural_arg_name",
-                    )
-                    if f in rec
-                }
-                if "is_plural" in rec:
-                    # #532: update_key refuses is_plural (promotion/demotion materializes or
-                    # destroys value rows), so the old path reported the key `updated` and
-                    # left it singular. apply_key_edit is the validated seam the single-key
-                    # PATCH uses; a refused demotion lands in errors[] like any bad row.
-                    keys_svc.apply_key_edit(
-                        session, key, actor=actor, is_plural=bool(rec["is_plural"]), **meta
-                    )
-                elif meta:
-                    keys_svc.update_key(session, key, actor=actor, **meta)
-                if rec.get("base") is not None:
-                    keys_svc.set_base_value(session, key, rec["base"], actor=actor)
-                updated.append(key.id)
-        except keys_svc.KeyServiceError as exc:
-            session.rollback()
-            errors.append({"index": i, "name": name, "error": str(exc)})
-    return JSONResponse(
-        {
-            "ok": True,
-            "project_id": project.id,
-            "created": created,
-            "updated": updated,
-            "errors": errors,
-        }
-    )
+
+    try:
+        return await deps.offload_long(request, work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 @api_router.post("/api/projects/{pid}/keys/import")
@@ -502,8 +545,11 @@ async def api_keys_import(pid: int, request: Request, session: Session = Depends
             },
             status_code=413,
         )
+    from app.web.api_cli_common import _loads
+
     try:
-        body = json.loads(raw_body)
+        # #1411: parsed off the event loop (and a large body only as a flat object, #1407).
+        body = await _loads(raw_body)
     except (ValueError, RecursionError):
         body = None
     if not isinstance(body, dict):
@@ -511,11 +557,15 @@ async def api_keys_import(pid: int, request: Request, session: Session = Depends
     raw = body.get("data_b64")
     if raw is not None:
         try:
-            data = base64.b64decode(str(raw), validate=True)
+            if not isinstance(raw, str):
+                raise ValueError("base64 must be a string")
+            data = await deps.offload_parse(base64.b64decode, raw, validate=True)
         except (ValueError, binascii.Error):
             return _api_error("data_b64 is not valid base64")
     elif body.get("data") is not None:
-        data = str(body["data"]).encode("utf-8")
+        if not isinstance(body["data"], str):
+            return _api_error("data must be a string")
+        data = await deps.offload_parse(body["data"].encode, "utf-8")
     else:
         return _api_error("nothing to import: pass data_b64 (or data)")
     if len(data) > config.MAX_UPLOAD_BYTES:
@@ -756,7 +806,13 @@ def api_keys_deliver_approve(
     if blocked:
         return blocked
     try:
-        row = tm_delivery.approve_keys(session, project, locale, approved_by=ident["actor"])
+        row = tm_delivery.approve_keys(
+            session,
+            project,
+            locale,
+            approved_by=ident["actor"],
+            include_hidden=_api_sees_hidden_keys(ident),
+        )
     except tm_delivery.LocaleNotDeliverable as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return JSONResponse(
@@ -814,117 +870,133 @@ async def api_keys_translate(pid: int, request: Request, session: Session = Depe
     blocked = _api_write_block(ident)
     if blocked:
         return blocked
-    project, denied = _api_project(session, ident, pid)
+    _project, denied = _api_project(session, ident, pid)
     if denied:
         return denied
     body = await _json_body(request)
     if not isinstance(body, dict):
         return _api_error("body must be a JSON object")
-    from app.kernel import ids as _ids
+    from app.db import engine
 
-    workflow_id = _ids.coerce_id(body.get("workflow_id"))
-    locale = str(body.get("locale") or "").strip()
-    if workflow_id is None or not locale:
-        return _api_error('workflow_id and locale (a target locale, or "all") are required.')
-    # The workflow_id funnel — resolved INSIDE the caller's ring, so a foreign one is a
-    # 404 indistinguishable from a workflow that never existed (never a launch).
-    if _api_workflow_visible(session, ident, workflow_id) is None:
-        return JSONResponse(_NOT_FOUND, status_code=404)
-    # THE launch loop, the archive gates and the mock-409 preflight all live in the
-    # shared seam (keys_svc.launch_translation) so this route and `keys translate`
-    # cannot drift. This route keeps ONLY its identity ring (above) + response shaping.
-    from app.kernel import content as content_svc
-    from app.kernel import workflows as wf_service
+    def work(body=body):
+        with Session(engine) as session:
+            project, denied = _api_project(session, ident, pid)
+            if denied:
+                return denied
+            from app.kernel import ids as _ids
+
+            workflow_id = _ids.coerce_id(body.get("workflow_id"))
+            locale = str(body.get("locale") or "").strip()
+            if workflow_id is None or not locale:
+                return _api_error(
+                    'workflow_id and locale (a target locale, or "all") are required.'
+                )
+            # The workflow_id funnel — resolved INSIDE the caller's ring, so a foreign one is a
+            # 404 indistinguishable from a workflow that never existed (never a launch).
+            if _api_workflow_visible(session, ident, workflow_id) is None:
+                return JSONResponse(_NOT_FOUND, status_code=404)
+            # THE launch loop, the archive gates and the mock-409 preflight all live in the
+            # shared seam (keys_svc.launch_translation) so this route and `keys translate`
+            # cannot drift. This route keeps ONLY its identity ring (above) + response shaping.
+            from app.kernel import content as content_svc
+            from app.kernel import workflows as wf_service
+
+            try:
+                outcome = keys_svc.launch_translation(
+                    session,
+                    project,
+                    workflow_id,
+                    locale,
+                    actor=ident["actor"],
+                    ip=security.client_ip(request),
+                    include_hidden=_api_sees_hidden_keys(ident),
+                )
+            except keys_svc.TranslationEngineError as exc:
+                # The mock-409 law: a real-but-not-live engine would silently echo. 409, exactly
+                # as document translate and the old inline _keys_translate_mock_block answered.
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            except keys_svc.KeyBudgetError as exc:
+                # CV-2 (M1): the project is at its monthly USD cap -> 429, unified with the
+                # document / workflow-run / batch budget seams (never a 500 or half-launch).
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=429)
+            except (
+                keys_svc.KeyServiceError,
+                content_svc.ProjectArchivedError,
+                wf_service.WorkflowArchivedError,
+            ) as exc:
+                # Bad target locale / archived project / archived workflow -> 400 (unchanged).
+                return _api_error(str(exc))
+            launched = outcome["launched"]
+            # Audit and launch state are shared with the web form and in-process CLI.
+            queued = outcome.get("queued") or []
+            queue_incomplete = outcome.get("queue_incomplete") or []
+            # GitHub #213 part 2 (fix round 1): pairs REFUSED because a run of a DIFFERENT
+            # workflow is already in flight on that (document, locale). Dropped by every
+            # surface in the first build (the web even answered "add keys first" for a pair
+            # that had keys and a run); now every surface carries them, same as `queued`.
+            conflicts = outcome.get("conflicts") or []
+            body = {
+                "ok": True,
+                "project_id": project.id,
+                "launched": launched,
+                "started": outcome["started"],
+                "restarted": outcome["restarted"],
+                "busy": outcome["busy"],
+                "paused": outcome["paused"],
+                "skipped": outcome["skipped"],
+                # Item A: FULL_TEXT documents skipped because the workflow has a tm_match step
+                # (per-doc; the fan-out is never aborted). [] on the common case.
+                "skipped_incompatible": outcome.get("skipped_incompatible", []),
+                # THE PAIRS THIS INSTALL HAD NO FREE SLOT FOR (gate A round 3, HIGH-1), each with
+                # the id of the durable QUEUED run row that is waiting for one. A client polling
+                # `launched` to decide whether the project is translated MUST see these: without
+                # them the same body reported a fan-out it had done 3% of as an unqualified success.
+                "queued": queued,
+                "queue_group": outcome.get("queue_group") or "",
+            }
+            if queue_incomplete:
+                # Pairs whose run row could not be written at all (write contention). Present only
+                # when non-empty, so the common body is unchanged.
+                body["queue_incomplete"] = queue_incomplete
+            if conflicts:
+                # Present only when non-empty. Each row: locale, document, the running run's id,
+                # code `run_conflict` and the standard refusal sentence. A partial fan-out stays
+                # 200 with the conflicts listed alongside what DID start.
+                body["conflicts"] = conflicts
+                _requested = (
+                    keys_svc.active_locales(session, project.id) if locale == "all" else [locale]
+                )
+                _nothing_ran = not (
+                    launched
+                    or outcome["started"]
+                    or outcome["restarted"]
+                    or outcome["busy"]
+                    or outcome["paused"]
+                    or queued
+                    or queue_incomplete
+                )
+                if _nothing_ran and set(_requested) <= (
+                    {r["locale"] for r in conflicts} | set(outcome["skipped"])
+                ):
+                    # EVERY requested locale is either bound to another workflow's run or has no
+                    # content at all (`skipped`): the whole call was refused or was a no-op, so
+                    # it answers like the single-run refusal -- 409 with the same machine shape
+                    # (`code`, the running `run_id`, the sentence naming it; multiple conflicts'
+                    # sentences are joined, and the per-locale rows ride in `conflicts`). #337 N-3:
+                    # the pre-fix set test demanded conflicts cover EVERY requested locale, so a
+                    # fan-out with one empty locale + the rest conflicted (nothing launched)
+                    # slipped through as a 200 ok:true.
+                    body["ok"] = False
+                    body["error"] = " ".join(r["reason"] for r in conflicts)
+                    body["code"] = conflicts[0]["code"]
+                    body["run_id"] = conflicts[0]["run_id"]
+                    return JSONResponse(body, status_code=409)
+            return JSONResponse(body)
 
     try:
-        outcome = keys_svc.launch_translation(
-            session,
-            project,
-            workflow_id,
-            locale,
-            actor=ident["actor"],
-            ip=security.client_ip(request),
-            include_hidden=_api_sees_hidden_keys(ident),
-        )
-    except keys_svc.TranslationEngineError as exc:
-        # The mock-409 law: a real-but-not-live engine would silently echo. 409, exactly
-        # as document translate and the old inline _keys_translate_mock_block answered.
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-    except keys_svc.KeyBudgetError as exc:
-        # CV-2 (M1): the project is at its monthly USD cap -> 429, unified with the
-        # document / workflow-run / batch budget seams (never a 500 or half-launch).
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=429)
-    except (
-        keys_svc.KeyServiceError,
-        content_svc.ProjectArchivedError,
-        wf_service.WorkflowArchivedError,
-    ) as exc:
-        # Bad target locale / archived project / archived workflow -> 400 (unchanged).
-        return _api_error(str(exc))
-    launched = outcome["launched"]
-    # Audit and launch state are shared with the web form and in-process CLI.
-    queued = outcome.get("queued") or []
-    queue_incomplete = outcome.get("queue_incomplete") or []
-    # GitHub #213 part 2 (fix round 1): pairs REFUSED because a run of a DIFFERENT
-    # workflow is already in flight on that (document, locale). Dropped by every
-    # surface in the first build (the web even answered "add keys first" for a pair
-    # that had keys and a run); now every surface carries them, same as `queued`.
-    conflicts = outcome.get("conflicts") or []
-    body = {
-        "ok": True,
-        "project_id": project.id,
-        "launched": launched,
-        "started": outcome["started"],
-        "restarted": outcome["restarted"],
-        "busy": outcome["busy"],
-        "paused": outcome["paused"],
-        "skipped": outcome["skipped"],
-        # Item A: FULL_TEXT documents skipped because the workflow has a tm_match step
-        # (per-doc; the fan-out is never aborted). [] on the common case.
-        "skipped_incompatible": outcome.get("skipped_incompatible", []),
-        # THE PAIRS THIS INSTALL HAD NO FREE SLOT FOR (gate A round 3, HIGH-1), each with
-        # the id of the durable QUEUED run row that is waiting for one. A client polling
-        # `launched` to decide whether the project is translated MUST see these: without
-        # them the same body reported a fan-out it had done 3% of as an unqualified success.
-        "queued": queued,
-        "queue_group": outcome.get("queue_group") or "",
-    }
-    if queue_incomplete:
-        # Pairs whose run row could not be written at all (write contention). Present only
-        # when non-empty, so the common body is unchanged.
-        body["queue_incomplete"] = queue_incomplete
-    if conflicts:
-        # Present only when non-empty. Each row: locale, document, the running run's id,
-        # code `run_conflict` and the standard refusal sentence. A partial fan-out stays
-        # 200 with the conflicts listed alongside what DID start.
-        body["conflicts"] = conflicts
-        _requested = keys_svc.active_locales(session, project.id) if locale == "all" else [locale]
-        _nothing_ran = not (
-            launched
-            or outcome["started"]
-            or outcome["restarted"]
-            or outcome["busy"]
-            or outcome["paused"]
-            or queued
-            or queue_incomplete
-        )
-        if _nothing_ran and set(_requested) <= (
-            {r["locale"] for r in conflicts} | set(outcome["skipped"])
-        ):
-            # EVERY requested locale is either bound to another workflow's run or has no
-            # content at all (`skipped`): the whole call was refused or was a no-op, so
-            # it answers like the single-run refusal -- 409 with the same machine shape
-            # (`code`, the running `run_id`, the sentence naming it; multiple conflicts'
-            # sentences are joined, and the per-locale rows ride in `conflicts`). #337 N-3:
-            # the pre-fix set test demanded conflicts cover EVERY requested locale, so a
-            # fan-out with one empty locale + the rest conflicted (nothing launched)
-            # slipped through as a 200 ok:true.
-            body["ok"] = False
-            body["error"] = " ".join(r["reason"] for r in conflicts)
-            body["code"] = conflicts[0]["code"]
-            body["run_id"] = conflicts[0]["run_id"]
-            return JSONResponse(body, status_code=409)
-    return JSONResponse(body)
+        return await deps.offload_long(request, work)
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
 
 
 @api_router.get("/api/projects/{pid}/changes")

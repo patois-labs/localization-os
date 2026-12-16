@@ -95,12 +95,14 @@ class Scope:
     project_ids        visible project ids, or None for unrestricted (single-tenant / see-all);
     org_id             the org ring for glossaries and customers (None = no org filter);
     customer_id        a customer-bound caller's customer, or None;
-    unassigned_glossaries  may the caller see glossaries that belong to no customer."""
+    unassigned_glossaries  may the caller see glossaries that belong to no customer;
+    sees_hidden_keys   may the caller see TM rows of keys hidden from translators (#1290)."""
 
     project_ids: list | None
     org_id: object = None
     customer_id: int | None = None
     unassigned_glossaries: bool = False
+    sees_hidden_keys: bool = True
 
 
 def scope_for_user(session: Session, user) -> Scope:
@@ -112,6 +114,7 @@ def scope_for_user(session: Session, user) -> Scope:
         org_id=access.current_org_id(user),
         customer_id=cid,
         unassigned_glossaries=bool(cid is None and manager),
+        sees_hidden_keys=manager,
     )
 
 
@@ -315,6 +318,11 @@ def _tm(session, scope, pat, prefix, limit, offset) -> dict:
         base = select(SegmentTM.id).where(
             SegmentTM.id > edge, *_tm_scope(scope, walk_by_id=True), match
         )
+    if not scope.sees_hidden_keys:
+        # #1290: the #1145 filter, so a below-manager caller never gets a hidden key's TM row.
+        from app.services import tm_module
+
+        base = base.where(tm_module.hidden_key_tm_clause())
     out["count"], out["capped"], page = _page_ids(
         session, base, _rank(SegmentTM.source_text, prefix), SegmentTM.id, limit, offset
     )
@@ -547,7 +555,8 @@ def search(
     wanted = list(groups) if groups else list(GROUPS)
     for g in wanted:
         if g not in _RUNNERS:
-            raise SearchQueryError(f"Unknown search group {g!r}. Use one of: {', '.join(GROUPS)}.")
+            # #1329: never quote the requested group (?group= is link-controlled).
+            raise SearchQueryError(f"Unknown search group. Use one of: {', '.join(GROUPS)}.")
     try:
         limit = int(limit)
         offset = int(offset)

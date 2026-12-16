@@ -627,7 +627,9 @@
     </fieldset>
     {# SPEC-context-metadata phase 1: optional, collapsed context section. Fields map
        to the TranslationContext package validated by context_pkg and stored on the
-       document. #}
+       document. #1163: the document layer outranks every context card, so it is set by
+       the can_tune_ai roles only (can_tune_sources), as the document context edit (#1000). #}
+    {% if can_tune_sources %}
     <details class="mt">
       <summary>Translation context <span class="muted small">(optional)</span></summary>
       <p class="help">Metadata about this document that improves translation
@@ -645,6 +647,7 @@
       <label>Tone <input type="text" name="ctx_tone" placeholder="friendly, concise" /></label>
       <label>Notes <input type="text" name="ctx_notes" placeholder="Product names stay in English." /></label>
     </details>
+    {% endif %}
     {# Batch 6: CSV/TSV/XLSX column mapping (same spec as CLI --columns and /api columns). #}
     <details class="mt">
       <summary>Spreadsheet columns <span class="muted small">(CSV, TSV, XLSX; optional)</span></summary>
@@ -862,7 +865,7 @@
       {% endfor %}
     </ul>
   {% endif %}
-  <form method="post" action="/projects/{{ project.id }}/tm/import"
+  <form method="post" action="/projects/{{ project.id }}/tm/import" data-tm-import-form
         enctype="multipart/form-data" class="form inline-form">
     {% include "_csrf.html" %}
     <label>Import TMX or SDLTM <input type="file" name="file" id="tm-import-file" accept=".tmx,.xml,.sdltm,.xlsx,.csv,.tsv" required{{ fe.invalid_attrs(request, 'tm-import-file', message_id='tm-import-file-error') }} /></label>
@@ -887,7 +890,7 @@
      this project's lookups also match the attached project's entries; nothing is
      duplicated and detaching restores the previous behaviour exactly. The choice
      list is filtered SERVER-SIDE to the same customer/org; a viewer sees the
-     current sources read-only (same can_write gate as the import form above). #}
+     current sources read-only (admin and linguist, the can_tune_ai gate the /api twins use). #}
   <h3>Translation memory sources</h3>
   <p class="help">Reuse memory that already exists - this project's matches will also
     come from the attached projects. Nothing is copied; detaching undoes it exactly.</p>
@@ -913,7 +916,7 @@
     <p class="error" id="tm-source-select-error">That project cannot be attached.</p>
   {% endif %}
   {% if tm_sources %}
-    {% call m.data_table('Translation memory', [{"label": 'Project'}, {"label": 'Entries'}, {"label": 'Pairs'}] + ([{"label": '', "actions": true}] if can_write else [])) %}
+    {% call m.data_table('Translation memory', [{"label": 'Project'}, {"label": 'Entries'}, {"label": 'Pairs'}] + ([{"label": '', "actions": true}] if can_tune_sources else [])) %}
 
         {% for s in tm_sources %}
           <tr>
@@ -921,7 +924,7 @@
             <td class="data-mono">{{ s.entry_count }}{% if s.content_type_limited %}
               <span class="muted small">of {{ s.total_count }} (content type)</span>{% endif %}</td>
             <td class="muted small">{{ s.pairs | join(', ') or '-' }}</td>
-            {% if can_write %}
+            {% if can_tune_sources %}
               <td class="row-actions">
                 {% call m.row_menu('tsm-' ~ s.source_project_id, 'More actions for ' ~ s.name) %}
                 <form method="post" action="/projects/{{ project.id }}/tm-sources/remove">
@@ -939,7 +942,7 @@
   {% else %}
     <p class="muted">No attached sources - this project matches only its own memory.</p>
   {% endif %}
-  {% if can_write %}
+  {% if can_tune_sources %}
     {% if tm_source_choices %}
       <form method="post" action="/projects/{{ project.id }}/tm-sources/add" class="form inline-form">
         {% include "_csrf.html" %}
@@ -982,6 +985,7 @@
       · <span class="error-inline" id="project-glossary-file-error">file too large: it exceeds the server's upload size limit</span>
     {% endif %}
   </p>
+  {% if can_edit_glossary %}
   <h3>Add a term</h3>
   <form method="post" action="/projects/{{ project.id }}/glossary/add" class="form inline-form">
     {% include "_csrf.html" %}
@@ -1010,6 +1014,7 @@
     </label>
     <button type="submit" data-busy-label="{{ t(request, 'busy.importing') }}">Import</button>
   </form>
+  {% endif %}
   <p class="muted">CSV columns (ten): the five core columns
   <code>source_term, target_term, dnt, sense_label, context_cue</code>, plus five optional TBX-ish meta
   columns <code>part_of_speech, definition, usage_example, subject_field, notes</code>. Import tolerates
@@ -1059,7 +1064,7 @@
     <p class="error" id="glossary-pin-select-error">That glossary cannot be attached.</p>
   {% endif %}
   {% if glossary_pins %}
-    {% call m.data_table('Attached glossaries', [{"label": 'Glossary'}, {"label": 'Status'}, {"label": 'Terms'}, {"label": 'Pairs'}] + ([{"label": '', "actions": true}] if can_write else [])) %}
+    {% call m.data_table('Attached glossaries', [{"label": 'Glossary'}, {"label": 'Status'}, {"label": 'Terms'}, {"label": 'Pairs'}] + ([{"label": '', "actions": true}] if can_tune_sources else [])) %}
 
         {% for g in glossary_pins %}
           <tr>
@@ -1070,7 +1075,7 @@
                 pinned glossaries outrank this project's own)</span>{% endif %}</td>
             <td class="data-mono">{{ g.term_count }}</td>
             <td class="muted small">{{ g.pairs | join(', ') or '-' }}</td>
-            {% if can_write %}
+            {% if can_tune_sources %}
               <td class="row-actions">
                 {% call m.row_menu('gpm-' ~ g.glossary_id, 'More actions for ' ~ g.name) %}
                 <form method="post" action="/projects/{{ project.id }}/glossaries/remove">
@@ -1088,7 +1093,7 @@
   {% else %}
     {{ m.empty_state("No glossaries attached.") }}
   {% endif %}
-  {% if can_write %}
+  {% if can_tune_sources %}
     {% if glossary_pin_choices %}
       <form method="post" action="/projects/{{ project.id }}/glossaries/add" class="form inline-form">
         {% include "_csrf.html" %}

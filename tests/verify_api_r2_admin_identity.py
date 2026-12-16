@@ -834,10 +834,16 @@ def test_happy_paths(d, api):
     st = api.get("/api/admin/retention/status", headers=admin)
     _is(st, 200, "retention status")
     assert st.json()["enabled"] is True and st.json()["days"] == 30, st.text
-    # audit verify
-    r = api.get("/api/audit/verify", headers=admin)
-    _is(r, 200, "audit verify")
-    assert r.json()["valid"] is True, r.text
+    # audit verify: #1322 the chain spans every org, so under multi-org (this world) it is
+    # host-only (403); single-org it still answers.
+    _is(api.get("/api/audit/verify", headers=admin), 403, "audit verify under multi-org")
+    settings.set_many({"multi_org_enabled": "0"})
+    try:
+        r = api.get("/api/audit/verify", headers=admin)
+        _is(r, 200, "audit verify")
+        assert r.json()["valid"] is True, r.text
+    finally:
+        settings.set_many({"multi_org_enabled": "1"})
     # lang enable/disable: #479 the enabled-language catalog is install-wide, so under
     # multi-org (this world) it is host-only (403); single-org it still round-trips.
     _is(

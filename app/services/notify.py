@@ -115,6 +115,15 @@ PROJECT_TYPES = ("document", "key_based")
 #: Retry delays after the first failed attempt: 1 minute, 5 minutes, 30 minutes, then `failed`.
 RETRY_DELAYS = (60, 300, 1800)
 SEND_TIMEOUT_S = 10.0
+#: #1388: the TOTAL wall-clock budget of one send (connect, TLS, headers), so a receiver that
+#: drips its answer under the per-read timeout cannot hold a request thread or a pool worker.
+SEND_TOTAL_S = 15.0
+#: #1388: only the status of an answer is used; its body is never read. Should anything read
+#: it, at most this many decoded bytes are taken (a gzip body cannot inflate in memory).
+SEND_REPLY_MAX_BYTES = 64 * 1024
+#: #1388: at most this many test sends run at once across the install (each holds a request
+#: thread for up to SEND_TOTAL_S); one more is told to try again rather than queued.
+TEST_CONCURRENCY = 4
 #: Minimum gap between two sends to one channel (Slack allows about one message per second).
 MIN_INTERVAL_S = 1.0
 STALE_SENDING_S = 600
@@ -168,9 +177,14 @@ _SYNC = False
 _LAST_SENT: dict[int, float] = {}
 _LAST_LOCK = threading.Lock()
 _POOL: ThreadPoolExecutor | None = None
+_DELIVERY_LOCK = threading.Lock()
+_DELIVERY_ORGS: set = set()
+_ORG_TURNS: dict = {}
+_TEST_ORGS: set = set()
 _SWEEP_LOCK = threading.Lock()
 _FAIL_AUDIT_AT: dict[int, float] = {}
 _TEST_TIMES: dict[int, list[float]] = {}
+_TEST_SLOTS = threading.BoundedSemaphore(TEST_CONCURRENCY)
 _LAST_PRUNE = [0.0]
 
 
@@ -234,12 +248,21 @@ def _clean(value, limit: int = MAX_NAME) -> str:
 
 def slack_escape(value: str) -> str:
     """Slack mrkdwn control characters (&, <, >) so a project named `<!channel>` cannot ping."""
+    value = inert_name(value)
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def inert_name(value: str) -> str:
+    """#1591: defang links and formatting in untrusted notification display names."""
+    # Dots and colons inside a word are broken too: clients also auto-link bare domains
+    # and emails. A sentence-ending "Inc." or a "Phase: 2" label stays as typed.
+    value = re.sub(r"[.:](?=\S)", lambda m: f"[{m.group()}]", value)
+    return value.translate(str.maketrans({"*": "", "_": "", "~": "", "`": ""}))
 
 
 def teams_escape(value: str) -> str:
     """Adaptive Card TextBlock markdown: backslash-escape the characters that format or link."""
-    return re.sub(r"([\\`*_{}\[\]<>()#+!|~])", r"\\\1", value)
+    return re.sub(r"([\\`*_{}\[\]<>()#+!|~])", r"\\\1", inert_name(value))
 
 
 def _same_org(a, b) -> bool:
@@ -289,7 +312,8 @@ def validate_url(kind: str, url: str) -> str:
             + "."
         )
     try:
-        egress.validate_target(url, subsystem="notify")
+        # #1461: a name with no answer is refused like a private one (no internal DNS oracle).
+        egress.validate_target(url, subsystem="notify", require_answer=True)
     except egress.EgressBlocked as exc:
         log.info("notify destination refused at save: %s", exc)
         raise NotifyError(REFUSED_TEXT) from exc
@@ -298,13 +322,18 @@ def validate_url(kind: str, url: str) -> str:
 
 def _recipients(raw) -> list[str]:
     if isinstance(raw, str):
+        if len(raw) > MAX_RECIPIENTS * 256:
+            raise NotifyError("Email recipients exceed the channel limit.")
         raw = [p for p in re.split(r"[,;\s]+", raw) if p]
     if not isinstance(raw, (list, tuple)) or not raw:
         raise NotifyError("At least one email recipient is required.")
+    if len(raw) > MAX_RECIPIENTS:
+        raise NotifyError(f"At most {MAX_RECIPIENTS} email recipients per channel.")
     out: list[str] = []
     for item in raw:
         addr = str(item or "").strip()
-        if not _EMAIL.match(addr) or len(addr) > 254 or _CTRL.search(addr):
+        # #1539: bound the input BEFORE the backtracking expression.
+        if len(addr) > 254 or _CTRL.search(addr) or not _EMAIL.fullmatch(addr):
             raise NotifyError("One of the email recipients is not a valid address.")
         if addr.lower() not in {a.lower() for a in out}:
             out.append(addr)
@@ -724,6 +753,23 @@ def _candidate_refs(project: Project) -> dict[str, str]:
     return refs
 
 
+def purge_scope(session: Session, scope: str, ref) -> int:
+    """Delete every route and mute of one scope (`project`, `customer`, ...) and, for a
+    project, its outbox rows, in the caller's transaction (no commit). Called when that
+    project or customer is deleted: `scope_ref` and `NotifyOutbox.project_id` carry no FK,
+    and SQLite reuses ids, so the next row to take the id would inherit the routing, the mute
+    and the dedup keys. Returns the number of routes removed."""
+    from sqlalchemy import delete as sa_delete
+
+    n = session.exec(
+        sa_delete(NotifyRoute).where(NotifyRoute.scope == scope, NotifyRoute.scope_ref == str(ref))
+    ).rowcount
+    if scope == "project":
+        session.exec(sa_delete(NotifyOutbox).where(NotifyOutbox.project_id == int(ref)))
+    session.flush()
+    return int(n or 0)
+
+
 def _routes_for(
     session: Session, project: Project
 ) -> list[tuple[NotifyRoute, NotifyChannel | None]]:
@@ -976,7 +1022,7 @@ def render_webhook(facts: dict, delivery_id: str) -> dict:
 
 
 def render_email(facts: dict) -> tuple[str, str]:
-    head, detail = render_text(facts)
+    head, detail = render_text(facts, inert_name)
     subject = f"[{branding.org_name()}] {head}"
     body = head + "\n" + (detail + "\n" if detail else "")
     body += "\n" + (facts.get("url") or f"Open {branding.brand_name()} to view the project.") + "\n"
@@ -995,20 +1041,33 @@ def sign_body(secret: str, body: bytes, ts: int | None = None) -> str:
 # --- sending -----------------------------------------------------------------------------------
 def _post(url: str, body: bytes, headers: dict) -> httpx.Response:
     """POST through the SSRF guard (HTTPS only, no redirects, bounded). The seam
-    verify_egress_coverage inspects: the client and the guard are built in this one function."""
+    verify_egress_coverage inspects: the client and the guard are built in this one function.
+    #1388: the whole send runs under SEND_TOTAL_S and only the status line and headers are
+    read (the body is never downloaded or decoded). #1461: a name that no longer resolves is
+    refused with the same text as a blocked one."""
     try:
-        with httpx.Client(
-            timeout=SEND_TIMEOUT_S,
-            follow_redirects=False,
-            **egress.guarded_transport_kwargs(
-                "notify", transport=_TEST_TRANSPORT, error_type=NotifyError
-            ),
-        ) as client:
-            return client.post(url, content=body, headers=headers)
+        with (
+            httpx.Client(
+                timeout=SEND_TIMEOUT_S,
+                follow_redirects=False,
+                **egress.bounded_reply_kwargs(
+                    "notify",
+                    total_s=SEND_TOTAL_S,
+                    max_bytes=SEND_REPLY_MAX_BYTES,
+                    transport=_TEST_TRANSPORT,
+                    error_type=NotifyError,
+                ),
+            ) as client,
+            client.stream("POST", url, content=body, headers=headers) as resp,
+        ):
+            return resp
     except NotifyError as exc:
         log.info("notify egress refused: %s", exc)
         raise NotifyError("destination refused: " + REFUSED_TEXT, retryable=False) from exc
     except httpx.HTTPError as exc:
+        if egress.resolve_failed(exc):
+            log.info("notify destination did not resolve: %s", exc)
+            raise NotifyError("destination refused: " + REFUSED_TEXT, retryable=False) from exc
         raise NotifyError(f"delivery failed: {type(exc).__name__}", retryable=True) from exc
 
 
@@ -1157,11 +1216,51 @@ def _spawn(row_ids: list[int]) -> None:
     if _SYNC:
         deliver_ids(row_ids)
         return
+    if not outbound_enabled():
+        return
     global _POOL
-    with _LAST_LOCK:
+    # #1592: no FIFO batches in the executor. At most one admitted row per org;
+    # excess stays in the durable outbox, and least-recently-served orgs go first.
+    with _DELIVERY_LOCK:
         if _POOL is None:
             _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="notify-send")
-    _POOL.submit(deliver_ids, row_ids)
+        if len(_DELIVERY_ORGS) >= 4:
+            return
+        with Session(engine) as session:
+            org = func.coalesce(NotifyOutbox.org_id, 0)
+            due = session.exec(
+                select(org, func.min(NotifyOutbox.id))
+                .where(
+                    NotifyOutbox.status.in_([ST_PENDING, ST_RETRY]),
+                    (NotifyOutbox.next_attempt_at == None)  # noqa: E711
+                    | (NotifyOutbox.next_attempt_at <= _utcnow()),
+                )
+                .group_by(org)
+            ).all()
+        live = {oid for oid, _ in due} | _DELIVERY_ORGS
+        for old in list(_ORG_TURNS):
+            if old not in live:
+                _ORG_TURNS.pop(old, None)
+        for oid, rid in sorted(due, key=lambda item: (_ORG_TURNS.get(item[0], 0), item[1])):
+            if oid in _DELIVERY_ORGS:
+                continue
+            _DELIVERY_ORGS.add(oid)
+            _ORG_TURNS[oid] = time.monotonic()
+            _POOL.submit(_deliver_queued, oid, rid)
+            if len(_DELIVERY_ORGS) >= 4:
+                break
+
+
+def _deliver_queued(org_id, rid):
+    try:
+        deliver_one(rid)
+    except Exception:
+        log.exception("notify delivery %s crashed", rid)
+        return  # retry on the next sweep, not a tight crash loop
+    finally:
+        with _DELIVERY_LOCK:
+            _DELIVERY_ORGS.discard(org_id)
+    _spawn([])
 
 
 def deliver_ids(row_ids: list[int], *, deadline: float | None = None) -> int:
@@ -1292,7 +1391,11 @@ def sweep(now: datetime | None = None, limit: int = SWEEP_LIMIT) -> int:
                 .limit(limit)
             ).all()
         ]
-    sent = deliver_ids(due, deadline=time.monotonic() + SWEEP_BUDGET_S)
+    if _SYNC:
+        sent = deliver_ids(due, deadline=time.monotonic() + SWEEP_BUDGET_S)
+    else:
+        _spawn(due)  # fair admission reads due rows across ALL orgs, before any global cap
+        sent = 0
     prune(now)
     return sent
 
@@ -1414,6 +1517,20 @@ def retry_failed(session: Session, ch: NotifyChannel, *, actor: str = "") -> int
     return n
 
 
+def _test_slot_acquire(org_id):
+    with _DELIVERY_LOCK:
+        if org_id in _TEST_ORGS or not _TEST_SLOTS.acquire(blocking=False):
+            return False
+        _TEST_ORGS.add(org_id)
+        return True
+
+
+def _test_slot_release(org_id):
+    with _DELIVERY_LOCK:
+        _TEST_ORGS.discard(org_id)
+        _TEST_SLOTS.release()
+
+
 def test_send(session: Session, ch: NotifyChannel, *, actor: str = "", ip: str = "") -> dict:
     """Send a harmless test message to the channel now and record the outcome on it."""
     stamps = [x for x in _TEST_TIMES.get(ch.id, []) if time.time() - x < TEST_WINDOW_S]
@@ -1424,6 +1541,9 @@ def test_send(session: Session, ch: NotifyChannel, *, actor: str = "", ip: str =
         }
     elif len(stamps) >= TEST_LIMIT:
         result = {"ok": False, "message": "Too many test messages; try again in an hour."}
+    elif not _test_slot_acquire(access.normalized_org_id(ch.org_id)):
+        # #1388: a test send holds the request thread; cap how many run at once install-wide.
+        result = {"ok": False, "message": "Other test messages are being sent; try again shortly."}
     else:
         stamps.append(time.time())
         _TEST_TIMES[ch.id] = stamps
@@ -1445,6 +1565,8 @@ def test_send(session: Session, ch: NotifyChannel, *, actor: str = "", ip: str =
             result = {"ok": False, "message": _clean(str(exc), 240)}
         except Exception as exc:
             result = {"ok": False, "message": f"unexpected {type(exc).__name__}"}
+        finally:
+            _test_slot_release(access.normalized_org_id(ch.org_id))
     ch.last_test_at = _utcnow()
     ch.last_test_ok = bool(result["ok"])
     ch.last_test_message = result["message"]

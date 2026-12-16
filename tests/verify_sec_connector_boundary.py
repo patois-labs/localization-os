@@ -293,7 +293,9 @@ def test_same_host_and_new_secret():
         # #265: same ORIGIN only. This list used to include "http://OLD.example:8443/path/"
         # and so asserted the hostname-only pin that let a scheme or port change keep
         # the credential; test_origin_pin_scheme_and_port now proves that case clears.
-        for url in ("https://OLD.example:443/path/", "https://old.example/", "https://old.example"):
+        # Run 5 (#1516): a path edit now moves the credential too (see test 6 of
+        # verify_sec_locos5_connectors), so only same-origin, same-path spellings keep it.
+        for url in ("https://OLD.example:443/", "https://old.example/", "https://old.example"):
             store.update(c.id, kind, {key: url}, SEC_SPACE)
             assert store.dec_secret(store.get(c.id).secret_enc)["api_token"] == "old"
         store.update(c.id, kind, {key: "https://new.example"}, SEC_NEW)
@@ -320,9 +322,9 @@ def test_patch_config_pins_host():
             failures.append(f"{kind}: patch_config kept the credential across a host change")
         if row.status != "error":
             failures.append(f"{kind}: status not flagged after a credential drop ({row.status})")
-    # A same-host patch must NOT destroy a working credential.
+    # A same-host patch must NOT destroy a working credential (run 5 #1516: same path too).
     c = store.create("strapi", "keep", {"base_url": "https://old.example"}, SEC_OLD)
-    store.patch_config(c.id, {"base_url": "https://old.example/v2"})
+    store.patch_config(c.id, {"base_url": "https://OLD.example:443/"})
     if not store.dec_secret(store.get(c.id).secret_enc):
         failures.append("strapi: same-host patch_config wrongly cleared the credential")
     assert not failures, "; ".join(failures)
@@ -697,15 +699,16 @@ def test_host_audit():
 def test_origin_pin_scheme_and_port():
     """#265: the pin compares the ORIGIN, not the hostname. The reviewer's probe
     (probe_r2c_scheme.py) kept the admin's Jira credential for an https -> http downgrade
-    and for a port change, and sent Basic auth there. A same-origin path edit and an
-    explicit default port still keep it."""
+    and for a port change, and sent Basic auth there. An explicit default port still keeps
+    it; a path edit clears it since run 5 (#1516)."""
     base.set_test_resolver(lambda host: ["93.184.216.34"])
     for new, should_clear in (
         ("http://acme.atlassian.net", True),
         ("https://acme.atlassian.net:8443", True),
         ("http://acme.atlassian.net:80/x", True),
         ("https://acme.atlassian.net:443", False),
-        ("https://ACME.atlassian.net/wiki", False),
+        ("https://ACME.atlassian.net/", False),
+        ("https://ACME.atlassian.net/wiki", True),  # run 5 #1516: the path moves it too
     ):
         c = store.create("jira", "origin", {"base_url": "https://acme.atlassian.net"}, SEC_LIVE)
         store.update(c.id, "origin", {"base_url": new}, None, actor="linguist@corp.example")

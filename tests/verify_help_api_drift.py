@@ -92,6 +92,10 @@ GATE_ALLOWLIST = {
         "reads use can_tune_ai or can_manage"
     ),
     ("GET", "/api/workflows/{wid}/system-prompts/{key}"): "same shared _wf_gate, read branch",
+    ("POST", "/api/documents"): (
+        "#1163: the tune-ai block guards only the optional `context` field; a plain upload "
+        "needs the docs grant the row states"
+    ),
     (
         "GET",
         "/api/workflows/{wid}/system-prompts/{key}/history",

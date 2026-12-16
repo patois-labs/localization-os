@@ -135,10 +135,10 @@ class DiskBlobStore:
     first runs ``_safe_key`` so a traversal key can never reach the filesystem."""
 
     def put(self, key: str, data: bytes) -> None:
-        storage.write_upload(config.UPLOADS_DIR / _safe_key(key), data)
+        storage.write_upload(config.UPLOADS_DIR / _safe_key(key), data, key)
 
     def get(self, key: str) -> bytes:
-        return storage.read_upload(config.UPLOADS_DIR / _safe_key(key))
+        return storage.read_upload(config.UPLOADS_DIR / _safe_key(key), key)
 
     def delete(self, key: str) -> bool:
         return self.delete_status(key) == DeleteStatus.REMOVED

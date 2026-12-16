@@ -77,12 +77,14 @@ def _mk_user(email, role, org_id=None, customer_id=None):
         customer_id=customer_id,
         org_id=org_id,  # #181: created IN its org
     )
-    if org_id is not None:
-        with Session(engine) as s:
-            row = s.get(User, u.id)
+    with Session(engine) as s:
+        row = s.get(User, u.id)
+        # #1578: these fixtures owned the January jobs, so they existed before them.
+        row.created_at = _T0 - timedelta(days=1)
+        if org_id is not None:
             row.org_id = org_id
-            s.add(row)
-            s.commit()
+        s.add(row)
+        s.commit()
     return security.get_by_email(email)
 
 

@@ -321,10 +321,54 @@ def extract(
     written (never a partial batch). Never auto-adds a GlossaryEntry — candidates await
     review."""
     if document is not None:
-        # AI opt-out (DPAI-08): extraction is an LLM task; refuse for an opted-out project.
+        # AI opt-out (DPAI-08): extraction is an LLM task; refuse for an opted-out project
+        # before anything is reserved.
         from app.services import ai_optout
 
         ai_optout.refuse_for_document(session, document, "glossary term extraction")
+    from app.services import jobs
+    from app.services.egress import CALLER_ACTOR
+
+    actor = CALLER_ACTOR.get()
+    actor = actor() if callable(actor) else actor
+    try:
+        with jobs.reserved_call(
+            document.id if document else None,
+            "term_extraction",
+            text=text or "",
+            est_in=3000,
+            est_out=6000,
+            actor=actor or "",
+            org_id=getattr(glossary, "org_id", None),
+        ):
+            return _extract(
+                session,
+                glossary,
+                target_locale,
+                document=document,
+                text=text,
+                source_locale=source_locale,
+                provider=provider,
+            )
+    except jobs.LiveBudgetRefused:
+        return {
+            "ok": False,
+            "blocked": True,
+            "degraded": False,
+            "degraded_steps": [],
+            "proposed": 0,
+            "extracted": 0,
+            "filtered_existing": 0,
+            "filtered_history": 0,
+            "filtered_frequency": 0,
+            "pruned": 0,
+            "source_document_id": document.id if document else None,
+        }
+
+
+def _extract(
+    session, glossary, target_locale, *, document=None, text=None, source_locale="", provider=None
+):
     if provider is None:
         try:
             provider = get_provider()
@@ -534,6 +578,15 @@ def get_candidate(session: Session, glossary_id: int, candidate_id: int) -> Term
     return c
 
 
+def _snippet_may_be_hidden() -> bool:
+    """#1310: under project scoping, a customer glossary's readers include members who may
+    not see the project the snippet came from, and glossary reads carry entry meta with no
+    provenance check. So a scoped install never copies the snippet into the entry."""
+    from app.services import security, settings
+
+    return security.auth_required() and settings.get("project_scoping") == "1"
+
+
 def accept(
     session: Session,
     glossary_id: int,
@@ -549,8 +602,9 @@ def accept(
     is populated ONLY from the honest in-context snippet (usage_example) — never
     fabricated; meta never reaches a prompt. #541: the snippet is a sentence copied from the
     source document, so when ``user`` cannot see that document's project the snippet is
-    NOT copied into the entry (the term is still accepted). Returns the entry, or None if
-    the candidate is unknown/foreign or already decided."""
+    NOT copied into the entry (the term is still accepted). #1310: nor is it copied at all
+    while project scoping is on (other glossary readers may not see that project). Returns the
+    entry, or None if the candidate is unknown/foreign or already decided."""
     c = get_candidate(session, glossary_id, candidate_id)
     if c is None or c.status != TermCandidateStatus.PENDING:
         return None
@@ -558,7 +612,7 @@ def accept(
     # Honest meta only: a real in-context example -> usage_example (allowlisted +
     # sanitized by the engine). Never invent definition/part-of-speech.
     meta = {"usage_example": c.context_snippet} if (c.context_snippet or "").strip() else None
-    if meta and hidden_source_document_ids(session, [c], user):
+    if meta and (hidden_source_document_ids(session, [c], user) or _snippet_may_be_hidden()):
         meta = None
     entry = gm.add_term(
         session,

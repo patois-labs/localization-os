@@ -5,6 +5,7 @@ Documented in: docs/architecture/identity-and-access.md
 
 import hashlib
 import ipaddress
+import logging
 import re
 import secrets
 import threading
@@ -25,6 +26,7 @@ from app.services import audit, settings
 from app.services.admin_invariant import lock_user_mutations
 
 _ph = PasswordHasher()
+_logger = logging.getLogger("loc_tms")
 
 
 SYSTEM = SimpleNamespace(id=0, email="system", name="System", role=Role.ADMIN, active=True)
@@ -693,8 +695,17 @@ UNAUTHENTICATED_ACTOR = "unauthenticated"
 
 # "anonymous" stays reserved: older installs carry audit rows written with it (the
 # pre-2026-09-25 label for an unidentified /api caller), and those rows are never
-# rewritten, so no account may ever claim that name either.
-RESERVED_ACTORS = {"scheduler", "system", "companion-app", "anonymous", UNAUTHENTICATED_ACTOR}
+# rewritten, so no account may ever claim that name either. The second line holds the other
+# synthetic actors the code writes into created_by / audit rows: an account carrying one of
+# them would be taken for the owner of every job that actor submits (security,
+# #821). The third line (#1103) holds the rest the code writes as
+# an audit actor: an account named like one would have those rows stamped into its org.
+RESERVED_ACTORS = {
+    "scheduler", "system", "companion-app", "anonymous", UNAUTHENTICATED_ACTOR,
+    "webhook", "cli", "advanced", "retention", "vendor-callback", "vendor-quote-callback",
+    "ingest", "gdpr", "retention.delete_document", "human_review", "git", "api", "operator",
+    "settings", "vendor-return", "totp", "seed-demo",
+}  # fmt: skip
 
 
 #: Characters that render as nothing (or as a blank) yet are letters/symbols to Python, so
@@ -1286,7 +1297,15 @@ _CROSS_ORG_INVITE_REFUSAL = (
 )
 
 
-def invite_refusal(row, invite_org_id=_INVITE_ORG_NOT_CHECKED) -> str | None:
+_ROLE_ABOVE_INVITE_REFUSAL = (
+    "This account has a higher role than the invitation. Invite it with its current role, "
+    "or ask an administrator."
+)
+
+
+def invite_refusal(
+    row, invite_org_id=_INVITE_ORG_NOT_CHECKED, invite_role: str | None = None
+) -> str | None:
     """Why an invitation may not (re)password and activate the EXISTING account `row`, or
     None when it may. create_invite and accept_invite both ask (an invitation issued before
     the account joined the IdP is refused at accept). Allowed: a LOCAL account that is
@@ -1307,7 +1326,12 @@ def invite_refusal(row, invite_org_id=_INVITE_ORG_NOT_CHECKED) -> str | None:
     the password of, and activate, the inactive passwordless row org B pre-created. The
     refusal is the same non-enumerating sentence the active-account case already uses.
     `invite_org_id` is the org the invitation is stamped with; callers that cannot name one
-    (the default) skip this check. Strict no-op while the multi-org gate is off."""
+    (the default) skip this check. Strict no-op while the multi-org gate is off.
+
+    Security run 5 (#1396): acceptance keeps the row's own role, so an invitation whose
+    `invite_role` ranks below the row's role would hand out the higher role (an admin-scope
+    key could invite a pre-created admin row as a viewer and sign in as administrator
+    without remote_admin_enabled). Refused; invite the account with its current role."""
     if invite_org_id is not _INVITE_ORG_NOT_CHECKED:
         from app.services import access
 
@@ -1328,6 +1352,8 @@ def invite_refusal(row, invite_org_id=_INVITE_ORG_NOT_CHECKED) -> str | None:
             "This account has been deactivated, so an invitation cannot turn it back on. "
             "Ask an administrator."
         )
+    if invite_role is not None and Role.RANK.get(row.role, 0) > Role.RANK.get(invite_role, 0):
+        return _ROLE_ABOVE_INVITE_REFUSAL
     return None
 
 
@@ -1364,6 +1390,37 @@ def _audit_switch(email: str, previous: str, actor: str, why: str) -> None:
         )
 
 
+#: #828: the accounts seed_initial / ensure_linguist create on a local install, each with its
+#: own name as a published default password.
+SEEDED_DEFAULT_LOGINS = frozenset({"admin", "linguist", "user1"})
+
+
+def default_logins_allowed() -> bool:
+    """#828: True only on a plain local install, the one posture the seeded defaults are
+    for: not a declared server or embedded install, bound to loopback, and not published
+    through a forwarder (no security_allowed_hosts and no app_base_url). Read live, so
+    widening the allowed hosts at runtime takes effect at the next sign-in."""
+    from app import config
+
+    return (
+        not config.IS_SERVER
+        and config.loopback_bind()
+        and not (config.SECURITY_ALLOWED_HOSTS or "").strip()
+        and not (config.APP_BASE_URL or "").strip()
+    )
+
+
+def _published_default_password(u, password: str) -> bool:
+    """#828: a seeded account that still holds its published default (its own name, not yet
+    changed) and is signing in on an install other people can reach."""
+    return (
+        u.email in SEEDED_DEFAULT_LOGINS
+        and bool(u.password_must_change)
+        and constant_time_eq(password or "", u.email)
+        and not default_logins_allowed()
+    )
+
+
 def authenticate(email: str, password: str):
     """The user for a correct local password, else None.
 
@@ -1384,6 +1441,17 @@ def authenticate(email: str, password: str):
         dummy_verify(password)
         return None
     if verify_password(u.password_hash, password):
+        if _published_default_password(u, password):
+            # #828: the first caller would otherwise choose the new password and own the
+            # account. Same answer as a wrong password; the operator sets one on the host.
+            _logger.warning(
+                "Sign-in refused for seeded account id %s: it still has its published "
+                "default password and this install is reachable beyond loopback. Set a "
+                "password on the host: python -m app.cli user reset-password %s",
+                u.id,
+                u.email,
+            )
+            return None
         # Multi-org P7: a SUSPENDED org's users cannot log in. A strict no-op with
         # the sacred gate off (org_active -> True), so single-tenant is unchanged.
         from app.services import access
@@ -1829,7 +1897,8 @@ def end_credentials(session: Session, uid: int, *, org_id) -> int:
 
 #: #422 gate: what an operator is told when deactivating an account revokes a SCIM token.
 SCIM_SYNC_STOPS_WARNING = (
-    "This account owns a SCIM token. Disabling it revokes that token for good, so your "
+    "This account owns a SCIM token. Disabling it or moving it to another organization "
+    "revokes that token for good, so your "
     "identity provider's user sync stops until an administrator creates a new SCIM token "
     "for another active administrator and enters it in the identity provider."
 )
@@ -2025,6 +2094,20 @@ def check_current_password(
                 )
                 return REAUTH_LOCKED
             reserved.append(address)
+        # #1140: the account budget above is per process and forgotten at a restart, so a
+        # stolen session got about 4N+1 guesses on N web processes. The same budget is also
+        # reserved in the shared store (one row per account, every process and restart).
+        durable = _reserve_reauth_durable(user.id)
+        if durable is None:
+            for held in reserved:
+                release_login_attempt(user.email, held)
+            audit.log(
+                actor=user.email,
+                action="login.lockout",
+                ip=ip,
+                detail="current password refused while locked",
+            )
+            return REAUTH_LOCKED
         try:
             if directory:
                 from app.services import ldap_auth
@@ -2041,6 +2124,7 @@ def check_current_password(
         except Exception:
             for address in reserved:
                 release_login_attempt(user.email, address)
+            _release_reauth_durable(user.id)
             raise
         if correct:
             for address in reserved:
@@ -2048,8 +2132,9 @@ def check_current_password(
                     clear_login_failures(user.email, address)
                 else:
                     release_login_attempt(user.email, address)
+            _release_reauth_durable(user.id, clear=clear_on_success)
             return None
-        locked = False
+        locked = durable >= LOCKOUT_THRESHOLD
         for address in reserved:
             locked = settle_login_failure(user.email, address) or locked
         if locked:
@@ -2062,6 +2147,35 @@ def check_current_password(
             detail="current password refused",
         )
         return REAUTH_LOCKED if locked else "Current password is incorrect"
+
+
+def _reauth_durable_key(user_id: int) -> str:
+    return f"reauth:{int(user_id)}"
+
+
+def _reserve_reauth_durable(user_id: int) -> int | None:
+    """#1140: count one current-password attempt for the account in the shared store
+    (a fixed LOCKOUT_WINDOW_S window). Returns the attempt's position in the window, or None
+    when LOCKOUT_THRESHOLD attempts are already counted (the account is locked for re-
+    authentication until the window ends). A correct password gives its slot back."""
+    from app.services import shared_state
+
+    key = _reauth_durable_key(user_id)
+    count, _exp = shared_state.incr_window(key, 1, ttl_s=LOCKOUT_WINDOW_S)
+    if count > LOCKOUT_THRESHOLD:
+        shared_state.incr_window(key, -1, ttl_s=LOCKOUT_WINDOW_S)
+        return None
+    return count
+
+
+def _release_reauth_durable(user_id: int, *, clear: bool = False) -> None:
+    from app.services import shared_state
+
+    key = _reauth_durable_key(user_id)
+    if clear:
+        shared_state.take(key)
+    else:
+        shared_state.incr_window(key, -1, ttl_s=LOCKOUT_WINDOW_S)
 
 
 def change_password(user_id: int, current: str, new: str, *, ip: str = ""):
@@ -2135,7 +2249,7 @@ def create_invite(
     # not touch (a trust identity, an IdP account, a deactivated one); accept_invite asks
     # the same question for an invitation that predates the account's current state.
     target = get_by_email(email)
-    refusal = invite_refusal(target, org_id) if target is not None else None
+    refusal = invite_refusal(target, org_id, invite_role=role) if target is not None else None
     if refusal:
         audit.log(
             actor=created_by or "system",
@@ -2282,4 +2396,45 @@ def get_invite(token: str):
 
         if inv.org_id is None and access.multi_org_active():
             return None
+        if invite_org_replaced(s, inv) or invite_creator_lost_admin(s, inv):
+            return None
         return inv
+
+
+def invite_creator_lost_admin(s, inv) -> bool:
+    """#1121: True when the invitation was created by an account that is no longer an active
+    admin (demoted, disabled, SCIM-deactivated) or was GDPR-erased since: what a former admin
+    issued must not mint a new account once their own access is gone. An invitation created by
+    a CLI, operator or system actor (no account of that address) is unaffected."""
+    creator = (inv.created_by or "").strip().lower()
+    if not creator:
+        return False
+    if creator.startswith("deleted-user-") and creator.endswith("@erased.invalid"):
+        return True
+    row = s.exec(select(User).where(User.email == creator)).first()
+    if row is None:
+        return False
+    from app.services import access
+
+    if access.multi_org_active() and inv.org_id is not None and row.org_id != inv.org_id:
+        # #1305: the creator left the invitation's org (an operator move); what they issued
+        # there no longer mints accounts in it.
+        return True
+    return not (row.active and row.role == Role.ADMIN)
+
+
+def invite_org_replaced(s, inv) -> bool:
+    """True when the invitation's org is gone, or is a NEWER org than the invitation (on
+    SQLite a deleted org's id is reused by the next org created): the invitation belonged to
+    an org that no longer exists and must never grant a role in its successor. Multi-org only
+    (the gate-off single tenant has one org and is unchanged)."""
+    from app.services import access
+
+    if inv.org_id is None or not access.multi_org_active():
+        return False
+    from app.models import Organization
+
+    org = s.get(Organization, inv.org_id)
+    if org is None:
+        return True
+    return bool(org.created_at and inv.created_at and org.created_at > inv.created_at)

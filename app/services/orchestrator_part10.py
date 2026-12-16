@@ -218,9 +218,18 @@ class _ProgressTicker:
 WEB_OBSERVE_FALLBACK_S = 2.0
 
 
-def observe_run(run_id: int, poll_interval: float = 0.4, max_seconds: float = 900.0):
+def observe_run(
+    run_id: int,
+    poll_interval: float = 0.4,
+    max_seconds: float = 900.0,
+    heartbeat_s: float | None = None,
+):
     """Read-only SSE generator over a run's rows (see `_observe_run`). In the web role (S3,
-    ADR 0095) the waits between reads are woken by the worker's run events."""
+    ADR 0095) the waits between reads are woken by the worker's run events.
+
+    `heartbeat_s` (#1078): also yield (None, None) whenever that long passes with the run
+    unchanged, so an SSE caller can write a keep-alive and notice a client that left
+    instead of holding its stream worker for the whole silent window."""
     from app import config
 
     sub = None
@@ -240,13 +249,13 @@ def observe_run(run_id: int, poll_interval: float = 0.4, max_seconds: float = 90
             sub.poll(timeout=WEB_OBSERVE_FALLBACK_S)
 
     try:
-        yield from _observe_run(run_id, poll_interval, max_seconds, _wait)
+        yield from _observe_run(run_id, poll_interval, max_seconds, _wait, heartbeat_s)
     finally:
         if sub is not None:
             sub.close()
 
 
-def _observe_run(run_id: int, poll_interval: float, max_seconds: float, _wait):
+def _observe_run(run_id: int, poll_interval: float, max_seconds: float, _wait, heartbeat_s=None):
     """Read-only SSE generator: poll a run's StepRun/WorkflowRun rows and yield
     the same event shapes run_view.html consumes (run_started, step, paused,
     done, closed). Never executes anything — reconnects/second tabs are safe.
@@ -308,6 +317,7 @@ def _observe_run(run_id: int, poll_interval: float, max_seconds: float, _wait):
     from app.db import engine
 
     deadline = time.time() + max_seconds
+    beat = time.time()
     emitted: set[int] = set()
     started = False
     # GitHub #101: the last progress tuple this generator emitted, so a `progress` event is
@@ -514,4 +524,7 @@ def _observe_run(run_id: int, poll_interval: float, max_seconds: float, _wait):
             # RUNNING). Reported honestly rather than as a terminal verdict.
             yield None, {"type": "closed", "run_id": run_id, "status": status}
             return
+        if heartbeat_s is not None and time.time() - beat >= heartbeat_s:
+            beat = time.time()
+            yield None, None  # #1078: keep-alive; the caller notices a client that left
         _wait()

@@ -180,6 +180,10 @@ def _health_details(request: Request):
         detail["saml_proxy"] = saml.PROXY_WARNING
     if config.APP_BASE_URL and not config.SECURITY_ALLOWED_HOSTS and not config.local_host_pin():
         detail["host_pin"] = "unset"
+    # Security run 5: the boot step that stops SQLite reusing deleted ids (fail-open).
+    if db.AUTOINC_STATUS.get("ok") is False:
+        left = db.AUTOINC_STATUS.get("unconverted") or []
+        detail["id_reuse_guard"] = "ids can be reused in: " + ", ".join(left[:20])
     return JSONResponse(
         {"status": "ok", "version": coarse_version(app_version()), "detail": detail}
     )

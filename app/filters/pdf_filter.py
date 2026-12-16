@@ -17,8 +17,8 @@ Either way we emit paragraph units.
   then fails). parse() is reachable off the event loop (connector job workers ingest
   attachments), so every pypdfium2 call is held behind the module-level _PDFIUM_LOCK.
   The lock is taken PER PAGE and RELEASED around the OCR network call: each page is
-  extracted (or rendered to PNG bytes) UNDER the lock, then ocr.ocr_image is called with
-  the lock released. Only ONE page's PNG is alive at a time (O(1) memory, NOT O(pages)),
+  extracted (or rendered to PNG bytes) UNDER the lock. Rendered PNGs are staged to disk,
+  then ocr.ocr_image runs after the backend closes. Only ONE page's PNG is alive at a time,
   and a slow OCR round-trip never blocks other threads' parses. build() needs NO lock
   (typst is thread-safe).
 
@@ -73,6 +73,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 
@@ -309,6 +310,7 @@ class _InProcessBackend:
 
 _slots_lock = threading.Lock()
 _slots_sem: threading.BoundedSemaphore | None = None
+PDF_SLOT_WAIT_S = 20.0  # #1416: longest wait for a free PDFium child slot
 
 
 def _worker_slots() -> threading.BoundedSemaphore:
@@ -341,8 +343,17 @@ class _ChildBackend:
         self._worker = _pdf_worker
         self._spent = 0.0
         self._proc = None
-        self._slots = _worker_slots()
-        self._slots.acquire()
+        slots = _worker_slots()
+        # #1416: a bounded wait. The caller holds a shared stream-worker token while it
+        # waits, so a queue of slow PDFs must not pin that pool for many timeout rounds.
+        if not slots.acquire(timeout=PDF_SLOT_WAIT_S):
+            from app.filters.base import InputLimitError
+
+            raise InputLimitError(
+                "The PDF reader is busy with other files right now. Try this file again "
+                "in a minute."
+            )
+        self._slots = slots
         try:
             cmd = [
                 sys.executable,
@@ -476,6 +487,9 @@ def _open_backend(data: bytes):
     return _InProcessBackend(data)
 
 
+PDF_OCR_TOTAL_S = 120.0
+
+
 @register
 class PdfFilter(Filter):
     fmt = "pdf"
@@ -493,78 +507,103 @@ class PdfFilter(Filter):
         ver = PDF_EXTRACT_VERSION if extract_version is None else int(extract_version)
         if ver not in (1, PDF_EXTRACT_VERSION):
             raise ValueError(f"unknown PDF extraction version {ver}")
-        # PAGE-AT-A-TIME (HIGH-1, gate round 3): at most ONE page's PNG is alive at any
-        # moment, and the OCR network call happens with no PDFium call in flight.
+        # At most one PNG is resident; staged pages use disk. OCR runs only after
+        # the backend closes, under a separate wall-clock budget (#1558).
         units: list[TextUnit] = []
         pages_meta = []
         idx = 0
         # PdfiumError (corrupt / non-PDF / empty stream) surfaces as a ValueError from the
         # child; the upload path maps any parse exception to a clean "corrupt file" error.
-        backend = _open_backend(data)
-        try:
-            npages = backend.npages
-            # #272: every page with no text layer is one bitmap render and one OCR call, so the
-            # page count is capped. Refused before any page is rendered.
-            if npages > config.PDF_MAX_PAGES:
-                raise InputLimitError(
-                    f"This PDF has {npages} pages; the limit is {config.PDF_MAX_PAGES}. "
-                    "Split it into smaller files and upload those."
-                )
-            # Preflight only pages that need OCR, using the same size/scale and ceil
-            # rounding as PDFium. Refuse the whole document before the first bitmap or
-            # OCR call. Keep only scales here, not every page's text or PNG in memory.
-            scales = []
-            total_pixels = 0
-            # #571 gate: text extraction costs time per page OBJECT, and pages may share
-            # one compressed content stream, so a 0.5 MB PDF of 20 pages x 200000 text
-            # objects took 48 s (1000 such pages: most of an hour). Counting a loaded
-            # page's objects is free; eighty per allowed segment (4000000 at the
-            # default, about twice a 1000-page book set glyph by glyph) bounds the work
-            # before any text page is built.
-            objects_left = 80 * config.MAX_DOCUMENT_SEGMENTS
-            for pno in range(npages):
-                pre = backend.preflight(pno, objects_left)
-                objects_left -= pre["objs"]
-                if pre.get("over") or objects_left < 0:
+        with tempfile.TemporaryDirectory(prefix="locos_pdf_ocr_") as ocr_dir:
+            backend = _open_backend(data)
+            try:
+                npages = backend.npages
+                # #272: every page with no text layer is one bitmap render and one OCR call, so the
+                # page count is capped. Refused before any page is rendered.
+                if npages > config.PDF_MAX_PAGES:
                     raise InputLimitError(
-                        "This PDF has far more text and drawing objects than "
-                        "MAX_DOCUMENT_SEGMENTS allows "
-                        f"({config.MAX_DOCUMENT_SEGMENTS} segments). "
-                        "Split it into smaller files."
+                        f"This PDF has {npages} pages; the limit is {config.PDF_MAX_PAGES}. "
+                        "Split it into smaller files and upload those."
                     )
-                if ver >= 2:
-                    # #808: garbage glyph codes and hyphen markers are not text.
-                    needs_ocr = _printable_count(pre["text"]) < OCR_MIN_CHARS
-                else:
-                    needs_ocr = len((pre["text"] or "").strip()) < OCR_MIN_CHARS
-                width, height = pre["w"], pre["h"]
-                scale = _ocr_render_scale(width, height) if needs_ocr else None
-                scales.append(scale)
-                if scale is not None:
-                    total_pixels += math.ceil(width * scale) * math.ceil(height * scale)
-                    if total_pixels > config.PDF_OCR_MAX_TOTAL_PIXELS:
+                # Preflight only pages that need OCR, using the same size/scale and ceil
+                # rounding as PDFium. Refuse the whole document before the first bitmap or
+                # OCR call. Keep only scales here, not every page's text or PNG in memory.
+                scales = []
+                total_pixels = 0
+                # #571 gate: text extraction costs time per page OBJECT, and pages may share
+                # one compressed content stream, so a 0.5 MB PDF of 20 pages x 200000 text
+                # objects took 48 s (1000 such pages: most of an hour). Counting a loaded
+                # page's objects is free; eighty per allowed segment (4000000 at the
+                # default, about twice a 1000-page book set glyph by glyph) bounds the work
+                # before any text page is built.
+                objects_left = 80 * config.MAX_DOCUMENT_SEGMENTS
+                for pno in range(npages):
+                    pre = backend.preflight(pno, objects_left)
+                    objects_left -= pre["objs"]
+                    if pre.get("over") or objects_left < 0:
                         raise InputLimitError(
-                            "This PDF exceeds the total OCR render pixel limit "
-                            f"({config.PDF_OCR_MAX_TOTAL_PIXELS} pixels). "
+                            "This PDF has far more text and drawing objects than "
+                            "MAX_DOCUMENT_SEGMENTS allows "
+                            f"({config.MAX_DOCUMENT_SEGMENTS} segments). "
                             "Split it into smaller files."
                         )
-            for pno in range(npages):
-                meta, png = backend.extract(pno, scales[pno])
-                text = (meta["text"] or "").strip()
-                # OCR OUTSIDE any PDFium call (network); only this one page's PNG is alive,
-                # and it is dropped before the next page renders.
-                ocr_used = False
-                if png is not None:
-                    text = ocr.ocr_image(png, provider).strip()
-                    ocr_used = True
+                    if ver >= 2:
+                        # #808: garbage glyph codes and hyphen markers are not text.
+                        needs_ocr = _printable_count(pre["text"]) < OCR_MIN_CHARS
+                    else:
+                        needs_ocr = len((pre["text"] or "").strip()) < OCR_MIN_CHARS
+                    width, height = pre["w"], pre["h"]
+                    scale = _ocr_render_scale(width, height) if needs_ocr else None
+                    scales.append(scale)
+                    if scale is not None:
+                        total_pixels += math.ceil(width * scale) * math.ceil(height * scale)
+                        if total_pixels > config.PDF_OCR_MAX_TOTAL_PIXELS:
+                            raise InputLimitError(
+                                "This PDF exceeds the total OCR render pixel limit "
+                                f"({config.PDF_OCR_MAX_TOTAL_PIXELS} pixels). "
+                                "Split it into smaller files."
+                            )
+                # #1558: finish PDFium work and release its process slot before OCR.
+                # PNGs spill to disk under the preflight pixel cap, never a RAM list.
+                staged = []
+                for pno in range(npages):
+                    meta, png = backend.extract(pno, scales[pno])
+                    path = os.path.join(ocr_dir, str(pno)) if png is not None else None
+                    if path is not None:
+                        with open(path, "wb") as out:
+                            out.write(png)
+                    staged.append((meta, path))
+                png = None
+                backend.close()
+                ocr_deadline = time.monotonic() + PDF_OCR_TOTAL_S
+                for pno, (meta, path) in enumerate(staged):
                     png = None
-                pages_meta.append({"page": pno, "ocr": ocr_used})
-                for para in _paragraphs(text or "", clean=ver >= 2):
-                    units.append(TextUnit(p_index=idx, text=para))
-                    idx += 1
-                    check_segment_cap(idx)  # #571 gate: stop before the remaining pages
-        finally:
-            backend.close()
+                    if path is not None:
+                        with open(path, "rb") as inp:
+                            png = inp.read()
+                    text = (meta["text"] or "").strip()
+                    # Only this staged page's PNG is resident during its OCR call.
+                    ocr_used = False
+                    if png is not None:
+                        left = ocr_deadline - time.monotonic()
+                        if left <= 0:
+                            raise InputLimitError(
+                                "PDF OCR took too long. Split the file and retry."
+                            )
+                        text = ocr.ocr_image(png, provider, timeout_s=left).strip()
+                        if time.monotonic() >= ocr_deadline:
+                            raise InputLimitError(
+                                "PDF OCR took too long. Split the file and retry."
+                            )
+                        ocr_used = True
+                        png = None
+                    pages_meta.append({"page": pno, "ocr": ocr_used})
+                    for para in _paragraphs(text or "", clean=ver >= 2):
+                        units.append(TextUnit(p_index=idx, text=para))
+                        idx += 1
+                        check_segment_cap(idx)  # #571 gate: stop before the remaining pages
+            finally:
+                backend.close()
         skeleton = {
             "format": "pdf",
             "pages": pages_meta,

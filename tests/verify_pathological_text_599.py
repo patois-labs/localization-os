@@ -668,7 +668,8 @@ def test_no_blocking_call_in_async_handlers():
     assert not hits, "blocking work inline on the event loop:\n  " + "\n  ".join(hits)
     # the ratchet must see the real call sites it guards (a renamed seam would make it vacuous)
     src = Path("app/web/api_part2.py").read_text(encoding="utf-8")
-    assert "deps.offload_blocking(\n            _translate_text_blocking," in src
+    # #1489: a capped long holder now (deps.offload_long), still off the loop
+    assert "deps.offload_long(\n            request,\n            _translate_text_blocking," in src
     assert "translate.translate_text_once(" in src
     print("  ratchet: no engine call, connector run or file parse inline in an async handler OK")
 

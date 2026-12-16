@@ -112,6 +112,9 @@ outside the swept set. The email-shaped columns left untouched are DELIBERATE an
 non-attribution: free-text/content columns that may embed an address (Project.name,
 Document.filename, MemoryEvent.before_text/after_text/note, StyleGuide.body, ...) —
 never scanned, matching the long-standing posture — and the audit chain (below).
+One product write does put an address into Project: the per-actor inbox (routing.py) keys
+it as inbox_key 'actor:<email>' and names it 'MCP Inbox (<email>)'; erase_user rewrites
+both to the tombstone (#1444).
 
 KNOWN-RESIDUE (operator-typed-content caveats, same class as free-text columns above
 — reviewer 1 verified NO code writes identity into them, so they are NOT swept):

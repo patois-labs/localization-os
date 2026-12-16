@@ -649,6 +649,13 @@ DEFAULTS = {
     # this manual is the additive Option B hedge and is marked experimental in its own
     # info block.
     "utcp_manual_enabled": "1",
+    # #843: the style guide's prompt budget in characters (was a fixed 2,000, which cut a
+    # normal 35-rule guide to its first 7 rules). 2,000 to 100,000; see style_guides.body_cap.
+    "style_guide_body_cap": "16000",
+    # The same budget for a LOCAL engine (the built-in `local` provider, or an engine of kind
+    # local / openai_compatible). Lower because the guide-size test found Gemma 4 26B-A4B follows
+    # a guide at 99 % up to about 7,000 characters and slips above it (style_guides.BODY_CAP_LOCAL).
+    "style_guide_body_cap_local": "7000",
     # --- TM matching / locks (PROPOSAL-tm-matching-workflow-step §6) ---
     # The per-TM policy controls the `tm_match` step reads at run time
     # (tm_lock.resolve_policy). v1 = GLOBAL (this codebase has no TM container object;
@@ -737,7 +744,8 @@ DEFAULTS = {
     # the audit row for a signed-in state-changing request BEFORE the handler runs when
     # the posture is fail-closed (audit.prerecord_request), so a shed write refuses the
     # request with a retryable 503 and NOTHING changes. A stored row always wins.
-    "audit_fail_open": "0" if config.IS_SERVER else "1",
+    # Security run 5 (#1468): a non-loopback HOST is a server posture too (the wall is on).
+    "audit_fail_open": "0" if config.IS_SERVER or not config.loopback_bind() else "1",
     # Scheduled audit-chain verification cadence, in HOURS (gap G-10 / AU-05 monitoring).
     # Default "24" = the scheduler runs verify_chain() once a day (piggybacked on the existing
     # 30s tick, self-throttled — no new daemon), records the result on the audit trail
@@ -1207,15 +1215,51 @@ REMOTE_IMMUTABLE_KEYS: frozenset = frozenset(
         "saml_idp_metadata_xml",
         "saml_sp_x509_cert",
         "saml_sp_private_key_enc",
+        # Security run 3 (#1068, #1158): the LDAP and OIDC trust
+        # anchors, the same class as the SAML IdP metadata above. ldap_host / ldap_ca_cert /
+        # ldap_bind_dn decide where every typed sign-in password and the decrypted bind
+        # password are sent (an attacker directory records both, rejects the bind, and the
+        # sign-in falls through to local auth unnoticed); sso_issuer / sso_client_id /
+        # sso_trust_unverified_email decide which IdP may assert an email and so sign in as
+        # an existing account. A confirm in the request body is not enough: host-only.
+        "ldap_enabled",
+        "ldap_host",
+        "ldap_ca_cert",
+        "ldap_base_dn",
+        "ldap_bind_dn",
+        "ldap_bind_password_enc",
+        "ldap_user_filter",
+        "ldap_default_role",
+        "sso_enabled",
+        "sso_issuer",
+        "sso_client_id",
+        "sso_client_secret",
+        "sso_trust_unverified_email",
+        "sso_default_role",
+        # Security run 4 (#1236): the SMTP relay, for the ldap_host
+        # reason. smtp_host / smtp_port / smtp_tls decide where the stored relay login
+        # (smtp_user + the decrypted smtp_password, a credential valid outside the install)
+        # and every invite, reset and lockout mail are sent; app_base_url is the base of the
+        # invite and reset links and the MCP OAuth issuer. A confirm in the body is not
+        # enough: host-only. smtp_from (the sender address) stays writable over /api.
+        "smtp_host",
+        "smtp_port",
+        "smtp_tls",
+        "smtp_user",
+        "smtp_password",
+        "app_base_url",
         # ...and the S3 prefix, for the OTHER reason already recorded above for
         # `blobstore_s3_credentials`: a remote caller can store a value that returns HTTP 200
         # and BRICKS THE NEXT BOOT. _normalize_prefix REFUSES a leading '/', a '..' segment, an
         # empty '//' segment and control chars -- every one of which is a loud S3BlobStoreError
         # at boot on an S3-enabled install. The note above ("prefix stays within the
         # already-fixed bucket") is right about data redirection and silent about the boot, so
-        # it was reasoning from the wrong threat. `blobstore_s3_region` DELIBERATELY STAYS
-        # settable: it selects an AWS region, is never boot-validated, and cannot brick a boot.
+        # it was reasoning from the wrong threat.
         "blobstore_s3_prefix",
+        # ...and the S3 region, for the same boot reason (security run 2): botocore validates
+        # region_name when the client is built, so a stored 'us-east-1;x' raises at
+        # s3_blobstore.configure_at_boot and the next boot of an S3-backed install fails.
+        "blobstore_s3_region",
         # Wave C guarded purge (gate round-3 MED-2): the reconciler grace window governs a
         # DATA-DELETION safety guard -- the window in which a staged raw file is protected from a
         # cross-process reconcile that would otherwise resurrect (or, at 0, is exposed to) it. Its
@@ -1381,6 +1425,9 @@ ORG_ADMIN_REFUSED_EXTRA: frozenset = frozenset(
         "oauth_airtable_client_secret",
         "oauth_atlassian_client_id",
         "oauth_atlassian_client_secret",
+        # #843: the style guide prompt budget changes every org's prompts and spend.
+        "style_guide_body_cap",
+        "style_guide_body_cap_local",
         # #479: the enabled-language catalog is one list every org's pickers read.
         "enabled_locales",
         # #538: raw prompt and response capture is one install-wide switch over one shared
@@ -1396,17 +1443,69 @@ ORG_ADMIN_REFUSED_EXTRA: frozenset = frozenset(
 #: enterprise door opts out with host_operator_scope().
 REQUEST_DOOR: ContextVar = ContextVar("settings_request_door", default=False)
 
+#: #900: a zero-argument callable that returns the signed-in principal
+#: (User) of the current web or /api request, or None. Set beside REQUEST_DOOR by
+#: app/main.py::_security_audit and read lazily, only when a request writes an install-wide key.
+REQUEST_PRINCIPAL: ContextVar = ContextVar("settings_request_principal", default=None)
+
+_CUSTOMER_BOUND_REFUSAL = (
+    "Install-wide settings apply to every customer, so a customer account cannot change "
+    "them. Ask an administrator of this install. Refused key(s): "
+)
+
 
 class InstallWideRefused(PermissionError):
-    """A request tried to write an install-wide security key under multi-org (#281)."""
+    """A request tried to write an install-wide security key under multi-org (#281), or a
+    customer-bound account tried to write any install-wide key (#900)."""
 
-    def __init__(self, keys):
+    def __init__(self, keys, *, customer_bound: bool = False):
         self.keys = sorted(keys)
+        if customer_bound:
+            super().__init__(_CUSTOMER_BOUND_REFUSAL + ", ".join(self.keys) + ".")
+            return
         super().__init__(
             "Install-wide security settings apply to every organization, so under multi-org "
             "they are a host-operator action. Set them from the CLI on the host: "
             "`config set --help`. Refused key(s): " + ", ".join(self.keys) + "."
         )
+
+
+def request_principal_customer_bound() -> bool:
+    """#900: True when the current web or /api request is made by a customer-bound account
+    (access.is_customer_bound). Such an account is confined to its own customer, so it may not
+    write a setting that applies to every customer. False outside a request door."""
+    if not REQUEST_DOOR.get():
+        return False
+    resolve = REQUEST_PRINCIPAL.get()
+    if resolve is None:
+        return False
+    from app.services import access  # lazy: access imports settings
+
+    try:
+        user = resolve()
+    except Exception:
+        return False
+    return access.is_customer_bound(user)
+
+
+def refuse_request_install_wide(keys) -> None:
+    """The request-door refusal for install-wide keys, shared by set_many and any writer that
+    acts before set_many. Raises InstallWideRefused when:
+      * multi-org is active and any key is install-wide (#281/#830), or
+      * the caller is a customer-bound account and any key is install-wide (#900).
+    A no-op on host doors (CLI, scheduler, jobs) and for an empty key list."""
+    keys = list(keys)
+    if not keys or not REQUEST_DOOR.get():
+        return
+    from app.services import access  # lazy: access imports settings
+
+    if get("multi_org_enabled") == "1":
+        refused = access.install_wide_security_refused(keys)
+        if refused:
+            raise InstallWideRefused(refused)
+    wide = sorted(k for k in keys if is_install_wide_key(k))
+    if wide and request_principal_customer_bound():
+        raise InstallWideRefused(wide, customer_bound=True)
 
 
 @contextlib.contextmanager
@@ -1434,6 +1533,36 @@ def security_setting_keys() -> frozenset:
     return SENSITIVE_KEYS | REMOTE_IMMUTABLE_KEYS | ORG_ADMIN_REFUSED_EXTRA
 
 
+#: #830/#835/#818: install-wide keys that are not in DEFAULTS but are
+#: still one value for every org (written through their own constants or set_secret).
+INSTALL_WIDE_EXTRA_KEYS: frozenset = frozenset(
+    {
+        "prompt_tap_actions_max_bytes",
+        "advanced_default_lens",
+    }
+)
+
+#: The shared provider keys (cloud_key_<provider>_enc).
+INSTALL_WIDE_KEY_PREFIXES: tuple = ("cloud_key_",)
+
+
+def is_install_wide_key(key: str) -> bool:
+    """True when `key` is one value for the whole install (no org dimension).
+
+    Under multi-org a web or /api write of such a key is refused (set_many, via
+    access.install_wide_security_refused): a write by one org would change it for every org.
+    The rule is an allow-by-exception one (#830): every DEFAULTS key is install-wide, plus the
+    security groups, INSTALL_WIDE_EXTRA_KEYS and the shared key rows. Per-object keys built at
+    run time (`key_autounverify:<pid>`, `translate_comments:<pid>`, ...) are not in DEFAULTS
+    and stay governed by their own route's org check."""
+    return (
+        key in security_setting_keys()
+        or key in DEFAULTS
+        or key in INSTALL_WIDE_EXTRA_KEYS
+        or key.startswith(INSTALL_WIDE_KEY_PREFIXES)
+    )
+
+
 def audit_off_is_host_only() -> bool:
     """#220: True when turning audit logging OFF is a host-only act, refused on the web
     Security page (REMOTE_IMMUTABLE_KEYS already refuses it over /api and MCP). That is any
@@ -1442,7 +1571,11 @@ def audit_off_is_host_only() -> bool:
     always on). A single-user desktop install with sign-in off may still switch it from the
     page. The host operator keeps `config set audit_enabled 0` either way, and that write
     is itself recorded (forced row)."""
-    return bool(config.IS_SERVER) or get("security_auth_required") == "1"
+    # Security run 5 (#1468): a non-loopback HOST keeps the wall on whatever row is stored
+    # (security.auth_required), so it counts as requiring sign-in here too.
+    return (
+        bool(config.IS_SERVER) or not config.loopback_bind() or get("security_auth_required") == "1"
+    )
 
 
 #: Setting keys whose VALUE is a true secret and MUST be stored Fernet-encrypted at
@@ -2166,6 +2299,18 @@ def _v_default_provider(key: str, value) -> None:
                 engines.assert_ref_role(value, "translate")
             except engines.EngineRoleError as exc:
                 raise InvalidSettingValue(f"{key}: {exc}") from None
+            # #818: under multi-org an org-owned engine belongs to that org only (the engine
+            # ring), so it can never be the install default every org's runs inherit.
+            from app.services import access
+
+            if access.multi_org_active():
+                prof = engines.get_profile(int(value.split(":", 1)[1]))
+                if prof is not None and getattr(prof, "org_id", None) is not None:
+                    raise InvalidSettingValue(
+                        f"{key}: {value} belongs to one organization, so under multi-org it "
+                        "cannot be the install default for every organization; pick a shared "
+                        "engine or a built-in provider."
+                    )
             return
     if isinstance(value, str) and value != value.strip():
         # Say WHY. Otherwise `config set default_provider "mock "` is told to choose a
@@ -2552,6 +2697,25 @@ def _v_zero_one(key, value):
         raise InvalidSettingValue(f"{key}: expected 0 or 1.")
 
 
+def _v_style_guide_body_cap(key, value):
+    """#843: the style guide prompt budget, a whole number of characters from 2,000 to 100,000
+    (ASCII digits only). Blank means the default. Refused at the door on every write path."""
+    from app.services import style_guides
+
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return
+    if (
+        not text.isascii()
+        or not text.isdigit()
+        or not style_guides.BODY_CAP_MIN <= int(text) <= style_guides.BODY_CAP_MAX
+    ):
+        raise InvalidSettingValue(
+            f"{key} must be a whole number of characters from {style_guides.BODY_CAP_MIN} "
+            f"to {style_guides.BODY_CAP_MAX}."
+        )
+
+
 def _v_finite_number(key, value):
     """#463: a promotion margin must be a finite number. NaN parses as a float and makes every
     `gain < margin` test False, silently disabling the margin bar; infinity makes it unreachable."""
@@ -2618,6 +2782,8 @@ VALUE_VALIDATORS = {
     "password_max_age_days": _v_password_max_age_days,
     "mfa_required": _v_mfa_required,
     "vendor_rework_max_rounds": _v_vendor_rework_max_rounds,
+    "style_guide_body_cap": _v_style_guide_body_cap,
+    "style_guide_body_cap_local": _v_style_guide_body_cap,
 }
 
 
@@ -2795,6 +2961,36 @@ def _audit_local_slot_move(move: tuple[str, str, bool], actor: str, cleared_ids)
     engines.audit_slot_following_clear(cleared_ids, old, new, actor=actor or "settings")
 
 
+def _pin_smtp_password(items: dict) -> tuple[dict, tuple[str, str, bool] | None]:
+    """Security run 4 (#1236): the SMTP relay follows the credential-destination rule too.
+    A write that moves smtp_host or smtp_port clears the stored smtp_password unless the
+    same write supplies one, so the relay login is never sent to a new destination it was
+    not entered for. Every door (Security page, `config set`, /api, MCP) funnels here.
+    Returns the adjusted items and (old, new, cleared) when the destination moved.
+
+    Security run 5 (#1469): switching STARTTLS off (smtp_tls "1" -> anything else) is a move
+    too, because mailer.send would then log in to the relay in cleartext."""
+    if "smtp_host" not in items and "smtp_port" not in items and "smtp_tls" not in items:
+        return items, None
+    old_host = str(get("smtp_host") or "").strip().lower()
+    old_port = str(get("smtp_port") or "").strip()
+    new_host = str(items.get("smtp_host", old_host) or "").strip().lower()
+    new_port = str(items.get("smtp_port", old_port) or "").strip()
+    old_tls = get("smtp_tls") == "1"  # mailer.send's own test
+    new_tls = items.get("smtp_tls", get("smtp_tls")) == "1"
+    if (old_host, old_port) == (new_host, new_port) and (
+        new_tls or not old_tls or not str(get("smtp_password") or "").strip()
+    ):
+        return items, None
+    cleared = False
+    if "smtp_password" not in items and str(get("smtp_password") or "").strip():
+        items = {**items, "smtp_password": ""}
+        cleared = True
+    old = f"{'smtp' if old_tls else 'smtp-plain'}://{old_host}:{old_port}" if old_host else ""
+    new = f"{'smtp' if new_tls else 'smtp-plain'}://{new_host}:{new_port}" if new_host else ""
+    return items, (old, new, cleared)
+
+
 def set_many(items: dict, *, actor: str = "") -> None:
     global _version, _checked_at, _generation, _write_seq, _version_seen_once
     # Web, API and CLI callers share this write seam. set_secret supplies ciphertext.
@@ -2871,20 +3067,15 @@ def set_many(items: dict, *, actor: str = "") -> None:
     ca_cert = (items.get("ldap_ca_cert") or "").strip()
     if ca_cert and not os.path.isfile(ca_cert):
         raise InvalidSettingValue(f"ldap_ca_cert: no such file: {ca_cert}")
-    if items and REQUEST_DOOR.get() and get("multi_org_enabled") == "1":
-        # #281 / gate round 1 L3: inside a web or /api request, an install-wide security key
-        # is refused for everyone while multi-org is active (no org admin may change it for
-        # every org). A strict no-op with the gate off. Lazy import: access imports settings.
-        from app.services import access
-
-        # Only keys this write CHANGES count: a form that re-posts every field (the Security
-        # page) with its stored values is not a change to them.
-        refused = access.install_wide_security_refused(
-            [k for k, v in items.items() if (get(k) or "") != (v or "")]
-        )
-        if refused:
-            raise InstallWideRefused(refused)
+    if items and REQUEST_DOOR.get():
+        # #281 / gate round 1 L3: inside a web or /api request, an install-wide key is refused
+        # for everyone while multi-org is active (no org admin may change it for every org),
+        # and #900: for a customer-bound account always (it may not change a setting that
+        # applies to every customer). Only keys this write CHANGES count: a form that re-posts
+        # every field (the Security page) with its stored values is not a change to them.
+        refuse_request_install_wide([k for k, v in items.items() if (get(k) or "") != (v or "")])
     items, local_slot_move = _pin_local_slot_key(items)
+    items, smtp_move = _pin_smtp_password(items)
     if not items:
         # Nothing to write at all (an empty dict, or one that filtered down to empty).
         # A version bump here would be a pure tax on EVERY OTHER process: each drops
@@ -2972,6 +3163,17 @@ def set_many(items: dict, *, actor: str = "") -> None:
         _record_audit_posture_changes(_posture_changes)
     if local_slot_move is not None and wrote:
         _audit_local_slot_move(local_slot_move, actor, slot_cleared_ids)
+    if smtp_move is not None and wrote:
+        from app.services.credential_origin import audit_repoint
+
+        audit_repoint(
+            actor=actor or "settings",
+            action="settings.smtp_destination_changed",
+            target="setting:smtp_host",
+            old_origin=smtp_move[0],
+            new_origin=smtp_move[1],
+            cleared=smtp_move[2],
+        )
     if _monitoring_disabled and wrote:
         # F5 bonus: emit a DISTINCT SIEM event + ERROR log when scheduled audit-chain
         # verification is turned off. Lazy import (settings is imported BY audit — a

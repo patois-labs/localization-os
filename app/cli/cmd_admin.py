@@ -35,7 +35,6 @@ Documented in: docs/architecture/connectors.md
 """
 
 import os
-import sys
 
 from app.cli.cmd_admin_helpers import (
     _LDAP_KEYS,
@@ -88,6 +87,7 @@ from ._common import (
     remote_mode,
     require_operator,
     require_org_scope,
+    write_data_stdout,
 )
 
 __all__ = [
@@ -689,7 +689,7 @@ def _audit_export(args, emit) -> int:
     elif emit.as_json:
         emit.json({"ok": True, "records": len(lines), "rows": [json.loads(ln) for ln in lines]})
     else:
-        sys.stdout.write(body)
+        write_data_stdout(body, text_mode=True)  # #1254
     return 0
 
 

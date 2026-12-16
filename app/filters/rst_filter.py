@@ -264,6 +264,31 @@ def _unit_of(raw: str) -> tuple[str, dict]:
 
 
 _ESC_TEXT = re.compile(r"[*`|\\]|(?<=\w)_(?!\w)")
+# #1089: docutils links a standalone URI of any scheme it knows, javascript: and data:
+# included. In translated words such a scheme's colon is written escaped (`\:` prints `:`).
+# #1263: docutils takes a "-" or "." (punctuation) before a standalone URI as a delimiter, so
+# only a word character or a backslash keeps a scheme name from starting there
+_SCRIPT_URI = re.compile(r"(?<![\w\\])((?:java|vb)script|data):", re.IGNORECASE)
+
+
+def _esc_text(s: str) -> str:
+    s = _ESC_TEXT.sub(lambda x: "\\" + x.group(0), s)
+    return _SCRIPT_URI.sub(lambda m: m.group(1) + "\\:", s) if ":" in s else s
+
+
+def check_script_uris(before: str, after: str) -> None:
+    """#1089 export check (Bilingua writer): no more standalone script URIs than the build
+    without translations has."""
+    if len(_SCRIPT_URI.findall(after)) > len(_SCRIPT_URI.findall(before)):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This reStructuredText file cannot be exported safely: a translation adds a "
+            "javascript: or data: address that the source does not have. Check the segments "
+            "that contain those addresses and export again."
+        )
+
+
 _PARA_START = re.compile(
     r"(?:[-*+•‣⁃](?:\s|$)|\(?(?:\d+|#|[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)](?:\s|$)"
     r"|\.\.(?:\s|$)|\|(?:\s|$)|:(?![: ])[^:]+:(?:\s|$)|>>>|__ |[-=~^\"'`#*+<>]{4,}\s*$)"
@@ -281,7 +306,7 @@ def _render(translation: str, imap: dict) -> str:
     open_at: dict[str, int] = {}  # pair id -> index of its opening piece in out
     spans: list[tuple[int, int]] = []  # (first piece, last piece) of each written markup
     for m in code_tokens(t, imap):  # #814.1: a token naming no code of the unit is text
-        out.append(_ESC_TEXT.sub(lambda x: "\\" + x.group(0), t[pos : m.start()]))
+        out.append(_esc_text(t[pos : m.start()]))
         pos = m.end()
         inner = m.group(0)[1:-1]
         closing = inner.startswith("/")
@@ -308,7 +333,7 @@ def _render(translation: str, imap: dict) -> str:
             if not _ESCAPE_TOKEN.fullmatch(val):
                 spans.append((len(out), len(out)))
             out.append(_plain(val))
-    out.append(_ESC_TEXT.sub(lambda x: "\\" + x.group(0), t[pos:]))
+    out.append(_esc_text(t[pos:]))
     while opened:
         k = opened.pop()
         spans.append((open_at[k], len(out)))

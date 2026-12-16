@@ -85,6 +85,7 @@ SPECS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "_abbrev_holds",
                 "_PLACEHOLDER_RE",
                 "_protected_spans",
+                "_protected_cover",
                 "_in_protected_span",
             ),
         ),

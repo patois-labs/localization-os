@@ -556,7 +556,7 @@ def _worker_supervisor_holds():
 # --------------------------------------------------------------------------- #236
 _FAKE = {  # test-only digests for the resolver stub; never written to the Dockerfile
     "python:3.13-slim": "sha256:" + "a" * 64,
-    "tailscale/tailscale:v1.104.7": "sha256:" + "b" * 64,
+    "tailscale/tailscale:v1.106.5": "sha256:" + "b" * 64,
     "rust:1.94.1-slim-trixie": "sha256:" + "f" * 64,
 }
 

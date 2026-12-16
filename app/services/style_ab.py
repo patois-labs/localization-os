@@ -73,10 +73,12 @@ from app.services.context_ab import (
     MIN_VERDICT_N,
     NOISE_FLOOR_POINTS,
     VERDICT_EPSILON,
+    ABBudgetRefused,
     ABError,
     _spec_and_qe_spec,
     _translate_once,
     clamp_max_segments,
+    estimate_ab,
 )
 
 # Imported at module level (not lazily) so a test can monkeypatch
@@ -253,6 +255,49 @@ def run_ab(
     provider=None,
     max_segments=DEFAULT_MAX_SEGMENTS,
     org_id=None,
+    actor: str = "",
+    department: str | None = None,
+) -> StyleABResult:
+    """Run the style-guide A/B under the department and project budgets (#1170): the A/B's estimated
+    tokens (estimate_ab, four calls per sampled segment) are reserved under the reservation
+    locks before any provider call, and the row is settled with the cost the ledger booked, so
+    the comparison counts on both meters. `department` None = `actor`'s own. Raises
+    ABBudgetRefused (an ABError) at either cap."""
+    from app.services import ai_optout, jobs
+
+    # refused before the reservation
+    ai_optout.refuse_for_document(session, document, "the style A/B comparison")
+    est = estimate_ab(session, document, locale, provider=provider, max_segments=max_segments)
+    try:
+        with jobs.reserved_call(
+            document.id,
+            "style_ab",
+            est_in=int(est["input_tokens"]),
+            est_out=int(est["output_tokens"]),
+            department=department,
+            actor=actor,
+            org_id=org_id,
+        ):
+            return _run_ab_unbudgeted(
+                session,
+                document,
+                locale,
+                provider=provider,
+                max_segments=max_segments,
+                org_id=org_id,
+            )
+    except jobs.LiveBudgetRefused as exc:
+        raise ABBudgetRefused(str(exc)) from exc
+
+
+def _run_ab_unbudgeted(
+    session: Session,
+    document: Document,
+    locale: str | None = None,
+    *,
+    provider=None,
+    max_segments=DEFAULT_MAX_SEGMENTS,
+    org_id=None,
 ) -> StyleABResult:
     """Run the style-guide A/B measurement over `document` and return a StyleABResult.
 
@@ -313,7 +358,13 @@ def run_ab(
     # rather than a raw 500 on the exact "real measurement" path the caller pinned. A
     # keyless REAL provider does NOT raise (it resolves to the mock).
     try:
-        get_provider(spec.provider)
+        # #914: probe inside the document's AI scope, so the run-time engine ring
+        # (providers_hub._engine_org_refused) answers another org's engine:<id> exactly
+        # like a dead one under multi-org.
+        from app.services import ai_optout as _ring_scope
+
+        with _ring_scope.scope(document_id=document.id, project_id=project.id):
+            get_provider(spec.provider)
     except DeadEngineError as exc:
         raise ABError(
             f"provider '{spec.provider}' is not available for a measurement: {exc}"
@@ -339,7 +390,7 @@ def run_ab(
         source_locale=src,
         target_locale=chosen,
     )
-    guide_block = style_guides.render_style_guide(guide)
+    guide_block = style_guides.render_style_guide(guide, cap=style_guides.body_cap(spec.provider))
     guide_present = bool(guide_block)
 
     # Front matter composition mirrors translate.py: context THEN style guide, blank-line

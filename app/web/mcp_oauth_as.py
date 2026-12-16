@@ -91,9 +91,13 @@ def oauth_authorize(request: Request):
         resp.headers["Retry-After"] = str(wait)
         return resp
     try:
-        req = mcp_as.validate_authorize(request.query_params)
+        req = mcp_as.validate_authorize(request.query_params, _ip(request))
     except mcp_as.OAuthError as e:
-        if e.redirect:
+        # An error goes back to the client's registered redirect URI only for a signed-in
+        # visitor and a client the install explicitly trusts (#1176): anyone can register a
+        # CIMD (blank trust list) or DCR client, so otherwise a bad request would make this
+        # install an open redirect to any site (RFC 9700 4.11.2).
+        if e.redirect and e.target.get("trusted") and _real_user(request) is not None:
             return RedirectResponse(
                 mcp_as.response_url(
                     e.target["redirect_uri"],
@@ -136,7 +140,13 @@ def oauth_consent(request: Request, r: str = ""):
     return templates.TemplateResponse(
         request,
         "oauth_consent.html",
-        {"request": request, "me": me, "r": r, "v": mcp_as.consent_view(req)},
+        {
+            "request": request,
+            "me": me,
+            "r": r,
+            "v": mcp_as.consent_view(req),
+            "shown": mcp_as.consent_shown_stamp(me.id, r),
+        },
     )
 
 
@@ -159,6 +169,13 @@ async def oauth_consent_post(request: Request):
             ip=_ip(request),
         )
         return RedirectResponse(mcp_as.client_error_redirect(req, "access_denied"), status_code=303)
+    if not mcp_as.consent_dwell_ok(form.get("shown"), me.id, form.get("r")):
+        # #1495: an Allow that did not come from this user's consent page, or came within
+        # CONSENT_MIN_DWELL of it being served (a double-click UI redress lure), approves
+        # nothing: the page is shown again so a deliberate click can follow.
+        return RedirectResponse(
+            "/oauth/consent?r=" + quote(str(form.get("r") or ""), safe=""), status_code=303
+        )
     chosen = {s for s in form.getlist("scope") if s in req["scopes"]}
     try:
         url = mcp_as.approve(me, req, chosen)

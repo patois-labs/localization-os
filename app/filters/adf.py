@@ -39,6 +39,8 @@ import copy
 import re
 from dataclasses import dataclass, field
 
+from app.filters.base import check_json_depth
+
 # Inline nodes that carry meaning in an id/attrs, not in prose — never translate,
 # never descend for text. Preserved byte-identical on reinsert (they are copied by
 # the deep-clone; the walker simply records no unit for them).
@@ -126,6 +128,7 @@ def extract(doc) -> AdfExtract:
     caller can fall back to plain-text handling)."""
     if not isinstance(doc, dict):
         return AdfExtract(units=[], tree=doc if isinstance(doc, dict) else {})
+    check_json_depth(doc, "ADF value")
     out: list = []
     content = doc.get("content")
     if isinstance(content, list):
@@ -271,6 +274,7 @@ def extract_inline(doc) -> list:
     nothing is ever dropped."""
     out: list = []
     if isinstance(doc, dict):
+        check_json_depth(doc, "ADF value")
         _walk_inline(doc, (), out, False)
     return out
 

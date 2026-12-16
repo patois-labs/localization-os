@@ -35,6 +35,8 @@ import copy
 import re
 from dataclasses import dataclass, field
 
+from app.filters.base import check_json_depth
+
 _TOKEN_RE = re.compile(r"⟦(/?)([gx])(\d+)⟧")
 
 _PLAIN_KEYS = frozenset({"_key", "_type", "text", "marks"})
@@ -112,6 +114,7 @@ def extract(blocks) -> list:
     out: list = []
     if not isinstance(blocks, list):
         return out
+    check_json_depth(blocks, "Portable Text value")
     for i, b in enumerate(blocks):
         if not (isinstance(b, dict) and b.get("_type") == "block"):
             continue

@@ -5,6 +5,7 @@ Documented in: docs/architecture/string-keys.md
 
 import logging
 from datetime import UTC, datetime
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -67,6 +68,10 @@ _logger = logging.getLogger("loc_tms")
 
 
 router = APIRouter()
+
+
+#: #1006: the "hidden from translators" flag is manager data, so only a manager sets it.
+HIDE_NEEDS_MANAGER = "Hiding a key from translators requires a manager role."
 
 
 def _sees_hidden_keys(request) -> bool:
@@ -256,6 +261,9 @@ def keys_grid(pid: int, request: Request, session: Session = Depends(get_session
             "workflows": _applicable_workflows(session, project),
             "autounverify": keys_svc.autounverify_enabled(project),
             "can_write": _can_write(request),
+            "sees_hidden": _sees_hidden_keys(request),
+            # #1175: the project's key settings (auto-unverify) are manager data.
+            "can_manage_keys": _sees_hidden_keys(request),
             "export_notice": notice,
             "live_runs": live_runs,
             "queued_runs": _queued_run_pills(session, project),
@@ -590,7 +598,12 @@ def keys_empties(
     project, blocked = _key_project(request, session, pid)
     if blocked:
         return blocked
-    loc = (locale or "").strip() or project.source_locale
+    try:  # #1174: one of the project's own locales, never free query text
+        loc = key_files._resolve_locale(
+            session, project, (locale or "").strip() or project.source_locale, "export"
+        )
+    except key_files.KeyFileError:
+        return _error_page(request, 404, "That language is not on this project.")
     # M1: a REVIEW surface -- compute the decision at the WIDEST universe (matching the
     # key_empties list it shows and what approve_keys will cover), so an archived-only empty
     # never reads "decision=pass" while the key is listed.
@@ -621,8 +634,8 @@ def keys_empties(
             # on this project counts too, and the panel names which tier is running.
             "live_run_id": live_ref[1] if live_ref else None,
             "live_run_label": tm_delivery.run_ref_label(live_ref),
-            "approve_action": f"/projects/{pid}/keys/deliver-approve?locale={loc}",
-            "revoke_action": f"/projects/{pid}/keys/deliver-revoke?locale={loc}",
+            "approve_action": f"/projects/{pid}/keys/deliver-approve?{urlencode({'locale': loc})}",
+            "revoke_action": f"/projects/{pid}/keys/deliver-revoke?{urlencode({'locale': loc})}",
             "back_url": f"/projects/{pid}/keys",
             "can_write": _can_write(request),
         },
@@ -645,7 +658,13 @@ def keys_deliver_approve(
         return blocked
     loc = (locale or "").strip() or project.source_locale
     try:
-        tm_delivery.approve_keys(session, project, loc, approved_by=_actor(request))
+        tm_delivery.approve_keys(
+            session,
+            project,
+            loc,
+            approved_by=_actor(request),
+            include_hidden=_sees_hidden_keys(request),
+        )
     except tm_delivery.LocaleNotDeliverable as exc:
         return _error_page(request, 400, str(exc))
     return RedirectResponse(f"/projects/{pid}/keys/empties?locale={loc}&saved=1", status_code=303)
@@ -886,6 +905,12 @@ def keys_set_autounverify(
     project, blocked = _key_project(request, session, pid)
     if blocked:
         return blocked
+    # #1175: a project QA setting, manager and up like translate-comments and the hidden flag
+    # (after the visibility ring, so the 403 says nothing about a project the caller cannot see).
+    if security.auth_required() and not security.can_manage(security.session_user(request)):
+        return _error_page(
+            request, 403, "Only an admin or manager can change a project's key settings."
+        )
     raw = str(on).strip().lower()
     keys_svc.set_autounverify(
         project,

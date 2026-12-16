@@ -47,6 +47,7 @@ Spec: https://docs.asciidoctor.org/asciidoc/latest/.
 
 import re
 import unicodedata
+from bisect import bisect_left
 
 from app.filters.base import (
     EmptyDocumentError,
@@ -57,6 +58,7 @@ from app.filters.base import (
     check_unit_texts,
     decode_text_lossless,
     encode_text_lossless,
+    fold_breaks,
     note_source_encoding,
     read_text_upload,
     register,
@@ -138,7 +140,6 @@ _INLINE_RE = re.compile(
     r"(?P<cfin>(?!(?P=cfm))\S(?:[^\r\n]{0,500}?\S)?)(?P=cfm)(?![\w*_#]))"
     r"|(?P<ss>(?P<ssm>[\^~])(?P<ssin>[^\s^~]{1,200})(?P=ssm))"
 )
-_SOFT_BREAK = re.compile(r"(?:[ \t]*(?:\r\n|\r|\n))+[ \t]*")
 # Line-start syntax that would change a translated paragraph's block type (gate fix).
 _BLOCK_START = re.compile(
     r"(?:={1,6}|#{1,6})(?:[ \t]|$)"
@@ -200,7 +201,7 @@ class _Tok:
 
 
 def _plain(s: str) -> str:
-    return _SOFT_BREAK.sub(" ", s)
+    return fold_breaks(s, " ", "blank")
 
 
 def _tokenize(s: str, tok: _Tok, depth: int = 0) -> str:
@@ -315,7 +316,7 @@ def _render(
     break folded to a space (a blank line would end the block), a table separator in the
     translated words escaped. A constrained mark the translation glued to a word
     character is written in its unconstrained form (#695, see ``_unconstrain``)."""
-    t = translation.strip()
+    t = _inert_split_pass(translation.strip())
     out: list[str] = []
     opens: dict[str, int] = {}  # constrained pair key -> index of its opening piece in out
     marks: list[tuple[int, int, str]] = []  # (open piece, close piece, mark)
@@ -323,7 +324,7 @@ def _render(
     pos = 0
     toks = code_tokens(t, imap)  # #814.1: a token naming no code of the unit is text
     for k, m in enumerate(toks):
-        piece = _text_part(t[pos : m.start()], cell_sep, nested)
+        piece = _text_part(t[pos : m.start()], cell_sep, nested, source)
         prev = toks[k - 1].group(0) if k else None
         out.append(_mark_refs(piece, prev, m.group(0), imap, source))
         pos = m.end()
@@ -350,7 +351,7 @@ def _render(
                 links.append(len(out))
             out.append(val)
     last = toks[-1].group(0) if toks else None
-    out.append(_mark_refs(_text_part(t[pos:], cell_sep, nested), last, None, imap, source))
+    out.append(_mark_refs(_text_part(t[pos:], cell_sep, nested, source), last, None, imap, source))
     _unconstrain(out, marks)
     return _explicit_links(out, links, attrs or {})
 
@@ -492,7 +493,9 @@ def _guard_kind(text: str, slot: dict, rendered: str) -> str:
     return rendered
 
 
-_DLIST_DELIM = re.compile(r"(:{2,}|;{2,})(?=[ \t]|$)")
+# #927: a run is matched from its first character only (the lookbehinds), so a long run
+# that no blank follows is not rescanned from every position inside it.
+_DLIST_DELIM = re.compile(r"((?<!:):{2,}|(?<!;);{2,})(?=[ \t]|$)")
 
 
 def _inert_dlist(m: re.Match) -> str:
@@ -504,8 +507,274 @@ def _inert_dlist(m: re.Match) -> str:
     return pair * (len(run) // 2) + run[0] * (len(run) % 2)
 
 
-def _text_part(s: str, cell_sep: str | None, nested: bool = False) -> str:
-    s = _SOFT_BREAK.sub(" ", s)
+# #863: inline constructs Asciidoctor writes as raw HTML in every safe mode (the triple-plus
+# and pass: macro passthroughs) or as a live link to a script (a link/xref/image/icon macro
+# target, or an image's link= attribute, that is not a web or mail address or a plain path).
+# The source's own are tokens; one a translation adds is written inert.
+# #1034: no length window (Asciidoctor's own patterns have none). The passthrough patterns
+# consume what they match, so finditer never rescans a run; a macro's target is the run up
+# to the next stop character, found by bisecting the stop positions (a lookahead from every
+# `link:` in one long run would be quadratic, #927).
+_RAW_PASS3 = re.compile(r"\+\+\+[^\r\n]*?\+\+\+")
+# #1198: in the whole document a passthrough may span lines (not a blank line), so a pair
+# split by a hard line break between two code tokens is found too
+_RAW_PASS3_DOC = re.compile(r"\+\+\+(?:[^\n]|\n(?![ \t]*\r?\n))*?\+\+\+")
+# #1198: Asciidoctor's macro patterns have no rule for the character before the head (only a
+# backslash escapes it), and a link or xref target runs on to the "[" (a "]" is part of it)
+# #1359: nor does the substitution list (Asciidoctor's [a-z0-9,]*); the class holds no ":"
+# or "[", so the lookahead from one head stops before the next one
+_PASS_MACRO = re.compile(r"(?<!\\)pass:(?=[a-z0-9,]*\[)")
+_PASS_WHOLE = re.compile(r"(?<!\\)pass:[a-z0-9,]*\[(?:[^\]\\\r\n]|\\.)*\]?")
+_LINK_HEAD = re.compile(r"(?<!\\)(link|xref|image|icon):")
+_LINK_STOP = re.compile(r"[\s\[]")
+# #1198: blanks after the quote are dropped by the browser, and so is a tab inside the value
+_ATTR_HEAD = re.compile(r"(?<![\w\\-])link([ \t]*)=([ \t]*[\"']?[\x00-\x09\x0b\x0c\x0e-\x20]*)")
+_ATTR_STOP = re.compile(r"[\r\n \"',\]]")
+# #1199: the <<refid,text>> cross-reference shorthand; a refid with ":", "{" or "&" is not a
+# plain section id (Asciidoctor writes its path part into the href)
+_XREF_SHORT = re.compile(r"(?<!\\)<<([^,>\r\n]*)")
+_XREF_BAD = re.compile(r"[:{&]")
+# #1350: MathJax writes \href{url}{text} in stem or latexmath content, and in \(...\) text,
+# as a link
+_TEX_HREF = re.compile(r"\\+href[ \t]*\{([^{}\r\n]*)")
+# #1358: control words that define or alias a macro (so \href can be reached under another
+# name), load an extension, or write HTML attributes or raw characters. One a translation
+# adds (more of it than the source unit has) is written as its bare name; an \href with a
+# web address is the #1350 rule.
+_TEX_RISKY = re.compile(
+    r"(?<!\\)\\+(href|(?:re)?newcommand|providecommand|(?:re)?newenvironment|[gex]?def|let"
+    r"|DeclareMathOperator|require|class|cssId|style|data|mmlToken|unicode)(?![A-Za-z])"
+)
+# #1357: an attribute list right before a quoted-text mark becomes the span's role or id,
+# which Asciidoctor writes into class="..." / id="..." without escaping quotes. #1519: the
+# curved-quote marks "` and '` and a $$ passthrough take one too.
+_QUOTE_MARKS = frozenset("#*_`^~+\"'$")
+# #1033: an attribute reference ({amp}, or one a translation sets with {set:...}) is
+# substituted before macros, so a target holding one is not a plain path.
+_SET_ATTR = re.compile(r"\{set:[^}\r\n]*\}?", re.IGNORECASE)
+_SAFE_SCHEME = re.compile(r"(?:https?|ftps?|irc|mailto|file):", re.IGNORECASE)
+_BAD_CHAR = re.compile(r"[:&+{]")  # not a plain path
+_BAD_NO_BRACE = re.compile(r"[:&+]")
+
+
+def _run_end(stops: list[int], i: int, n: int) -> int:
+    k = bisect_left(stops, i)
+    return stops[k] if k < len(stops) else n
+
+
+def _link_hits(s: str) -> list[tuple[re.Match, int]]:
+    """Every link/xref/image/icon macro head and every ``link=`` attribute head in ``s``, in
+    text order, with the end of its target. Targets are not copied: several heads in one
+    run share its end, and copying each suffix would be quadratic."""
+    hits: list[tuple[re.Match, int]] = []
+    n = len(s)
+    if ":" in s:
+        stops = [m.start() for m in _LINK_STOP.finditer(s)]
+        for m in _LINK_HEAD.finditer(s):
+            end = _run_end(stops, m.end(), n)
+            if end < n and s[end] == "[":
+                hits.append((m, end))
+    if "=" in s:
+        stops = [m.start() for m in _ATTR_STOP.finditer(s)]
+        hits += [(m, _run_end(stops, m.end(), n)) for m in _ATTR_HEAD.finditer(s)]
+    hits.sort(key=lambda h: h[0].start())
+    return hits
+
+
+def _first_per_run(hits: list[tuple[re.Match, int]]) -> dict[int, re.Match]:
+    """Run end -> the run's first head (later heads in a run share its end)."""
+    first: dict[int, re.Match] = {}
+    for m, end in hits:
+        first.setdefault(end, m)
+    return first
+
+
+def _unsafe_hits(
+    s: str, source: str = "", url_attrs: frozenset = frozenset()
+) -> list[tuple[re.Match, int]]:
+    """The heads in ``s`` whose target is not a web or mail address or a plain path. #1033:
+    a target with an attribute reference is kept when the source has the same one, or (the
+    export check) when it is one attribute the document defines as a web address."""
+    hits = _link_hits(s)
+    if not hits:
+        return []
+    n = len(s)
+    bad = [m.start() for m in _BAD_CHAR.finditer(s)]
+    allowed: dict[int, set[str]] = {}
+    if source and "{" in s:
+        for end, m in _first_per_run(_link_hits(source)).items():
+            t = source[m.end() : end]
+            allowed.setdefault(len(t), set()).add(t)
+        no_brace = [m.start() for m in _BAD_NO_BRACE.finditer(s)]
+    out = []
+    for m, end in hits:
+        i = m.end()
+        if _SAFE_SCHEME.match(s, i, end) or _run_end(bad, i, n) >= end:
+            continue
+        same = allowed.get(end - i)
+        if same and _run_end(no_brace, i, n) >= end and s[i:end] in same:
+            continue
+        if url_attrs and _ATTR_REF.fullmatch(s, i, end) and s[i + 1 : end - 1] in url_attrs:
+            continue  # the explicit link:{uri-x}[...] a build writes (#698)
+        out.append((m, end))
+    return out
+
+
+def _unsafe_xrefs(s: str) -> list[re.Match]:
+    """#1199: the ``<<refid,...>>`` shorthands whose refid is not a plain id."""
+    if "<<" not in s:
+        return []
+    return [m for m in _XREF_SHORT.finditer(s) if _XREF_BAD.search(m.group(1))]
+
+
+def _unsafe_tex(s: str, source: str = "") -> list[tuple[re.Match, str]]:
+    """#1350 #1358: the MathJax control words in ``s`` to write inert, with a key: an
+    ``\\href{...}`` whose address is not a web or mail one (key ""), and every other
+    ``_TEX_RISKY`` word (an ``\\href`` without an address in braces too, key = its name)
+    when ``s`` has more of it than ``source``."""
+    if "\\" not in s:
+        return []
+    from app.filters.md_safety import unsafe_destination
+
+    out: list[tuple[re.Match, str]] = []
+    for m in _TEX_RISKY.finditer(s):
+        if m.group(1) == "href":
+            h = _TEX_HREF.match(s, m.start())
+            if h:
+                if unsafe_destination(h.group(1)):
+                    out.append((h, ""))
+                continue
+        out.append((m, m.group(1)))
+    if source and out:
+        have: dict[str, int] = {}
+        for _m, k in _unsafe_tex(source):
+            have[k] = have.get(k, 0) + 1
+        want: dict[str, int] = {}
+        for _m, k in out:
+            want[k] = want.get(k, 0) + 1
+        out = [(m, k) for m, k in out if not k or want[k] > have.get(k, 0)]
+    return out
+
+
+def _quote_attrlists(s: str) -> list[tuple[int, int]]:
+    """The ``[...]`` lists that hold a quote character and that Asciidoctor reads as
+    attributes: #1357 #1519 one right before a quoted-text mark (its role or id), #1518 one
+    with a named attribute (``role=``, ``title=``: a macro's list, written unescaped). A quote
+    in plain link text (``[l'aide]``) is neither. As in Asciidoctor's ``\\[([^\\]]+)\\]``, a
+    list starts at the first "[" after the previous "]"; each stretch between two "]" is
+    searched once, so the scan is linear."""
+    if "[" not in s or ("'" not in s and '"' not in s):
+        return []
+    out, prev, n = [], 0, len(s)
+    i = s.find("]")
+    while i != -1:
+        j = s.find("[", prev, i)
+        if (
+            j != -1
+            and ('"' in s[j:i] or "'" in s[j:i])
+            and ((i + 1 < n and s[i + 1] in _QUOTE_MARKS) or "=" in s[j:i])
+        ):
+            out.append((j, i + 1))
+        prev = i + 1
+        i = s.find("]", prev)
+    return out
+
+
+def _live_parts(s: str, url_attrs: frozenset = frozenset()) -> set:
+    """The #863 constructs in ``s``: raw passthroughs and script-capable link targets."""
+    found = {m.group(0) for m in _RAW_PASS3_DOC.finditer(s)}
+    found.update(m.group(0) for m in _PASS_WHOLE.finditer(s))
+    found.update(m.group(0) for m in _SET_ATTR.finditer(s))
+    found.update(m.group(0) for m in _unsafe_xrefs(s))  # #1199
+    seen: dict[str, int] = {}
+    for m, k in _unsafe_tex(s):  # #1350 #1358: a control word counts by its number of uses
+        seen[k] = seen.get(k, 0) + 1
+        found.add(("tex:" + k, seen[k]) if k else m.group(0))
+    found.update(s[a:b] for a, b in _quote_attrlists(s))  # #1357
+    unsafe = _unsafe_hits(s, url_attrs=url_attrs)
+    whole = {end: s[m.start() : end] for end, m in _first_per_run(unsafe).items()}
+    for m, end in unsafe:  # a later head in a run: the run's first text and its offset
+        w = whole[end]
+        found.add(w if len(w) == end - m.start() else (w, end - m.start()))
+    return found
+
+
+def inert_live(s: str, source: str = "") -> str:
+    """Translated text with every #863 construct written inert: a passthrough's pluses, a
+    macro's colon, the link attribute's equals sign as character references, which
+    Asciidoctor prints as the same characters. ``source`` is the unit's source text: a
+    target holding an attribute reference is kept only when the source has the same one."""
+    if "+++" in s and _RAW_PASS3.search(s):
+        s = re.sub(r"\+{3,}", lambda m: "&#43;" * len(m.group(0)), s)
+    if "pass:" in s:
+        s = _PASS_MACRO.sub("pass&#58;", s)
+    if "{" in s:
+        s = re.sub(r"\{(?=set:)", "&#123;", s, flags=re.IGNORECASE)
+    if "<<" in s:  # #1199: "&#60;<" prints "<<" and is no cross reference
+        for m in reversed(_unsafe_xrefs(s)):
+            s = s[: m.start()] + "&#60;" + s[m.start() + 1 :]
+    if "\\" in s:  # #1350 #1358: the command's name as text, so MathJax runs no command
+        out, pos = [], 0
+        for m, _k in _unsafe_tex(s, source):
+            out.append(s[pos : m.start()])
+            pos = m.start() + len(m.group(0)) - len(m.group(0).lstrip("\\"))
+        if out:
+            s = "".join(out) + s[pos:]
+    if "[" in s:  # #1357: a role or id quote as a character reference
+        out, pos = [], 0
+        for a, b in _quote_attrlists(s):
+            out += [s[pos:a], s[a:b].replace('"', "&#34;").replace("'", "&#39;")]
+            pos = b
+        if out:
+            s = "".join(out) + s[pos:]
+    if ":" in s or "=" in s:
+        out, pos = [], 0
+        for m, _end in _unsafe_hits(s, source):
+            if m.re is _LINK_HEAD:
+                out += [s[pos : m.start()], m.group(1), "&#58;"]
+            else:
+                out += [s[pos : m.start()], f"link{m.group(1)}&#61;", m.group(2)]
+            pos = m.end()
+        if out:
+            s = "".join(out) + s[pos:]
+    return s
+
+
+def _inert_split_pass(t: str) -> str:
+    """#1198: a ``+++`` pair with a code token (a hard line break, say) between its halves is
+    one passthrough in the built file: every ``+++`` of the translation is written inert."""
+    if "+++" in t and _RAW_PASS3.search(t):
+        t = re.sub(r"\+{3,}", lambda m: "&#43;" * len(m.group(0)), t)
+    return t
+
+
+def inert_live_target(t: str, source: str = "") -> str:
+    """``inert_live`` on the text between a translation's code tokens (the Bilingua writer
+    writes that text as it is)."""
+    t = _inert_split_pass(t)
+    out, pos = [], 0
+    for m in code_tokens(t, lambda n: True):
+        out += [inert_live(t[pos : m.start()], source), m.group(0)]
+        pos = m.end()
+    return "".join(out) + inert_live(t[pos:], source)
+
+
+def check_live(before: str, after: str) -> None:
+    """#863 export check: refuse a build holding a raw passthrough or a script-capable link
+    that the build without translations does not have."""
+    urls = frozenset(k for k, url in _doc_attrs(before).items() if url)
+    if _live_parts(after, urls) - _live_parts(before, urls):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This AsciiDoc file cannot be exported safely: a translation adds a raw HTML "
+            "passthrough (+++...+++ or pass:[...]), a quoted attribute list, or a link to a "
+            "script that the source does not have. Check those segments and export again."
+        )
+
+
+def _text_part(s: str, cell_sep: str | None, nested: bool = False, source: str = "") -> str:
+    s = inert_live(fold_breaks(s, " ", "blank"), source)
     s = _DLIST_DELIM.sub(_inert_dlist, s)
     if cell_sep:
         # #788: a nested table sits inside an outer `|` cell, it must not split that cell
@@ -814,6 +1083,7 @@ class AsciiDocFilter(Filter):
             pos = slot["end"]
         out.append(text[pos:])
         result = "".join(out)
+        check_live(text, result)  # #863: a passthrough split around a code, say
         if lang:
             result = set_lang(result, lang)
         body = encode_text_lossless(result)

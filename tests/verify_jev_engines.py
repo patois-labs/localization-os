@@ -1083,7 +1083,13 @@ def fix_a1_cross_org():
                 f"/api/admin/engines/{a_eng.id}/update", json={"model": "semif-1"}, headers=headers
             )
             check(r.status_code == 200, f"[A1] own engine still editable: {r.text}")
+            # #817: under multi-org an org's own engine on a private address is a tenant
+            # target, probed only when the host's egress allowlist admits it.
             r = client.post(f"/api/admin/engines/{a_eng.id}/test", headers=headers)
+            check(not probed, f"[A1] private own engine probed without the allowlist: {probed}")
+            settings.set_many({"egress_private_allowlist": "10.30.30.30/32"})
+            r = client.post(f"/api/admin/engines/{a_eng.id}/test", headers=headers)
+            settings.set_many({"egress_private_allowlist": ""})
             check(r.status_code == 200 and probed == [(a_eng.id, a_eng.base_url, "")], str(probed))
         # The step seam confines judge refs to the workflow's org too.
         from app.models import Workflow

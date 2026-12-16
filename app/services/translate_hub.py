@@ -447,4 +447,6 @@ def translate_text_once(
         "provider_used": res.get("provider_used"),
         "model_used": res.get("model_used"),
         "error": None,
+        "usage": res.get("usage"),
+        "cost_usd": res.get("cost_usd"),
     }

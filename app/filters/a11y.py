@@ -24,6 +24,8 @@ Three concerns live here so every filter answers them the same way:
 Documented in: docs/architecture/translation-pipeline.md
 """
 
+import bisect
+
 A11Y_STYLE_PREFIX = "a11y:"
 
 # style -> the note the Editor shows on that segment.
@@ -164,6 +166,12 @@ def missing_alt(kind: str, anchor, where: str) -> dict:
     return {"kind": kind, "unit": anchor, "where": (where or "")[:120]}
 
 
+# #865: the most missing-alt findings one document records. The image count stays exact; a
+# file with more images missing alt text than this prompts for the first ones only (one
+# finding per image let a file of `![](a)` lines grow about 17x into the stored skeleton).
+MAX_MISSING_ALT = 1000
+
+
 def flag_message(kind: str, where: str = "") -> str:
     base = (
         "Image has no alternative text in the source"
@@ -186,6 +194,35 @@ def anchor_for(position: int, spans: list[tuple[int, int, int]]):
     if before is not None:
         return before
     return spans[0][2] if spans else None
+
+
+class AnchorIndex:
+    """`anchor_for` over one span list, built once (#860). Calling `anchor_for` per image
+    walked every span, so a file with many units and many images cost units x images. The
+    filters list spans in document order (starts and ends both non-decreasing); then the
+    answer is two binary searches. Any other order falls back to the linear walk."""
+
+    def __init__(self, spans: list[tuple[int, int, int]]):
+        self.spans = list(spans)
+        self.starts = [s for s, _e, _p in self.spans]
+        self.ends = [e for _s, e, _p in self.spans]
+        self.ordered = all(
+            self.starts[i] <= self.starts[i + 1] and self.ends[i] <= self.ends[i + 1]
+            for i in range(len(self.spans) - 1)
+        )
+
+    def __call__(self, position: int):
+        if not self.ordered:
+            return anchor_for(position, self.spans)
+        if not self.spans:
+            return None
+        # the spans holding `position` are exactly lo..hi and the first of them wins; else
+        # the last span that ends before it (lo - 1); else the first span (anchor_for)
+        lo = bisect.bisect_left(self.ends, position)
+        hi = bisect.bisect_right(self.starts, position) - 1
+        if lo <= hi:
+            return self.spans[lo][2]
+        return self.spans[lo - 1][2] if lo > 0 else self.spans[0][2]
 
 
 def alt_prompt_flags(skeleton) -> dict:

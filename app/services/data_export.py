@@ -144,6 +144,7 @@ from app.services import access, reports, secrets_scrub, settings, tm_module
 from app.services.data_export_part1 import (
     _JSONL,
     _REAP_STATUS_KEY,
+    _SPEND_COLS,
     BATCH,
     MANIFEST_SCHEMA,
     ExportRefused,
@@ -525,14 +526,146 @@ def _scope_clause(ex: Extractor, scope: ResolvedScope):
     raise ValueError(f"unknown extractor strategy: {s!r}")  # pragma: no cover
 
 
+def _hidden_keys_clause(ex: Extractor):
+    """#1054: below manager, rows of keys hidden from translators never enter an artifact --
+    the key itself, its value segments and their children, its change log, and the runs over
+    a key document whose project holds a hidden key (the #907 run-door rule). None when
+    the extractor carries no key-linked row."""
+    m = ex.model
+    hidden = select(StringKey.id).where(StringKey.is_hidden.is_(True))
+    if m is StringKey:
+        return StringKey.is_hidden.is_not(True)
+    if m is WorkflowRun or m is StepRun:
+        hidden_docs = select(Document.id).where(
+            Document.fmt == "keys",
+            Document.project_id.in_(
+                # #1455: any hidden key, live or soft-deleted (the run-door rule).
+                select(StringKey.project_id).where(StringKey.is_hidden.is_(True))
+            ),
+        )
+        if m is WorkflowRun:
+            return or_(m.document_id.is_(None), m.document_id.not_in(hidden_docs))
+        return m.workflow_run_id.not_in(
+            select(WorkflowRun.id).where(WorkflowRun.document_id.in_(hidden_docs))
+        )
+    if m is QueryPost:
+        # #1439: a post carries only its thread id; the thread on a hidden key is dropped
+        # by the key_id/segment_id rule below, so are its posts.
+        hidden_segs = select(Segment.id).where(Segment.key_id.in_(hidden))
+        return m.thread_id.not_in(
+            select(QueryThread.id).where(
+                or_(QueryThread.key_id.in_(hidden), QueryThread.segment_id.in_(hidden_segs))
+            )
+        )
+    cols = m.__table__.columns
+    parts = []
+    if "key_id" in cols:
+        parts.append(or_(m.key_id.is_(None), m.key_id.not_in(hidden)))
+    if "segment_id" in cols:
+        hidden_segs = select(Segment.id).where(Segment.key_id.in_(hidden))
+        parts.append(or_(m.segment_id.is_(None), m.segment_id.not_in(hidden_segs)))
+    return and_(*parts) if parts else None
+
+
 def _iter_entity(session, ex: Extractor, scope: ResolvedScope, history: str, options: _Options):
     clause = _scope_clause(ex, scope)
+    if not scope.sees_hidden_keys:
+        extra = _hidden_keys_clause(ex)
+        if extra is not None:
+            clause = and_(clause, extra)
     if history == "current":
         clause = _current_narrow(ex, clause)
     base = select(ex.model).where(clause)
     for batch in _keyset_batches(session, ex.model, base, ex.cursor_col):
         for row in batch:
             yield _row_to_dict(ex, row, options)
+
+
+def artifact_exceeds_role(scope: ResolvedScope, row) -> bool:
+    """#1114: True when a finished run's artifact holds admin-only entities the FETCHING
+    principal may not read. The job re-derives the role from the stored User row, so an
+    identity that acted below its stored role at submit (an admin's MCP OAuth connection runs
+    at manager rank, #839) got an artifact built at the stored rank; the fetch re-checks the
+    caller's own scope against what was actually emitted (row.entity_counts), so role
+    re-derivation can only narrow what leaves.
+
+    #1438: the same holds for hidden keys and spend columns: a run built for a manager stays
+    a manager's artifact after its creator is demoted. A finished legacy run (no stamp) is
+    refused to a caller below manager."""
+    if scope.sees_admin_data:
+        return False
+    counts = getattr(row, "entity_counts", None) or {}
+    if any(ex.admin_only and int(counts.get(ex.name) or 0) > 0 for ex in ENTITY_REGISTRY):
+        return True
+    if scope.sees_hidden_keys and scope.sees_spend:
+        return False
+    flags = getattr(row, "built_flags", None)
+    if flags is None:
+        return getattr(row, "status", None) in (DataExportStatus.OK, DataExportStatus.PARTIAL)
+    return (bool(flags.get("sees_hidden_keys")) and not scope.sees_hidden_keys) or (
+        bool(flags.get("sees_spend")) and not scope.sees_spend
+    )
+
+
+def _is_key_row(name: str, d: dict) -> bool:
+    """#1482: a row a token without the keys scope may not read (the key catalogue, a key's
+    change log, a fmt=keys document, any row tied to a key)."""
+    if name in ("string_key", "key_change_log"):
+        return True
+    if name == "document" and d.get("fmt") == "keys":
+        return True
+    return d.get("key_id") is not None
+
+
+def artifact_holds_keys(row) -> bool:
+    """#1280/#1482: True when the artifact may hold string-key content. A legacy run (no
+    stamp) falls back to its counts, and a partial legacy run counts as holding keys."""
+    flags = getattr(row, "built_flags", None)
+    if flags is not None:
+        return bool(flags.get("key_content"))
+    counts = getattr(row, "entity_counts", None) or {}
+    if any(counts.get(name) for name in ("string_key", "key_change_log")):
+        return True
+    return getattr(row, "status", None) == DataExportStatus.PARTIAL
+
+
+def user_owns_run(user, row) -> bool:
+    """DX-01 ownership for a signed-in user (the web export pages and the job status
+    surfaces, #1452): the user's actor matches row.actor, a workspace dump needs the admin
+    role now, the re-resolved scope tuple still equals the row's, and the artifact holds
+    nothing above the user's current rank. Any mismatch or unresolvable scope -> False."""
+    from app.services import security
+
+    actor = getattr(user, "email", None) if user is not None else None
+    if not actor or row is None or row.actor != actor:
+        return False
+    from app.services import access
+
+    if not access.account_predates(user, row):
+        return False
+    if row.scope_kind == "workspace" and not security.is_admin(user):
+        return False
+    try:
+        with Session(engine) as s:
+            scope = _resolve_scope(
+                s,
+                user=user,
+                ident=None,
+                org_id=None,
+                scope_kind=row.scope_kind,
+                scope_ref=row.scope_ref,
+                require_admin=False,
+            )
+    except Exception:
+        return False
+    if artifact_exceeds_role(scope, row):
+        return False  # #1114/#1438: built above the user's current rank
+    return (scope.scope_kind, scope.scope_ref, _org_val(scope), scope.clamp) == (
+        row.scope_kind,
+        row.scope_ref,
+        row.org_id,
+        row.customer_id,
+    )
 
 
 def walk(session, scope: ResolvedScope, *, history: str, options: _Options) -> Iterator[tuple]:
@@ -556,6 +689,7 @@ def _generate(session, row: DataExportRun, scope, history, options, progress) ->
     total_bytes = 0
     partial = False
     capped = False
+    key_content = False  # #1482: any key row (fmt=keys document, key_id row, key catalogue)
 
     # Emitter set (LAW4/§8.1): JSONL is always the machine-first backbone; CSV/XLSX are OPTIONAL
     # human views selected per-run, teed off the SAME per-entity row stream (never a second walk,
@@ -600,6 +734,8 @@ def _generate(session, row: DataExportRun, scope, history, options, progress) ->
                             nbytes += len(b)
                             nrows += 1
                             total_bytes += len(b)
+                            if not key_content and _is_key_row(ex.name, d):
+                                key_content = True
                             if human:  # tee this row to the CSV/XLSX views (same columns as JSONL)
                                 human.row(cols, d)
                             if max_bytes and total_bytes > max_bytes:
@@ -637,7 +773,9 @@ def _generate(session, row: DataExportRun, scope, history, options, progress) ->
             audit_slice = {"included": False, "rows": 0, "chain_verify": None}
             if want_audit and not capped:
                 try:
-                    audit_slice = _write_audit_slice(zf, scope, members)
+                    audit_slice = _write_audit_slice(
+                        zf, scope, members, host=bool(row.trusted_operator)
+                    )
                 except Exception as exc:
                     # The audit slice has the same partial-never-abort contract as
                     # other entities. Contention is unverified, not an invalid chain.
@@ -685,6 +823,12 @@ def _generate(session, row: DataExportRun, scope, history, options, progress) ->
         "counts": counts,
         "dropped": dropped,
         "members": [m["path"] for m in members],
+        # #1438/#1482: what the artifact was built to hold, re-checked at every fetch.
+        "built_flags": {
+            "sees_hidden_keys": bool(scope.sees_hidden_keys),
+            "sees_spend": bool(scope.sees_spend),
+            "key_content": key_content,
+        },
     }
 
 
@@ -709,6 +853,7 @@ def _execute_job(payload: dict, progress=None) -> dict:
         options = _Options(
             include_eval=bool(row.include_eval),
             include_embeddings=bool(row.include_embeddings),
+            sees_spend=scope.sees_spend,  # #816: the requester's role, re-derived from the row
         )
         history = row.history
         actor = row.actor
@@ -800,6 +945,7 @@ def _execute_job(payload: dict, progress=None) -> dict:
                 manifest_sha256=result["manifest_sha256"],
                 entity_counts=result["counts"],
                 dropped_counts=result["dropped"],
+                built_flags=result["built_flags"],
                 finished_at=now,
                 expires_at=now + timedelta(hours=hours),
             )
@@ -863,6 +1009,8 @@ def _emitter_columns(ex: Extractor, options: _Options) -> list:
     emits (all model columns minus drop_cols, minus the conditional embedding), in table order.
     So a CSV header / XLSX header row == the JSONL keys (the §8.1 "columns == JSONL keys" law)."""
     drop = set(ex.drop_cols)
+    if not options.sees_spend:
+        drop |= _SPEND_COLS  # #816: same columns _row_to_dict drops
     if ex.model is SegmentEmbedding and not options.include_embeddings:
         drop.add("embedding")
     return [c.name for c in ex.model.__table__.columns if c.name not in drop]

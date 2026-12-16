@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import re
 
+from app.services.connectors.base import EMAIL_SHAPE
+
 # --- held-back marker (same contract as the other T2 connectors) -----------------------
 HELD_BACK_PREFIX = "held-back:"
 HELD_BACK = (
@@ -93,7 +95,7 @@ _SYSTEM_PREFIXES = ("drupal_internal__", "content_translation_", "revision_")
 
 _ID_WORDS = frozenset({"slug", "uid", "uuid", "alias", "url", "uri", "email", "mail", "phone"})
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = EMAIL_SHAPE  # linear, length-capped (#1377)
 _URL_RE = re.compile(r"^(?:https?|ftp)://|^www\.", re.I)
 _DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
@@ -244,7 +246,13 @@ def field_payload(plan: dict, mapping: dict):
         if any(u.p_index not in mapping for u in units):
             return None
         if part["mode"] == "text":
-            built[part["key"]] = mapping[units[0].p_index] if units else part["raw"]
+            from app.filters.md_safety import inert_field
+
+            # #1427 (as the title, #1219): markup or a script address the source lacks is text
+            raw = part["raw"]
+            built[part["key"]] = (
+                inert_field(raw, mapping[units[0].p_index], False) if units else raw
+            )
         else:
             texts = {u.p_index.rsplit("#", 1)[1]: mapping[u.p_index] for u in units}
             built[part["key"]] = (

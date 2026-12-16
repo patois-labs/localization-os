@@ -511,6 +511,8 @@ def test_full_refetch_paths_are_charged():
         _split_ref=lambda raw, types: ("posts", raw),
         _ref=lambda t, num: f"{t}:{num}",
         _fetch_post=lambda c, t, num: {"id": num},
+        # #1053: a named post must sit inside the source scope; this check is about charging.
+        _in_source_scope=lambda item: True,
         _normalize=lambda item, t: {"id": item["id"], "content": body},
     )
     _expect_refused("wordpress by-id", lambda: wp.discover_articles(article_ids=ids))

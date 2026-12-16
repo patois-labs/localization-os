@@ -421,7 +421,10 @@ def feature_for_cli_group(group: str) -> Feature | None:
     return _CLI_GROUP_TO_FEATURE.get(group)
 
 
-REMOVED_REFUSAL = "Not found."
+# Security run 5 (#1514): byte-identical to the framework's unknown-route 404 ("Not Found",
+# Starlette's HTTPException detail), so a switched-off feature cannot be told from a route
+# that was never built.
+REMOVED_REFUSAL = "Not Found"
 
 
 def card_is_off(slug: str) -> bool:

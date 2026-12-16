@@ -10,20 +10,23 @@ from scripts.connector_config_writers import inventory
 
 # Full enclosing-function AST hashes cover the source of cfg, not just `row.config = cfg`.
 REVIEWED = {
+    # The five Airtable webhook writers re-pinned by security run 5 (#1425): each returns
+    # without writing when run_ctx.pin_refuses (a reused connection id). Reviewed: it only
+    # REFUSES a write; what is written and from where is unchanged.
     "airtable_webhooks.py:_persist_webhook_health": (
-        "93d0475a07f55e55ee3d6275a73f6f69f974384dbd031559318480bdf6ba75e6"
+        "0f854d978c3eff5ddd269a49638b20d5f14e2246f02a21371be4cbf473c2918f"
     ),
     "airtable_webhooks.py:_advance_airtable_cursor": (
-        "77b33adb141040023aa298eb658f9060de6eb0d717c0dfef738ede97c1271bb1"
+        "eae39aef2ef02581f53342f19c3376d4e62aa068c49a816c540a1bcb96ac779b"
     ),
     "airtable_webhooks.py:_touch_webhook_ping": (
-        "bce51c9a459d7a311163c2ec3e848b709d5481ea2a4d50e0fe82b0ba0231e10c"
+        "cae3324dc1a68ef3d7a248e4946caeb392fae7d75ef1c90e7837d49339c8b840"
     ),
     "airtable_webhooks.py:_add_pending_records": (
-        "703ea166f6a16df354815de8cff3fc290f10e66470545cf9b91706902375de19"
+        "9a79a79f5bdb59953ca2326780089a2f5e14bd71b90397a8e3f8f91646a000b7"
     ),
     "airtable_webhooks.py:_remove_pending_records": (
-        "49735f77d96492ce44abed048451b8d197b37deaeada380cc560be63855b4523"
+        "1220fd749267b715008ad9fc7204c8fec98731533b9bcce145f2446848b458ac"
     ),
     # Re-pinned by the 10-07 release sweep: #579 (66d6df5fd) added self.fetch_notes and
     # #587 (97006ab4d) added self._fetch_chars to Connector.__init__. Reviewed: neither
@@ -38,8 +41,11 @@ REVIEWED = {
     "plytix.py:_persist_semantics": (
         "04e644a8a1f394ab6843a4e9beb709de065944bef245937990eecc853e0c89d6"
     ),
+    # Re-pinned by the security run 4 integration (connectors #1273): an unknown key that
+    # made Jira refuse the whole search is split out and dropped from jira_pending. Reviewed:
+    # writes only `jira_pending` under CONFIG_LOCK; no host, URL or secret is read or written.
     "store.py:jira_translate_pending": (
-        "09e82d6a338ba300c5c52c5bde579973013c11b3dcfcec3fdb88248f144f6a85"
+        "d12245e3b59668ac01b1fc2c98c0d3216802cf891681a466f748aaad03278059"
     ),
     # Re-pinned by the next/connectors full sweep (2026-10-10): GitHub 77060bfdc added
     # `_drop_server_owned(cfg)` to create and update (strips caller-supplied `*_branch_state`
@@ -48,7 +54,7 @@ REVIEWED = {
     # only NARROW input; `_validate_config_urls`, `_refuse_unreadable_destination` and
     # `_pin_secret_to_host` still see the same merged config, so credential-host confinement
     # holds.
-    "store_part2.py:create": ("fb9a39d5999c3311876c923bd269d5d8bae5a6c60091c46d6789f43dd180733b"),
+    "store_part2.py:create": ("c27a1c4c427360916495b0a95846b544a6321c951f7c7f14ea63a02fc0032811"),
     # update and patch_config re-pinned by the FIX-config-writers gate (2026-10-14): the
     # Connected projects locales fix 62941d459 added `can_add_languages` and a language plan
     # (`_language_plan`, decided under the lock after `_validate_config_urls`, read-only on
@@ -59,22 +65,50 @@ REVIEWED = {
     # and `_pin_secret_to_host` see the same merged config in the same order, secret clearing,
     # audit, customer re-scope (MED-3) and content type are unchanged; the plan touches only
     # target_locales / target_locale / language_set_id, so credential-host confinement holds.
-    "store_part2.py:update": ("03c784cd5ee13d1a8d625c89b356e1f36ef3670f406f023f636ae16c391810ff"),
+    # create, update and patch_config re-pinned by security run 2 (connectors group):
+    # `_refuse_foreign_language_set` raises before any write when the supplied
+    # language_set_id names another org's set. Reviewed: it only REFUSES input; the merged
+    # config, URL validation, host pin and secret handling are unchanged, so
+    # credential-host confinement holds.
+    # create, update and patch_config re-pinned by the security run 5 integration (output
+    # #1413): refuse_bad_config_locales raises before any write when target_locales,
+    # target_locale or source_locale is not a language code (a stored legacy value left
+    # unchanged passes). Reviewed: it only REFUSES input; the merged config, URL validation,
+    # host pin and secret handling are unchanged.
+    # Run 6 #1533: reject an identity-only Zendesk secret change before the partial merge.
+    # Reviewed: no change to URL validation, destination pinning, scope or secret clearing.
+    "store_part2.py:update": ("7309895934165e0f35ce69426aac9368d9e040e23bf3b769c58429c7967910fc"),
+    # patch_config and patch_config_merge re-pinned by the security run 4 integration
+    # (tenancy #1216 #1275): a run pinned to its connection row writes nothing to a reused
+    # id (run_ctx.pin_refuses). Reviewed: it only REFUSES a write; the merged config, URL
+    # validation, host pin and secret handling are unchanged.
     "store_part2.py:patch_config": (
-        "c9742f37039287c6d902486452d77eeff5e15b2c8911bef614c803070c4d6ff0"
+        "a3e6d688db62722a12529587d96de61b20f1ce2fb85ceeb38dd1937582646ae2"
     ),
     # Re-pinned by #666 (fix/666-stale-hash): `hashes_remove` / `remove_casefold` pop keys
     # from the named hash map before the delta merge. Reviewed: only entries of the given
     # hashes_key are removed; no host, URL or secret is read or written, and the merged
     # config still passes _validate_config_urls.
     "store_part2.py:patch_config_merge": (
-        "168fe180f4d2c7a04caa27f777284a2197c0dac56c612ffd48c2edc848a75c3e"
+        "a021513f81356417d28c9598d939e52f5b7a44a607add65db10de6b3bd5a526d"
     ),
+    # Re-pinned by security run 5 (tenancy #1434): like patch_config, a pinned run writes
+    # nothing to a reused id (run_ctx.pin_refuses). Reviewed: it only REFUSES a write.
     "store_part2.py:patch_config_nested": (
-        "311b4808c7ab68e2c604f3572dd8bc2d4b8774035c83e0965fc7585d1bf564d1"
+        "dd3e3778035c43bcf9aeb2d7e995892d3f0ff18fa29c2a1fdd81eb4b3c9eb699"
     ),
+    # Re-pinned by security run 3 (#1108): only well-formed, bounded issue keys are stored
+    # and a full list refuses new keys instead of evicting old ones. Reviewed: writes only
+    # `jira_pending`; no host, URL or secret is read or written.
+    # Re-pinned by the security run 4 integration (connectors #1273): it also counts the
+    # refused keys in `jira_pending_dropped`, and jira_clear_pending (admin action) empties
+    # `jira_pending` and that count. Reviewed: only those two keys are written; no host, URL
+    # or secret is read or written.
     "store_part2.py:jira_record_pending": (
-        "9fc30426515697f782af1ce04d74ae6f881f11d09a7f5036b15321d587990ea2"
+        "e51a3c26f562c20132e0c873f71a44e8636225f9825c51d70d431e70c7f3395f"
+    ),
+    "store_part2.py:jira_clear_pending": (
+        "71988e539511915e936ab0df1759f8caadcf1003412405276ced087f291ebeab"
     ),
     # Re-pinned by the shop-1010 gate: #659 (53e5da5c2) added `source_language` as a
     # fallback for the source locale kept by the prune. Reviewed: it only widens which

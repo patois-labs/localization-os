@@ -460,6 +460,7 @@ def _ab(args, emit) -> int:
                     else context_ab.DEFAULT_MAX_SEGMENTS
                 ),
                 org_id=org_id,
+                actor=getattr(args, "actor", None) or "cli",  # #1170: reserved on the budgets
             )
         except context_ab.ABError as exc:
             raise CliError(str(exc), EXIT_USAGE) from exc

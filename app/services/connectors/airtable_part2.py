@@ -5,6 +5,8 @@ Documented in: docs/architecture/connectors.md
 
 from __future__ import annotations
 
+import re
+
 from app.services.connectors.airtable_part1 import API
 from app.services.connectors.base import (
     Connector,
@@ -17,6 +19,21 @@ from app.services.connectors.base import (
     to_int,
 )
 from app.services.connectors.vendor_text import vendor_excerpt
+
+_AIRTABLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _webhooks_url(api: str, base, webhook_id=None) -> str:
+    """The /bases/{base}/webhooks[/{id}] URL with both ids checked to be plain Airtable ids
+    (letters, digits, "_" and "-"). Both come from connection config, and a slash, dot segment or
+    query in either one would aim the stored token at another Airtable path
+    (security, #858)."""
+    ids_ = (base,) if webhook_id is None else (base, webhook_id)
+    if not all(_AIRTABLE_ID_RE.fullmatch(str(i or "")) for i in ids_):
+        raise ConnectorError("Not a valid Airtable base or webhook id.")
+    url = f"{api}/bases/{base}/webhooks"
+    return url if webhook_id is None else f"{url}/{webhook_id}"
+
 
 SPEC = ConnectorSpec(
     kind="airtable",
@@ -247,7 +264,13 @@ class AirtableConnector(Connector):
                     val = (rec.get("fields", {}) or {}).get(src)
                     if isinstance(val, str) and val.strip():
                         items.append(
-                            PulledItem(external_id=rec["id"], field=tgt, text=val, title=val[:60])
+                            PulledItem(
+                                external_id=rec["id"],
+                                field=tgt,
+                                text=val,
+                                title=val[:60],
+                                source_text=val,
+                            )
                         )
                         if len(items) >= cap:
                             return items
@@ -261,8 +284,13 @@ class AirtableConnector(Connector):
             return 0, "Nothing to push."
         # merge multiple field writes per record (a row can get several locales at once)
         updates: dict[str, dict] = {}
+        from app.filters.md_safety import inert_field
+
         for it in items:
-            updates.setdefault(it.external_id, {})[it.field] = it.text
+            # Generic pulls have no typed schema; allow Markdown only from the source.
+            updates.setdefault(it.external_id, {})[it.field] = inert_field(
+                it.source_text, it.text, markdown=True
+            )
         n, _failed, msg = self.patch_records(
             self.config.get("base_id"), self.config.get("table"), updates
         )
@@ -579,7 +607,7 @@ class AirtableConnector(Connector):
             raise ConnectorError("Base id and a notification URL are required.")
         body = {"notificationUrl": notification_url, "specification": spec}
         try:
-            url = f"{self._api()}/bases/{base}/webhooks"
+            url = _webhooks_url(self._api(), base)
             with self._client(headers=self._headers()) as c:
                 r = self._request(c, "POST", url, idempotent=False, json=body)
         except Exception as e:
@@ -609,7 +637,7 @@ class AirtableConnector(Connector):
         [CONFIRMED — research §2.] Used by the status surface to show live state /
         error state and to reconcile a locally-stored id against Airtable's view."""
         try:
-            url = f"{self._api()}/bases/{base}/webhooks"
+            url = _webhooks_url(self._api(), base)
             with self._client(headers=self._headers()) as c:
                 r = self._request(c, "GET", url)
         except Exception as e:
@@ -629,7 +657,7 @@ class AirtableConnector(Connector):
         if not base or not webhook_id:
             return False, "base id and webhook id are required."
         try:
-            url = f"{self._api()}/bases/{base}/webhooks/{webhook_id}"
+            url = _webhooks_url(self._api(), base, webhook_id)
             with self._client(headers=self._headers()) as c:
                 r = self._request(c, "DELETE", url)
         except Exception as e:
@@ -653,7 +681,7 @@ class AirtableConnector(Connector):
         (webhook expired/deleted remotely) surfaces as (False, {"gone": True}, msg)
         so the caller can clear local registration cleanly. Never raises."""
         try:
-            url = f"{self._api()}/bases/{base}/webhooks/{webhook_id}/payloads"
+            url = _webhooks_url(self._api(), base, webhook_id) + "/payloads"
             params = {}
             if cursor is not None:
                 params["cursor"] = int(cursor)
@@ -685,7 +713,7 @@ class AirtableConnector(Connector):
           * message — human string for the sync log / connection warning.
         Never raises (a keep-alive failure must not abort a scheduled sync)."""
         try:
-            url = f"{self._api()}/bases/{base}/webhooks/{webhook_id}/refresh"
+            url = _webhooks_url(self._api(), base, webhook_id) + "/refresh"
             with self._client(headers=self._headers()) as c:
                 r = self._request(c, "POST", url)
             if r.status_code in (200, 201):

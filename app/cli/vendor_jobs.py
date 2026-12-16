@@ -166,6 +166,20 @@ def register_jobs(sub) -> None:
         default=None,
         help="optional: record + approve the amount in one step.",
     )
+    p.add_argument(
+        "--expect",
+        dest="expect",
+        type=float,
+        default=None,
+        help="the recorded quote you reviewed (required unless --amount); refused if the "
+        "vendor re-quoted since.",
+    )
+    p.add_argument(
+        "--expect-currency",
+        dest="expect_currency",
+        default=None,
+        help="the currency of the quote you reviewed (default USD); refused if it changed.",
+    )
     p.add_argument("--currency", default="", help="ISO-4217 currency (default USD).")
     p.add_argument("--note", default="", help="optional approval note.")
     p.set_defaults(func=_vendor_approve_quote)
@@ -287,9 +301,9 @@ def _vendor_dispatch_show(args, emit) -> int:
                 raise CliError(str(exc), EXIT_USAGE) from exc
             dest = str(args.xliff_out)
             if dest == "-":
-                import sys
+                from app.cli._common import write_data_stdout
 
-                sys.stdout.buffer.write(data)
+                write_data_stdout(data)  # #1413: C1 and DEL escaped on a terminal
             else:
                 try:
                     with open(dest, "wb") as fh:
@@ -584,6 +598,8 @@ def _vendor_approve_quote(args, emit) -> int:
                 note=args.note,
                 org_id=op_org_id(args),
                 actor=_actor(args),
+                expected_quoted_cost_usd=getattr(args, "expect", None),
+                expected_quote_currency=getattr(args, "expect_currency", None),
             )
         except vendor_quote.VendorQuoteError as exc:
             raise CliError(str(exc), EXIT_USAGE) from exc

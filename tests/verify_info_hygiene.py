@@ -111,7 +111,9 @@ def test_webhook_oracle():
 
     client = TestClient(app)
     with (
-        patch.object(api_part2.conn_store, "get", return_value=SimpleNamespace(kind="disabled")),
+        patch.object(
+            api_part2.conn_store, "get", return_value=SimpleNamespace(kind="disabled", org_id=None)
+        ),
         patch.object(api_part2.connectors_registry, "kind_enabled", return_value=False),
     ):
         disabled = client.post("/webhooks/connectors/99999")

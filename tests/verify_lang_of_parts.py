@@ -641,12 +641,18 @@ def test_surfaces(c: TestClient) -> None:
         src = fh.read()
     body = src.split("async def list_languages()", 1)[1].split("\nasync def ", 1)[0]
     assert '"directions": body.get("directions", {})' in body, body
-    with open(
-        os.path.join(_ROOT, "integrations", "mcp-server", "registry.py"), encoding="utf-8"
-    ) as fh:
-        reg = fh.read()
-    reg_body = reg.split('name="list_languages"', 1)[1].split("Tool(", 1)[0]
-    assert "directions" in reg_body, reg_body
+    # The registry's TOOLS block is generated, so read the record, not the text.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "lang_parts_mcp_registry",
+        os.path.join(_ROOT, "integrations", "mcp-server", "registry.py"),
+    )
+    reg = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = reg  # dataclasses resolve the module by name
+    spec.loader.exec_module(reg)
+    summary = reg.tool_by_name("list_languages").summary
+    assert "directions" in summary, summary
     # API: GET /api/languages returns directions for every listed locale (a docs key).
     from app.models import Role
     from app.services import apikeys, languages, security

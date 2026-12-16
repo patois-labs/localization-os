@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import quote, unquote_plus, urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -34,7 +34,7 @@ from app.filters.base import InputLimitError
 from app.logging_config import configure_logging, redact_access_path
 from app.output_safety import InvalidOutputURL
 from app.services import ai_optout as _ai_optout
-from app.services import audit, dbcrypt, jobs, languages, mfa, security, settings, vault
+from app.services import audit, dbcrypt, jobs, languages, security, settings, vault
 from app.services import orchestrator as _orchestrator
 from app.web import ALL_ROUTERS, API_ROUTERS, HEALTH_ROUTERS, auth_mfa
 from app.web import background_calls as _background_calls_mw
@@ -498,9 +498,15 @@ def _self_service_writable(method: str, path: str) -> bool:
     (password, display name, interface language, appearance, Get started). Each handler in
     app/web/auth.py takes the account from the session and never from the form or query, so
     a viewer can change their OWN password (current password + policy still checked) and
-    preferences, and nothing else. /account/apikeys stays behind can_write."""
+    preferences, and nothing else. /account/apikeys stays behind can_write.
+
+    #1095: plus exactly POST on revoking one of the caller's OWN API keys or MCP connected
+    apps. Both handlers bind the row to the session user (user_id guard), so a person
+    demoted to viewer can still cut off a credential minted at the higher rank."""
     if method == "POST" and (
-        path in _MFA_SELF_SERVICE_POSTS or path in _ACCOUNT_SELF_SERVICE_POSTS
+        path in _MFA_SELF_SERVICE_POSTS
+        or path in _ACCOUNT_SELF_SERVICE_POSTS
+        or _OWN_CREDENTIAL_REVOKE_RE.fullmatch(path)
     ):
         return True
     return method in ("PUT", "DELETE") and bool(_LAYOUT_PATH_RE.fullmatch(path))
@@ -510,6 +516,9 @@ def _self_service_writable(method: str, path: str) -> bool:
 _MFA_SELF_SERVICE_POSTS = frozenset(
     {"/account/mfa/setup", "/account/mfa/recovery-codes", "/account/mfa/disable"}
 )
+
+#: #1095: revoking one of the caller's own API keys or MCP grants (handlers bind user_id).
+_OWN_CREDENTIAL_REVOKE_RE = re.compile(r"/account/(?:apikeys|connected-apps)/[0-9]{1,18}/revoke")
 
 #: The /account settings forms every signed-in role may POST to (their own account only).
 _ACCOUNT_SELF_SERVICE_POSTS = frozenset(
@@ -745,12 +754,27 @@ async def _csrf_ok(request: Request) -> bool:
     if not sent:
         ctype = (request.headers.get("content-type") or "").lower()
         if ctype.startswith("application/x-www-form-urlencoded"):
-            # Read (and cache) the raw body, then parse the field ourselves so
+            # #1046: a declared length within the signed-in cap only (as for multipart).
+            try:
+                declared = int(request.headers.get("content-length") or "")
+            except ValueError:
+                return False
+            if declared > config.REQUEST_MAX_BODY_BYTES:
+                return False
+            # Read (and cache) the raw body, then find the field ourselves so
             # we never route the body through form()/stream().
             raw = await request.body()
-            values = parse_qs(raw.decode("utf-8", "replace")).get("csrf_token")
-            sent = values[0] if values else ""
+            sent = _urlencoded_csrf_field(raw)
         elif ctype.startswith("multipart/form-data"):
+            # #911: never read a TMX-sized multipart body (up to TMX_IMPORT_MAX_BYTES) into
+            # memory just to find its token; such an upload must send the X-CSRF-Token
+            # header (the TM import form does, from static/tm_import_progress.js).
+            try:
+                declared = int(request.headers.get("content-length") or "")
+            except ValueError:
+                return False
+            if declared > config.REQUEST_MAX_BODY_BYTES:
+                return False
             # Populate request._body first (safe replay downstream), THEN parse;
             # form() reads from the cached body via stream(), not the channel.
             await request.body()
@@ -762,6 +786,30 @@ async def _csrf_ok(request: Request) -> bool:
     # (task_3cc0e09a). A non-ASCII token can never match the minted session token, so this is
     # a clean CSRF mismatch -> the normal 403 / re-login path below.
     return bool(sent) and security.constant_time_eq(str(sent), str(expected))
+
+
+_CSRF_FIELD = b"csrf_token="
+
+
+def _urlencoded_csrf_field(raw: bytes) -> str:
+    """The first csrf_token value of an urlencoded body, found in the raw bytes (#1046).
+
+    parse_qs over the UTF-8 decoded body built the whole form as Python strings (13x the body
+    with one astral character) before the role gate ran. bytes.find copies nothing; only the
+    token itself is decoded."""
+    if raw.startswith(_CSRF_FIELD):
+        start = len(_CSRF_FIELD)
+    else:
+        at = raw.find(b"&" + _CSRF_FIELD)
+        if at < 0:
+            return ""
+        start = at + 1 + len(_CSRF_FIELD)
+    end = raw.find(b"&", start, start + 513)
+    if end < 0:
+        end = len(raw)
+    if end - start > 512:
+        return ""
+    return unquote_plus(raw[start:end].decode("latin-1"))
 
 
 # #728/#744/#747: `Prefer: respond-async` and `Idempotency-Key` on the billing /api routes.
@@ -780,13 +828,7 @@ async def _security_audit(request: Request, call_next):
     path = routing.route_path(request.scope)
     skip = path.startswith(_ALLOW_PREFIX) or path in _ALLOW_EXACT
     mutating = request.method in ("POST", "PUT", "PATCH", "DELETE")
-    # Access-log client identity (see ACCESS_LOG_CLIENT). Liveness paths keep the socket
-    # peer: they must not read settings, and their caller is the local health checker.
-    access_holder = request.scope.get(ACCESS_LOG_CLIENT)
-    if access_holder is not None and path not in _HOST_ALLOWLIST_EXEMPT:
-        resolved = security.client_ip(request)
-        if resolved:
-            access_holder.append(resolved)
+    _record_access_client(request, path)
     # /api is token-authed (X-Loc-Token), NOT session-cookie-authed, so it is
     # exempt from the Origin+CSRF checks here. INVARIANT: this is safe ONLY while
     # no /api route reads request.session — a cross-site forged request cannot
@@ -866,12 +908,13 @@ async def _security_audit(request: Request, call_next):
         # person was promoted to admin under "admins". They sign in again, which asks for
         # the code or sends them to set it up first. Cheap: a cached setting read plus the
         # role and auth_source already on the resolved user; never a factor lookup.
-        if request.session.get(auth_mfa.VERIFIED_KEY) != 1 and mfa.required_for(user):
+        admission = auth_mfa.session_admission(request, user)
+        if admission == "mfa":
             return auth_mfa.end_unverified_session(request, user, path)
         # Password policy: a session signed in with a password that must change (an admin
         # reset, or older than password_max_age_days) reaches nothing but the change page
         # (/auth/*, which includes sign-out, is exempt above) until the change succeeds.
-        if request.session.get("pwc"):
+        if admission == "password":
             nxt = quote(path if request.method == "GET" else "/", safe="/")
             return RedirectResponse(f"/auth/password-change?next={nxt}", status_code=303)
         if (
@@ -884,6 +927,19 @@ async def _security_audit(request: Request, call_next):
             and not _self_service_writable(request.method, path)
         ):
             return _error_page(request, 403, "Your role does not allow this action.")
+        # #1465 hardening: the web /queries POST routes (the viewer carve-out) take one charge
+        # from the same per-user budget their /api twins use, so a session cannot open and
+        # post queries faster than a key can.
+        if request.method == "POST" and _viewer_writable(path):
+            from app.kernel import ratelimit
+
+            allowed, retry_after = ratelimit.check_api(
+                f"user:{getattr(user, 'email', '') or 'anon'}", "POST", "/api/queries"
+            )
+            if not allowed:
+                resp = _error_page(request, 429, "Too many query actions. Wait and try again.")
+                resp.headers["Retry-After"] = str(retry_after)
+                return resp
 
     # #263: one charge at the shared API seam, before handlers or engine work.
     # Session-only web requests and endpoints outside /api keep their own policy.
@@ -940,9 +996,27 @@ async def _security_audit(request: Request, call_next):
         # Gate round 1 L3: settings writes inside this request are request-door writes, so
         # set_many refuses install-wide security keys under multi-org (one list, every door).
         door_token = settings.REQUEST_DOOR.set(True)
+
+        # #900: who is writing, resolved lazily (only an install-wide settings write asks), so
+        # set_many can refuse a customer-bound account on every door.
+        def request_principal():
+            if path == "/api" or path.startswith("/api/"):
+                ident = api_identity(request)
+                return ident.get("user") if ident else None
+            return security.session_user(request)
+
+        principal_token = settings.REQUEST_PRINCIPAL.set(request_principal)
         try:
-            response = await call_next(request)
+            if _anonymous_api(request, path):
+                # #1628: the /api identity wall runs before route matching, so an unknown
+                # path, a wrong method or a malformed parameter answers the same 401 as a
+                # switched-off feature (#1514, at the feature gate). Here, inside the audit
+                # layer, a refused mutating call still gets its attributed refusal row.
+                response = JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+            else:
+                response = await call_next(request)
         finally:
+            settings.REQUEST_PRINCIPAL.reset(principal_token)
             settings.REQUEST_DOOR.reset(door_token)
             audit.REQUEST_RECORDED.reset(recorded_token)
     finally:
@@ -1172,6 +1246,30 @@ def _prerecord_wanted() -> bool:
         return False
 
 
+def _anonymous_api(request: Request, path: str) -> bool:
+    """#1628: an /api request with no API identity while the login wall is on. /api never
+    authenticates from a browser session, and no /api endpoint is anonymous."""
+    # The identity first: it is cached on the request for the route, so a keyed call adds
+    # no statement or checkout here (verify_read_budget_s9); has_users reads the database.
+    return (
+        (path == "/api" or path.startswith("/api/"))
+        and api_identity(request) is None
+        and security.auth_required()
+        and security.has_users()
+    )
+
+
+def _record_access_client(request: Request, path: str) -> None:
+    """Copy the resolved client IP into the access-log holder (see ACCESS_LOG_CLIENT).
+    Liveness paths keep the socket peer: they must not read settings, and their caller is
+    the local health checker. #1628: the feature gate's early answers call this too."""
+    access_holder = request.scope.get(ACCESS_LOG_CLIENT)
+    if access_holder is not None and not access_holder and path not in _HOST_ALLOWLIST_EXEMPT:
+        resolved = security.client_ip(request)
+        if resolved:
+            access_holder.append(resolved)
+
+
 def _feature_gate_block(request: Request):
     """Kill-switch layer 1: a disabled REMOVED-semantics feature's web/api/hooks
     routes answer 404 (never 403 — a switched-off capability is non-enumerable),
@@ -1212,7 +1310,35 @@ def _feature_gate_block(request: Request):
         # returned False for them.
         return None
     if not _is_static(path) and features.path_is_off(path):
-        if not security.auth_required() or security.session_user(request) is not None:
+        signed_in = not security.auth_required() or security.session_user(request) is not None
+        if (
+            not signed_in
+            and not (path.startswith(_ALLOW_PREFIX) or path in _ALLOW_EXACT)
+            and security.has_users()
+        ):
+            # Security run 4 (#1349): an anonymous request for a walled page gets the login
+            # wall's answer (303 to sign-in) whether or not its feature is on, so the
+            # switched-off features cannot be mapped from outside. Other wall-exempt paths
+            # (/utcp, /metrics, ...) keep the 404 here.
+            return None
+        if (
+            not signed_in
+            and (path == "/api" or path.startswith("/api/"))
+            and security.has_users()
+            and api_identity(request) is None
+        ):
+            # Security run 5 (#1514): the /api half of #1349. An /api route answers a caller
+            # with no identity 401 before anything else, so the switched-off feature gives
+            # the same answer; a 404 here would map the switches from outside.
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        if path.startswith(("/webhooks/", "/scim/")):
+            # Security run 5 (#1514): signature- and token-authed doors that never use a
+            # session. The route checks its caller's signature or token first and its own
+            # feature switch only after that, so an unauthenticated caller gets the same
+            # refusal whether the feature is on or off (a 404 here would map the switch,
+            # wall or no wall).
+            return None
+        if signed_in:
             try:
                 _audit_mutating_request(request, 404)
             except Exception:
@@ -1246,10 +1372,13 @@ class _FeatureGate:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        blocked = _feature_gate_block(Request(scope, receive))
+        request = Request(scope, receive)
+        blocked = _feature_gate_block(request)
         if blocked is None:
             await self.app(scope, receive, send)
             return
+        # #1628: an early answer still logs the resolved client, not the proxy.
+        _record_access_client(request, routing.route_path(scope))
         await blocked(scope, receive, send)
 
 
@@ -1274,6 +1403,67 @@ def _access_log_send(server_scope, holder, send):
         await send(message)
 
     return wrapped
+
+
+_peer_refusal_logged = False
+_local_refusal_logged = False
+
+
+def _require_loopback_peer(scope) -> None:
+    """Raise ValueError when a local-posture request comes from a non-loopback socket peer.
+
+    A peer that is not an IP address (the TestClient's 'testclient', a unix socket) is left
+    to the Host pin: only a real remote address is refused here."""
+    global _peer_refusal_logged
+    import ipaddress
+
+    client = scope.get("client")
+    peer = str(client[0]) if client else ""
+    try:
+        address = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return
+    if (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+        return
+    if not _peer_refusal_logged:
+        _peer_refusal_logged = True
+        _logger.error(
+            "Refused a request from a non-loopback peer: this install runs in local posture "
+            "(HOST=%s, LOC_TMS_SERVER unset) but its socket is reachable from the network. "
+            "Set HOST to the bound address and LOC_TMS_SERVER=1 to serve remotely.",
+            config.HOST,
+        )
+    raise ValueError("Invalid Host")
+
+
+def _require_loopback_local(scope) -> None:
+    """#1093/#1094: raise ValueError when a local-posture or test-mode request arrived on a
+    non-loopback LOCAL address (the ASGI `server` field: the socket address the connection
+    came in on). A remote peer can only reach a socket on a network interface, so this holds
+    when an outer proxy-headers wrapper has rewritten the client address from a forged
+    X-Forwarded-For (#1093), and in test mode, which skips the peer check and Host pin
+    (#1094). A server field that is not an IP (the TestClient's 'testserver', a unix socket)
+    is left to the other checks."""
+    global _local_refusal_logged
+    import ipaddress
+
+    server = scope.get("server")
+    local = str(server[0]) if server else ""
+    try:
+        address = ipaddress.ip_address(local.split("%", 1)[0])
+    except ValueError:
+        return
+    if (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+        return
+    if not _local_refusal_logged:
+        _local_refusal_logged = True
+        _logger.error(
+            "Refused a request that arrived on a non-loopback address (%s): this install runs "
+            "in local posture or test mode. Set HOST to the bound address and LOC_TMS_SERVER=1 "
+            "to serve remotely.",
+            local[:64],
+        )
+    raise ValueError("Invalid Host")
 
 
 class HostBoundaryMiddleware:
@@ -1343,7 +1533,14 @@ class HostBoundaryMiddleware:
                 # Startup/settings writes push this through apply_to_config.
                 allowed = security.ingress_entries(config.SECURITY_ALLOWED_HOSTS)
                 local_pin = config.local_host_pin()
+                if local_pin or (config.IS_TEST and config.loopback_bind()):
+                    _require_loopback_local(scope)
                 if local_pin:
+                    # #873: local posture comes from the HOST env var, not the socket the
+                    # ASGI server bound, and Host is the client's to choose. A bare
+                    # `uvicorn --host 0.0.0.0` with HOST unset must not hand a remote peer
+                    # the seeded local accounts: refuse any non-loopback socket peer.
+                    _require_loopback_peer(scope)
                     allowed = [*allowed, "localhost", "127.0.0.1", "[::1]"]
                     if config.APP_BASE_URL:
                         from urllib.parse import urlsplit
@@ -1688,6 +1885,9 @@ def _startup_steps() -> None:
         live = jobs.fail_orphaned_live_rows()
         if live:
             _logger.warning("Failed %s live translation(s) a restart interrupted", live)
+        synced = jobs.fail_interrupted_sync_rows()  # #1582: sync connector runs run here too
+        if synced:
+            _logger.warning("Failed %s synchronous connector run(s) a restart interrupted", synced)
         _logger.info(
             "LOC_TMS_ROLE=web: no job workers, run execution or scheduler in this process; "
             "worker processes (python -m app.worker) run them (ADR 0095)."

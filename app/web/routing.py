@@ -130,7 +130,8 @@ def routing_index(request: Request, session: Session = Depends(get_session)):
             # figure + fill/tick/pct percentages), so the money picture sits next to
             # the per-department token budgets it constrains. Read-only view of data
             # already on /api/budgets + the spend ledger — no new state.
-            "spend": spend.meter_state(),
+            # #1141: install-wide figures, so a host read under multi-org
+            "spend": None if access.multi_org_active() else spend.meter_state(),
             "error": request.query_params.get("error"),
             "saved": request.query_params.get("saved"),
         },

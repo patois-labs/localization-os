@@ -336,6 +336,11 @@ def verify_archive(path: str) -> tuple[bool, list[dict]]:
                 add(f"keyfile:{name}", "fail", "present but EMPTY (unusable key material).")
             else:
                 add(f"keyfile:{name}", "ok", f"{tar.getmember(arc).size} bytes.")
+        # #922: a keyfile in the archive that the manifest does not claim (restore shows the
+        # operator the claimed list, so the two must agree)
+        for arc in sorted(n for n in names if n.startswith(KEYFILES_PREFIX)):
+            if arc[len(KEYFILES_PREFIX) :] not in claimed:
+                add(f"keyfile:{arc}", "fail", "in the archive but not in keyfiles_included.")
 
     ok = all(c["status"] not in {"fail", "warn"} for c in checks)
     return ok, checks

@@ -5,7 +5,6 @@ Documented in: docs/architecture/identity-and-access.md
 
 import json
 import logging
-import re
 from datetime import datetime
 from urllib.parse import urlencode
 
@@ -506,9 +505,6 @@ def auth_sso(request: Request, next: str = Form("/")):
 
 
 # --- OIDC single sign-on (authorization code + PKCE; see app/services/oidc.py) ---
-_OAUTH_ERROR_CODE = re.compile(r"[a-z][a-z_]{0,63}")
-
-
 @router.get("/auth/oidc/login")
 def oidc_login(request: Request):
     if not oidc.enabled():
@@ -546,7 +542,7 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
         # #248 door: anyone can send a link to this callback, so the reported value is
         # shown only when it is an OAuth error CODE (RFC 6749 section 4.1.2.1: access_denied,
         # invalid_request, ...), never as free text on the real sign-in page.
-        shown = error if _OAUTH_ERROR_CODE.fullmatch(error) else "sign-in refused"
+        shown = oidc.oauth_error_code(error) or "sign-in refused"
         return _login_error(request, "/", f"The identity provider reported: {shown}", status=401)
     claims, err = oidc.complete_login(request, code, state)
     if err or not claims:
@@ -688,7 +684,7 @@ def accept_post(
     # Refuse an existing protected account before any password-policy comparison.
     # The invited email supplies the personal-term rule without exposing stored hashes.
     target = security.get_by_email(inv.email)
-    if target and security.invite_refusal(target, inv.org_id):
+    if target and security.invite_refusal(target, inv.org_id, invite_role=inv.role):
         security.revoke_invite(
             inv.id, security.UNAUTHENTICATED_ACTOR, org_id=inv.org_id, ip=_ip(request)
         )

@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 
 
@@ -447,6 +448,15 @@ def redact(key: str, value) -> str:
     return str(value)
 
 
+_TERMINAL_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def one_line(text) -> str:
+    """#1082: model or tenant text shown beside a printed copy-paste command, folded onto one
+    line so a newline in it can never forge a line shaped like the CLI's own command."""
+    return " ".join(str(text or "").split())
+
+
 def _write_ascii_safe(stream, text: str) -> None:
     """Write `text` to `stream`, degrading gracefully instead of crashing when the
     console's codec cannot encode a character (bug: a rename to a non-ASCII name like
@@ -459,12 +469,50 @@ def _write_ascii_safe(stream, text: str) -> None:
     into a form the stream's own encoding CAN represent, so every existing command's
     output is safe on any console, not just the new workflow ones. A stream that
     accepts arbitrary unicode (a StringIO capture, a utf-8 console) takes the direct
-    path unchanged."""
+    path unchanged.
+
+    #920: a control character other than newline and tab (C0, DEL, C1, so ESC and the
+    OSC/CSI introducers) is written as a visible ``\\xNN`` escape: tenant or vendor text
+    (an API key or user name, a remote page title) must never drive the terminal."""
+    if _TERMINAL_CONTROL.search(text):
+        text = _TERMINAL_CONTROL.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
     try:
         stream.write(text)
     except UnicodeEncodeError:
         enc = getattr(stream, "encoding", None) or "ascii"
         stream.write(text.encode(enc, "backslashreplace").decode(enc, "replace"))
+
+
+def _stdout_is_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def write_data_stdout(data, *, text_mode: bool = False) -> None:
+    """Write one chunk of an export (str or bytes) to stdout, the data path of every
+    `export` verb without --out.
+
+    #1254: piped or redirected, the bytes go out exactly as given (the documented
+    `> file` redirect must equal --out). On an interactive terminal the export is tenant or
+    server text being SHOWN, so it goes through `_write_ascii_safe` like every other CLI
+    write: control characters (ESC, OSC/CSI introducers, C1) appear as visible \\xNN and
+    can never drive the terminal. A CSV row's \\r\\n is shown as a plain newline there.
+    `text_mode` keeps a verb that always wrote through text-mode stdout doing so when
+    piped (its newline translation matches its own --out file)."""
+    if _stdout_is_tty():
+        text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+        _write_ascii_safe(sys.stdout, text.replace("\r\n", "\n"))
+        sys.stdout.flush()
+        return
+    buf = None if text_mode else getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        sys.stdout.flush()
+        buf.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stdout.write(data.decode("utf-8") if isinstance(data, bytes) else data)
 
 
 class Emitter:
@@ -541,7 +589,10 @@ def confirm(emit: Emitter, prompt: str, assume_yes: bool) -> bool:
         )
         return False
     try:
-        answer = input(prompt + " [y/N] ").strip().lower()
+        # #1080: the prompt carries stored names (customer, vendor, connector), so control
+        # characters are shown as \xNN like every other CLI write, never sent to the terminal.
+        safe = _TERMINAL_CONTROL.sub(lambda m: f"\\x{ord(m.group(0)):02x}", prompt)
+        answer = input(safe + " [y/N] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         sys.stderr.write("\n")
         return False

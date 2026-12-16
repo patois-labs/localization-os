@@ -486,6 +486,7 @@ def run_completion(
     max_tokens: int | None = None,
     images: list[bytes] | None = None,
     history: list[dict] | None = None,
+    cache_prefix: int | None = None,
 ) -> dict:
     """Call the primary provider with retries + exponential backoff; on exhaustion
     (or a terminal error like a bad API key) fail over to the configured backup
@@ -508,6 +509,14 @@ def run_completion(
     An empty list means "a conversation, no earlier turns yet" (Anthropic then marks the cache
     breakpoint on the first user turn). A target whose provider cannot take chat history (NMT,
     cohere) receives the turns flattened into its prompt instead.
+
+    `cache_prefix` (#843 follow-up): OPTIONAL count of leading `prompt` characters that are the
+    same for every call of a run (the context package, style guide and brief). A provider with
+    SUPPORTS_CACHE_PREFIX (Claude) sends that part as its own cached content block, so a long
+    style guide is cache-read on every segment after the first instead of paid in full. The
+    prompt TEXT is unchanged; every other provider gets the byte-identical call. Ignored with
+    `history` or images, when it is not inside the prompt, and while PII redaction is active
+    (redaction changes the text, so the offset would be wrong).
 
     `max_tokens` (OPTIONAL starting output budget): callers whose OUTPUT dwarfs their
     short INPUT — the setup/prompt authoring paths, which emit a whole project/workflow
@@ -540,6 +549,13 @@ def run_completion(
     # instead of resolving the same scopes again (S4, ADR 0093; ai_optout._HAND_OFF).
     ai_optout.guard("an AI engine call", hand_off=True)
     targets = [(spec.provider, spec.model)]
+    _redacting = False
+    if cache_prefix:
+        # PII redaction rewrites the prompt at the engine boundary, so an offset into the
+        # pre-redaction text would split the wrong place (cache writes, no reads). Skip it.
+        from app.services import pii_boundary
+
+        _redacting = pii_boundary.redaction_active()
     if spec.fallback_provider:
         targets.append((spec.fallback_provider, spec.fallback_model))
 
@@ -698,6 +714,12 @@ def run_completion(
         target_vision = bool(images) and _authorized_ref_is_vision_capable(
             provider_name, model=model
         )
+        # #1397/#1441: the ledger row this target books on, resolved before the call with the
+        # same ref parse get_provider used (a profile deleted mid-call keeps its row). After
+        # the capability read, so a failure there still propagates first.
+        from app.services import spend
+
+        book_org = spend.booking_org(provider_name)
         # Spend-cap kill switch (safety brake). Before calling a REAL provider, if
         # the cap is on and this period's spend has reached it, do NOT call — return
         # a terminal error so retries/failover treat it as non-retryable and can't
@@ -795,6 +817,15 @@ def run_completion(
                 if leg_images:
                     extra["images"] = leg_images
                 _call_prompt = prompt
+                if (
+                    cache_prefix
+                    and history is None
+                    and not leg_images
+                    and getattr(prov, "SUPPORTS_CACHE_PREFIX", False)
+                    and 0 < cache_prefix < len(prompt or "")
+                    and not _redacting
+                ):
+                    extra["cache_prefix"] = cache_prefix
                 if history is not None:
                     if getattr(prov, "SUPPORTS_HISTORY", False):
                         extra["history"] = history
@@ -864,7 +895,9 @@ def run_completion(
                     _bill_model = spend.billable_model(prov, priced_model)
                     for _ledger_try in (1, 2):
                         try:
-                            call_cost = spend.record_usage(provider_name, _bill_model, usage)
+                            call_cost = spend.record_usage(
+                                provider_name, _bill_model, usage, org_id=book_org
+                            )
                             break
                         except Exception:
                             if _ledger_try == 2:
@@ -948,7 +981,10 @@ def run_completion(
                 if failed_usage is not None and not attempt_booked and not spend.is_exempt(prov):
                     try:
                         failed_cost = spend.record_usage(
-                            provider_name, spend.billable_model(prov, priced_model), failed_usage
+                            provider_name,
+                            spend.billable_model(prov, priced_model),
+                            failed_usage,
+                            org_id=book_org,
                         )
                     except Exception:
                         # #543: a ledger error while booking a FAILED attempt must not replace

@@ -972,16 +972,27 @@ def test_kill_switch():
 
     _queries(False)
 
-    # (a) web routes 404 (auth OFF and ON), themed, never 403.
+    # (a) web routes 404 (auth OFF and ON), themed, never 403. With the wall on the probe is
+    # signed in: an anonymous probe gets the login wall like any walled page (#1349, below).
     for auth in (False, True):
         _set(security_auth_required=("1" if auth else "0"))
-        c = TestClient(app)
+        c = _web(admin.email) if auth else TestClient(app)
         for method, path in _WEB_ROUTES:
             r = getattr(c, method)(path, follow_redirects=False)
             assert r.status_code == 404, "web %s %s off/auth=%s -> %d, want 404" % (  # noqa: UP031
                 method,
                 path,
                 auth,
+                r.status_code,
+            )
+    # #1349 (security run 4): an anonymous GET answers the wall's 303, so it cannot tell a
+    # switched-off feature from an enabled one.
+    anon = TestClient(app)
+    for method, path in _WEB_ROUTES:
+        if method == "get":
+            r = anon.get(path, follow_redirects=False)
+            assert r.status_code == 303, "anon web %s off/auth -> %d, want 303" % (  # noqa: UP031
+                path,
                 r.status_code,
             )
     _auth(False)

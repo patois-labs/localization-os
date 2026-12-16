@@ -77,12 +77,42 @@ class ResolvedScope:
     include_org_shared: bool = False  # workspace only (the [G] org leg)
     include_identity: bool = False  # workspace only (§4.8 identity group + ws_only tables)
     include_audit: bool = False  # workspace + requested (drives the Train C audit slice)
+    # #816: what the REQUESTER's role may read on the ordinary routes. Spend (cost and token
+    # fields, ADR 0042) is manager and up; vendor, budget, routing and ledger rows are admin
+    # only. True for the trusted operator, auth off and the matching roles.
+    sees_spend: bool = True
+    sees_admin_data: bool = True
+    # #1054: keys "hidden from translators" (their names, values and history) are manager and
+    # up, the rule keys_hub._sees_hidden_keys applies on the key routes.
+    sees_hidden_keys: bool = True
 
 
 @dataclass
 class _Options:
     include_eval: bool = False
     include_embeddings: bool = False
+    sees_spend: bool = True  # False -> _SPEND_COLS are dropped from every row (#816)
+
+
+#: Spend columns (cost, tokens, quotes, budgets) a requester below manager never receives in an
+#: export, the same rule _scrub_spend applies to run JSON on the ordinary routes (#816).
+_SPEND_COLS = frozenset(
+    {
+        "cost_usd",
+        "tokens_in",
+        "tokens_out",
+        "total_cost_usd",
+        "run_cost_usd",
+        "estimated_cost_usd",
+        "budget_usd",
+        "estimate",
+        "estimate_cost_usd",
+        "actual_cost_usd",
+        "quoted_cost_usd",
+        "monthly_usd_limit",
+        "totals",
+    }
+)
 
 
 @dataclass
@@ -96,6 +126,7 @@ class Extractor:
     history: str = "current"  # "current" | "full" (skip full-only when history="current")
     global_bearing: bool = False  # [G] tables (LAW11) -- org leg only in a caller-org workspace
     ws_only: bool = False  # workspace/admin scope only (§4.8) -- excluded from non-workspace scopes
+    admin_only: bool = False  # #816: an admin-only entity on its own routes -> admins only here
     walkable: bool = True  # False -> emitted specially (AuditLog audit slice, Train C)
     requires_option: str = ""  # "include_eval" gate for the whole table
     tm_not_null: bool = False  # project-only TM extractor -> AND project_id IS NOT NULL (DX-309)
@@ -132,6 +163,8 @@ def _is_workspace_admin(user, ident) -> bool:
 
     if security.is_admin(user):
         return True  # web-session admin role
+    if security.auth_required():
+        return False  # #825: an admin-scoped key needs a CURRENT admin role behind it
     ident = ident or {}
     scopes = ident.get("scopes") or set()
     if isinstance(scopes, str):
@@ -148,6 +181,16 @@ def _resolve_scope(
     # confine to that org, and `allowed_project_ids(None, org_id)` already narrows projects to it).
     org = access.current_org_id(user) if user is not None else org_id
     cust = access.current_customer_id(user)
+    from app.services import security
+
+    # #816: the requester's role decides spend columns and admin-only entities (computed from the
+    # user row on every resolution, so a queued run follows a role change made meanwhile).
+    _open = user is None or not security.auth_required()
+    role_flags = {
+        "sees_spend": _open or security.can_manage(user),
+        "sees_admin_data": _open or security.is_admin(user),
+        "sees_hidden_keys": _open or security.can_manage(user),
+    }
 
     def org_all_customers() -> set:
         # #73 FAIL-CLOSED (TA-02): a BLOCKED principal narrows on NOTHING, so it must select the
@@ -184,6 +227,7 @@ def _resolve_scope(
             projects=projects_fs,
             customers=frozenset(visible_customer_ids()),
             clamp=cust,
+            **role_flags,
         )
 
     if scope_kind == "project":
@@ -202,6 +246,7 @@ def _resolve_scope(
             projects=frozenset({scope_ref}),
             customers=customers,
             clamp=cust,
+            **role_flags,
         )
 
     if scope_kind == "customer":
@@ -216,6 +261,7 @@ def _resolve_scope(
             projects=frozenset(pids),
             customers=frozenset({scope_ref}),
             clamp=scope_ref,
+            **role_flags,
         )
 
     if scope_kind == "workspace":
@@ -238,6 +284,7 @@ def _resolve_scope(
             clamp=cust,
             include_org_shared=True,
             include_identity=True,
+            **role_flags,
         )
 
     raise NotFound(f"unknown scope kind: {scope_kind!r}")
@@ -360,13 +407,19 @@ def _suggestions_subq(scope):
 def _tap_action_clause(scope):
     # TA-03/DX-309: the project leg excludes NULL-project rows even when scope.projects is None,
     # so a see-all operator never admits a global-project TapAction via or_(cust, true()).
-    return and_(
+    clause = and_(
         or_(
             and_(TapAction.project_id.is_(None), TapAction.customer_id.in_(scope.customers)),
             _proj_membership_leg(TapAction.project_id, scope),
         ),
         or_(TapAction.document_id.is_(None), TapAction.document_id.in_(_documents_subq(scope))),
     )
+    # Under multi-org a Ledger row also carries its own org stamp: a row left behind by a
+    # deleted project of another org whose id SQLite later reused never joins this export.
+    org = _org_val(scope)
+    if org is not None and access.multi_org_active():
+        clause = and_(clause, TapAction.org_id == org)
+    return clause
 
 
 def _vendorcustomer_subq(scope):
@@ -445,6 +498,8 @@ def _jsonify(v):
 
 def _row_to_dict(ex: Extractor, row, options: _Options) -> dict:
     drop = set(ex.drop_cols)
+    if not options.sees_spend:
+        drop |= _SPEND_COLS  # #816
     if ex.model is SegmentEmbedding and not options.include_embeddings:
         drop.add("embedding")  # §4.3 -- opaque vectors omitted unless opted in
     out = {}
@@ -487,6 +542,8 @@ def _applies(ex: Extractor, scope: ResolvedScope, history: str, options: _Option
     if not ex.walkable:
         return False
     if ex.ws_only and not scope.include_identity:
+        return False
+    if ex.admin_only and not scope.sees_admin_data:
         return False
     if ex.history == "full" and history == "current":
         return False
@@ -555,7 +612,8 @@ def _check_refuse_gates() -> None:
     if not _enabled():
         raise ExportRefused("data export is disabled (setting data_export_enabled=0).")
     encrypted = (
-        str(settings.get("encrypt_uploads", "0")) == "1"
+        bool(config.DB_ENCRYPTION_ON)  # #1115: SQLCipher mode encrypts the DB at rest too
+        or str(settings.get("encrypt_uploads", "0")) == "1"
         or str(settings.get("encrypt_db", "0")) == "1"
     )
     allow = str(settings.get("data_export_allow_plaintext_staging", "0")) == "1"

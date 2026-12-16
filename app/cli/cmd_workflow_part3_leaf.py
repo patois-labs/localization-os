@@ -176,7 +176,7 @@ def _wf_delete(args, emit) -> int:
 def _wf_author(args, emit) -> int:
     require_local(args)
     require_org_scope(args, emit)
-    from app.kernel import orchestrator
+    from app.kernel import jobs, orchestrator
     from app.kernel.providers import DeadEngineError, ProviderCallError, ProviderTruncated
 
     with _session() as session:
@@ -188,6 +188,9 @@ def _wf_author(args, emit) -> int:
             org_id=op_org_id(args),
             model=(getattr(args, "model", "") or None),
         )
+    except jobs.LiveBudgetRefused as exc:
+        # #1598: the author call answers to the department token budget.
+        raise CliError(str(exc)) from exc
     except ProviderCallError as exc:
         # --provider named a real engine whose direct call failed (bad key /
         # unreachable local server / malformed response / NMT engine with no prompt

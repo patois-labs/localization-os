@@ -37,6 +37,7 @@ from app.filters.base import (
     ParseResult,
     TextUnit,
     UnsupportedEncodingError,
+    check_key_path,
     check_line_budget,
     check_segment_cap,
     check_unit_texts,
@@ -377,6 +378,7 @@ class DesktopFilter(Filter):
         seen: set = set()
         for n, (e_idx, i_idx) in enumerate(walk.units):
             e = walk.entries[e_idx]
+            check_key_path((e.group, e.key))  # #887: no huge group copied per key
             key = f"{e.group}/{e.key}" + (f"[{i_idx}]" if e.key in LIST_KEYS else "")
             records.append(
                 KeyValueRecord(

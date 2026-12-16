@@ -1058,7 +1058,15 @@ def _plytix_variant_exists(connector, aid, loc):
 def _plytix_build_payload(prep, loc, seg0_target, mapping):
     """{source_attr: translated text} for units actually translated. A held unit is OMITTED
     (never source-seeded), so Plytix keeps the stored target value (taxonomy B)."""
-    out = {a: mapping[a] for a in prep.extra["body_attrs"] if a in mapping}
+    from app.filters.md_safety import inert_field
+
+    # #1219 (as #938): markup or a script address the source value lacks is written as text
+    src = {u.p_index: u.text for u in prep.body_units}
+    out = {
+        a: inert_field(src.get(a, ""), mapping[a], False)
+        for a in prep.extra["body_attrs"]
+        if a in mapping
+    }
     if out:
         held = {
             a: "awaiting review (NEEDS_REVIEW)" for a in prep.extra["body_attrs"] if a not in out

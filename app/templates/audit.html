@@ -24,7 +24,7 @@
     {# R2-3: chain verify + NDJSON export are admin-only. A customer-bound viewer
        sees only its own customer's rows and never these full-table operations. #}
     {% if not customer_bound %}
-    <a class="ghost small" href="/audit?verify=1{{ qs }}">Verify chain</a>
+    {% if chain_host %}<a class="ghost small" href="/audit?verify=1{{ qs }}">Verify chain</a>{% endif %}
     <a class="ghost small" href="/audit/export{% if qs %}?{{ qs[1:] }}{% endif %}"
        title="NDJSON for SIEM ingestion (Splunk / Elastic / Sentinel); honors the active filters">Export NDJSON</a>
     {% endif %}

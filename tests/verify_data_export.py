@@ -961,7 +961,16 @@ def test_TA04_generic_secret_columns():
     # is DROPPED or its table EXCLUDED, so this allowlist stays tiny + auditable.
     # glossary_token_cap (WorkflowStep, Terminology T3): an integer per-step prompt token ceiling
     # for the concept-glossary renderer, not a secret.
-    allow = frozenset({"tokens_in", "tokens_out", "monthly_token_limit", "glossary_token_cap"})
+    # estimated_tokens (an inert add-on table column): a token-count estimate, not a secret.
+    allow = frozenset(
+        {
+            "tokens_in",
+            "tokens_out",
+            "monthly_token_limit",
+            "glossary_token_cap",
+            "estimated_tokens",
+        }
+    )
     offenders = []
     for ex in dx.ENTITY_REGISTRY:
         drop = set(ex.drop_cols)
@@ -2129,14 +2138,15 @@ def test_R371_project_scoped_memory_isolation():
             b"VIS371context",
             b"VIS371prompt",
             b"CUST371cleansuggestion",
-            b"VIS371routing",
             b"VIS371batch",
-            b"VIS371feedback",
         ):
             assert marker in blob
         if history == "full":
-            for marker in (b"VIS371taprun", b"VIS371snippet"):
-                assert marker in blob
+            assert b"VIS371snippet" in blob
+        # #816: routing rules, vendor dispatches and ledger runs are admin-only entities, so a
+        # reviewer's export carries none of them, not even for the visible project.
+        for marker in (b"VIS371routing", b"VIS371feedback", b"VIS371taprun"):
+            assert marker not in blob, f"[#816] admin-only entity via {scope_kind}: {marker}"
         for marker in leaked:
             assert marker.encode() not in blob, f"[#371] LEAK via {scope_kind}: {marker}"
         # hidden evidence row must not survive: it points at an entry the caller cannot read

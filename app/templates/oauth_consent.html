@@ -24,6 +24,7 @@
   <form method="post" action="/oauth/consent" class="form" id="oauth-consent-form">
     {% include "_csrf.html" %}
     <input type="hidden" name="r" value="{{ r }}" />
+    <input type="hidden" name="shown" value="{{ shown }}" />
     <fieldset>
       <legend>What the app may do</legend>
       <label><input type="checkbox" checked disabled /> Use the API as you (always included)</label>
@@ -40,4 +41,30 @@
     <button type="submit" name="decision" value="deny" class="ghost" id="oauth-consent-deny">Deny</button>
   </form>
 </section>
+{# #1495: Allow stays disabled until the page has been visible and focused for a moment and
+   a fresh pointer or key event follows, so a click meant for another page cannot land on it.
+   The server refuses an early Allow on its own (CONSENT_MIN_DWELL). #}
+<script nonce="{{ csp_nonce() }}">
+(function () {
+  var btn = document.getElementById("oauth-consent-approve");
+  if (!btn) return;
+  btn.disabled = true;
+  var since = 0;
+  function seen() {
+    var ok = document.visibilityState === "visible" && document.hasFocus();
+    if (!ok) { since = 0; btn.disabled = true; } else if (!since) { since = Date.now(); }
+    return ok;
+  }
+  function act() {
+    if (seen() && Date.now() - since >= 1000) btn.disabled = false;
+  }
+  seen();
+  ["pointermove", "pointerdown", "keydown"].forEach(function (ev) {
+    document.addEventListener(ev, act, true);
+  });
+  document.addEventListener("visibilitychange", seen);
+  window.addEventListener("focus", seen);
+  window.addEventListener("blur", seen);
+})();
+</script>
 {% endblock %}

@@ -182,7 +182,8 @@ def cleanup_warning():
         key = folder / ".enc_key"
         key.write_bytes(b"old key")
         manifest = folder / "manifest.json"
-        manifest.write_bytes(b'{"backend":"sqlite","members":[]}')
+        # the keyfile is claimed: restore installs only claimed keyfiles (#922)
+        manifest.write_bytes(b'{"backend":"sqlite","members":[],"keyfiles_included":[".enc_key"]}')
         staged_key = folder / "new-key"
         staged_key.write_bytes(b"new key")
         archive = folder / "input.tar"

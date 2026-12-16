@@ -34,7 +34,7 @@ start command. No image may serve before this gate passes.
 `docker-compose.yml` passes `RELEASE`/`RELEASE_COMMIT` through to the image as
 build args (`args: RELEASE: ${RELEASE:-}` / `RELEASE_COMMIT: ${RELEASE_COMMIT:-}`).
 Skip the two `export` lines and the build still succeeds, but with both unset the
-image falls back to the `version` in `pyproject.toml` (for example `1.3.0`), so
+image falls back to the `version` in `pyproject.toml` (for example `1.4.0`), so
 `/health` and `python -m app.cli version` report the wrong release.
 
 On first boot the login wall is ON and **no accounts exist yet** - your first
@@ -141,7 +141,7 @@ The Compose image scan gate applies the same way.
 ### Base image pins
 
 The three base images (`python:3.13-slim` for every Python stage,
-`tailscale/tailscale:v1.104.7`, and `rust:1.94.1-slim-trixie`, whose toolchain the
+`tailscale/tailscale:v1.106.5`, and `rust:1.94.1-slim-trixie`, whose toolchain the
 native stage copies to build the optional `locos_native` module, ADR 0091) come from
 the `PYTHON_BASE`, `TAILSCALE_BASE` and `RUST_BASE` arguments at the top of the
 `Dockerfile`. A pinned value reads
@@ -221,8 +221,8 @@ the newest pip still vendors msgpack, urllib3 and setuptools versions the image 
 ```text
 python:3.13-slim
 sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
-tailscale/tailscale:v1.104.7
-sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+tailscale/tailscale:v1.106.5
+sha256:9119cc18a8d35d208f30dab95072c4311516c05f2419bc58b6f380008d10b387
 caddy:2
 sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52
 postgres:16
@@ -291,6 +291,9 @@ postgresql-client 17.11, pyasn1 and x/net findings. An image scan of that Docker
 golang.org/x/net copy inside the tailscale binaries; it applies only when Tailscale is turned on with an auth key.
 The 1.3.1 release moves opentelemetry-api from 1.45.1 to 1.45.2 (CVE-2026-126360) in the root and Vendor Studio
 locks; no other pin moved.
+The 1.4.0 release re-pins tailscale v1.104.7 to v1.106.5 (security fixes in the tailscale binaries) and names libzstd1
+in the runtime apt line so its trixie-security update lands (CVE-2026-124851, found by an image scan); no Python
+lock moved.
 
 The Docker builder installs `requirements.lock` plus `requirements-postgres.lock`
 with `--no-deps`. It does not resolve new transitive versions during a rebuild.
@@ -640,7 +643,11 @@ to `app:8000` on the internal network.
 
 Use `deploy/nginx.conf` as a vhost. Point `ssl_certificate` / `ssl_certificate_key`
 at certs you manage (certbot, your CA). It proxies to `app:8000` (or
-`127.0.0.1:8000` if nginx runs on the host against the published port).
+`127.0.0.1:8000` if nginx runs on the host against the published port). With nginx on
+the host, the app sees nginx's connections come from the compose bridge gateway
+(`172.30.218.1` with the shipped `docker-compose.yml`), not from `127.0.0.1`, so set
+`trusted_proxy_ips` to `172.30.218.1/32`; `127.0.0.1` is right only for an app that
+runs on the host outside Docker (#1338).
 
 ### Proxy notes that matter here
 
@@ -668,7 +675,8 @@ Supported-profile checklist for profiles B/C:
   without a proxy body cap is covered too): `REQUEST_MAX_ANON_BODY_BYTES` (1 MiB) for
   sign-in, webhook and SCIM paths and any request that is not signed in, and
   `REQUEST_MAX_BODY_BYTES` (the upload cap sent base64 in JSON, plus 1 MiB) for a
-  signed-in caller. Over either is a 413. If you raise `MAX_UPLOAD_BYTES` through the
+  signed-in caller's multipart upload or base64 import, and `REQUEST_MAX_JSON_BODY_BYTES`
+  (4 MiB) for that caller's other bodies. Over any of them is a 413. If you raise `MAX_UPLOAD_BYTES` through the
   environment, `REQUEST_MAX_BODY_BYTES` follows it unless you set it explicitly.
   Uploaded DOCX/XLSX files are also refused when they would expand past
   `ZIP_MAX_UNCOMPRESSED_BYTES` (256 MiB) or by more than `ZIP_MAX_RATIO` (200 times)
@@ -1293,7 +1301,7 @@ Host settings: `LOC_TMS_MAX_CONCURRENT_RUNS`, `LOC_TMS_DB_POOL_SIZE`,
 `LOC_TMS_STREAM_WORKERS` (default 32), `LOC_TMS_RUN_WORKERS`, `LOC_TMS_JOB_WORKERS`
 and `LOC_TMS_MEMORY_BUDGET_MB`. Anyio defaults to 16 for sync routes; streams and long waits are off
 it and wait on their dedicated stream limiter. Excess streams do not block sync routes.
-LOC_TMS_STREAM_WAIT_S defaults to 5 seconds and bounds stream-token admission. Saturated wait=true returns the non-waiting response with current status, waited: false and retry_after; poll the run or batch status. Saturated SSE returns HTTP 503, code stream_capacity and Retry-After, before response headers start. The shared refusal is: Stream capacity is busy. Retry shortly; existing work continues. CLI and MCP relay that message verbatim. Size LOC_TMS_STREAM_WORKERS above the expected watcher count: one token per open SSE tab or waiting caller, held up to 900 seconds per silent SSE next() or 3600 seconds per run wait, including disconnected non-abandonable workers.
+LOC_TMS_STREAM_WAIT_S defaults to 5 seconds and bounds stream-token admission. Saturated wait=true returns the non-waiting response with current status, waited: false and retry_after; poll the run or batch status. Saturated SSE returns HTTP 503, code stream_capacity and Retry-After, before response headers start. The shared refusal is: Stream capacity is busy. Retry shortly; existing work continues. CLI and MCP relay that message verbatim. Size LOC_TMS_STREAM_WORKERS above the expected watcher count: one token per open SSE tab or waiting caller, held up to 900 seconds per silent SSE next() or 3600 seconds per run wait, including disconnected non-abandonable workers. Long holders (SSE and download streams, wait=true, A/B runs, /api/jobs/run, connector runs, /api/translate/text, and data-sized /api edits such as approve, add-locale and scrub-hedges) share at most half the stream workers, at most 4 per person and, under multi-org, a quarter of that half per organization with at most half of that share per person; over that share wait=true answers waited: false and the others answer HTTP 429, code too_many_streams. A stream whose client left frees its worker after the current item.
 Defaults match the 1 GB and 4 GB rows. All rows retain 32 stream workers. Budgets below the planning sum remain unset pending measurement.
 
 No production memory profile is claimed. The estimate bounds modeled work within one process only.

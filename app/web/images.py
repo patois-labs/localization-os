@@ -15,7 +15,7 @@ Documented in: docs/architecture/image-localization.md
 
 import logging
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlmodel import Session, select
 
@@ -204,7 +204,8 @@ async def images_upload(
         return RedirectResponse("/images?err=toolarge", status_code=303)
     try:
         # #271: parse in a worker thread, never on the event loop.
-        doc = await deps.offload_parse(
+        doc = await deps.offload_long(
+            request,
             il.ingest_image,
             session,
             project,
@@ -325,7 +326,7 @@ def image_localized(
 
 # --- actions -------------------------------------------------------------------
 @router.post("/images/{doc_id}/translate")
-def image_translate(
+async def image_translate(
     doc_id: int, request: Request, locale: str = Form(...), session: Session = Depends(get_session)
 ):
     blocked = _flag_off_block(request)
@@ -335,7 +336,16 @@ def image_translate(
     if blocked:
         return blocked
     try:
-        il.translate_image(session, doc, locale, actor=_actor_email(request) or "web")
+        await deps.offload_long(
+            request,
+            il.translate_image,
+            session,
+            doc,
+            locale,
+            actor=_actor_email(request) or "web",
+        )
+    except deps.WorkerBusy:
+        return RedirectResponse(f"/images/{doc_id}?err=busy", status_code=303)
     except il.ImageLocalizationError as exc:
         from urllib.parse import quote
 
@@ -420,7 +430,7 @@ def image_export(
 # --- /api parity (read + export; docs-scope, mirrors the web predicate) ---------
 def _api_flag_block():
     # Layer-2 /api kill switch, delegated to the shared deps.feature_api_block; the JSON
-    # 404 body is byte-identical to the old inline check, and its strict is_enabled
+    # 404 body is the framework's unknown-route body (#1514), and its strict is_enabled
     # matches the old inline il.enabled() (`str(get(...)) == "1"`) for every value.
     return deps.feature_api_block("images")
 
@@ -661,11 +671,17 @@ async def api_images_upload(
         )
     try:
         # #271: parse in a worker thread, never on the event loop.
-        doc = await deps.offload_parse(
-            il.ingest_image, session, project, file.filename or "upload", data, actor=ident["actor"]
+        doc = await deps.offload_long(
+            request,
+            il.ingest_image,
+            session,
+            project,
+            file.filename or "upload",
+            data,
+            actor=ident["actor"],
         )
-    except deps.WorkerBusy:
-        return deps.busy_response()
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except il.ImageLocalizationError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     except Exception:
@@ -718,7 +734,9 @@ async def api_image_translate(
     if blocked:
         return blocked
     try:
-        body = await request.json()
+        body = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         body = {}
     body = body if isinstance(body, dict) else {}
@@ -749,9 +767,11 @@ async def api_image_translate(
         )
     try:
         # Per-segment LLM + TM/glossary DB work: off the event loop (#495).
-        stats = await deps.offload_parse(
-            il.translate_image, session, doc, locale, actor=ident["actor"]
+        stats = await deps.offload_long(
+            request, il.translate_image, session, doc, locale, actor=ident["actor"]
         )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except il.ImageLocalizationError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     audit.log(

@@ -274,7 +274,7 @@ _LOS_DNT_TAG = "{https://localizationos.com/tbx-ext/v1}dnt"
 # bytes spell "<\x00!\x00E\x00N..." and a literal scan finds nothing. A UTF-16
 # billion-laughs sailed straight past the raw-byte scan (reproduced). NUL is not a
 # legal XML character, so stripping it can never hide a legitimate file's content.
-_ENTITY_DECL = re.compile(rb"<!ENTITY", re.IGNORECASE)
+_ENTITY_DECL = re.compile(rb"<!(?:ENTITY|ATTLIST)", re.IGNORECASE)  # #1544: DTD attribute defaults
 
 
 class TbxError(Exception):
@@ -754,6 +754,13 @@ def _too_many_entries() -> str:
     )
 
 
+def _too_many_names() -> str:
+    return (
+        f"this TBX file uses more than {TBX_MAX_DISTINCT_NAMES} different element, "
+        f"attribute or namespace names, or a name longer than {TBX_MAX_NAME_CHARS} characters."
+    )
+
+
 def _guard(data: bytes) -> None:
     """Size + entity-declaration refusals, before a single byte is parsed."""
     if not data:
@@ -771,13 +778,43 @@ def _guard(data: bytes) -> None:
         # ElementTree expands internal general entities, so a nested-entity document
         # ("billion laughs") is a memory-exhaustion vector. No real termbase declares
         # entities; refusing is strictly safer than parsing.
-        raise TbxError("this TBX file declares XML entities, which are not accepted.")
+        raise TbxError(
+            "this TBX file declares XML entities or DTD attribute defaults, which are "
+            "not accepted. "
+            "Nothing was stored."
+        )
     # #576: far more entries than MAX_DOCUMENT_ROWS is refused by a C-speed count before
     # the parse (the in-stream check in _iter_rows is the exact one).
     flat = data.replace(b"\x00", b"") if b"\x00" in data else data
     n_entries = sum(flat.count(tag) for tag in (b"<termEntry", b"<conceptEntry", b"<conceptGrp"))
     if n_entries > 2 * config.MAX_DOCUMENT_ROWS:
         raise TbxError(_too_many_entries())
+    # #1227: one start tag of millions of attributes is built whole by the parser, and a
+    # declared encoding such as UTF-7 would hide the tags from these byte counts.
+    from app.filters import xml_guard
+
+    if xml_guard.unsafe_declared_encoding(data):
+        raise TbxError("this TBX file declares an unsupported encoding. Save it as UTF-8.")
+    if xml_guard.tag_budget_exceeded(data):
+        raise TbxError(
+            f"this TBX file has a start tag with more than {xml_guard.MAX_TAG_ATTRIBUTES} "
+            "attributes or namespace declarations."
+        )
+
+
+# #1227: ElementTree holds every element until it is cleared, so everything outside the
+# entries (a header of millions of elements) is dropped at its end, one entry may hold at
+# most TBX_ENTRY_MAX_ELEMENTS elements (a rich real entry has a few hundred), and the whole
+# file at most TBX_ELEMENTS_PER_ROW per allowed row. #1239: the parser also keeps every
+# distinct element, attribute and namespace name for the whole parse; TBX dialects use a
+# few dozen.
+TBX_ENTRY_MAX_ELEMENTS = 10_000
+TBX_ELEMENTS_PER_ROW = 40
+TBX_MAX_DISTINCT_NAMES = 1024
+# #1381: every open element stays alive until its end tag, so nesting depth is bounded too
+# (real TBX and MultiTerm XML nest fewer than 20 levels).
+TBX_MAX_DEPTH = 256
+TBX_MAX_NAME_CHARS = 512  # #1400 (the TMX twin): long names are held for the whole parse
 
 
 # Per-entry import report: the first REPORT_DETAIL_CAP entries are listed one by one
@@ -859,10 +896,47 @@ def _iter_rows(data: bytes, source_locale: str, target_locale: str, stats: dict)
     """The lazy half of parse_rows -- see its docstring. `stats` is the caller's
     dict, mutated in place as entries are walked."""
     stack: list = []
+    names: set = set()
+    elements = entry_elements = 0
+    open_entries = 0
+    max_elements = TBX_ELEMENTS_PER_ROW * config.MAX_DOCUMENT_ROWS
     try:
-        for event, elem in ET.iterparse(io.BytesIO(data), events=("start", "end")):  # noqa: S314 -- _guard() refused entity declarations
+        events = ("start", "end", "start-ns")
+        for event, elem in ET.iterparse(io.BytesIO(data), events=events):  # noqa: S314 -- _guard() refused entity declarations
+            if event == "start-ns":
+                if any(len(n) > TBX_MAX_NAME_CHARS for n in elem):
+                    raise TbxError(_too_many_names())
+                names.update(elem)
+                if len(names) > TBX_MAX_DISTINCT_NAMES:
+                    raise TbxError(_too_many_names())
+                continue
             if event == "start":
+                new = (elem.tag, *elem.attrib)
+                if any(len(n) > TBX_MAX_NAME_CHARS for n in new):
+                    raise TbxError(_too_many_names())
+                names.update(new)
+                if len(names) > TBX_MAX_DISTINCT_NAMES:
+                    raise TbxError(_too_many_names())
+                elements += 1
+                if elements > max_elements:
+                    raise TbxError(
+                        "this TBX file has far more markup than MAX_DOCUMENT_ROWS allows "
+                        f"({config.MAX_DOCUMENT_ROWS} rows)."
+                    )
+                if _local(elem.tag) in _ENTRY_TAGS:
+                    if not open_entries:
+                        entry_elements = 0
+                    open_entries += 1
+                if open_entries:
+                    entry_elements += 1
+                    if entry_elements > TBX_ENTRY_MAX_ELEMENTS:
+                        raise TbxError(
+                            "one entry of this TBX file holds more than "
+                            f"{TBX_ENTRY_MAX_ELEMENTS} elements."
+                        )
                 stack.append(elem)
+                if len(stack) > TBX_MAX_DEPTH:
+                    raise TbxError(f"this TBX file nests elements more than {TBX_MAX_DEPTH} deep.")
                 continue
             if stack:
                 stack.pop()
@@ -870,7 +944,13 @@ def _iter_rows(data: bytes, source_locale: str, target_locale: str, stats: dict)
             if local not in _ENTRY_TAGS:
                 if not stack:  # the root closed
                     stats["dialect"] = stats["dialect"] or _DIALECTS.get(local, "")
+                elif not open_entries:
+                    # outside every entry nothing reads it again: drop it and its
+                    # completed siblings (the parent stays for dialect detection)
+                    elem.clear()
+                    stack[-1].clear()
                 continue
+            open_entries -= 1
             stats["concepts"] += 1
             if stats["concepts"] > config.MAX_DOCUMENT_ROWS:
                 raise TbxError(_too_many_entries())
@@ -911,7 +991,9 @@ def _iter_rows(data: bytes, source_locale: str, target_locale: str, stats: dict)
             if stack:
                 stack[-1].clear()
     except ET.ParseError as exc:
-        raise TbxError(f"this file is not readable XML: {exc}") from exc
+        pos = getattr(exc, "position", None)
+        where = f" (line {int(pos[0])})" if pos and isinstance(pos[0], int) else ""
+        raise TbxError(f"this file is not readable XML{where}. Nothing was stored.") from exc
     except RecursionError as exc:
         # The per-entry walkers (_lang_sections/_meta_from/_collect_terms) recurse
         # once per level of XML nesting, and nesting depth is attacker-controlled up
@@ -1677,6 +1759,20 @@ def validate_strict(data: bytes) -> None:
     picklist value, wrong level, structural error)."""
     from app.services import tbx_conformance
 
+    _guard(data)  # #1544: strict validation must refuse DTDs before constructing a tree too
+
+    # #1237: the strict check builds a whole lxml tree (about 27 times the file) and may
+    # validate it again in a child, so it gets the markup budget every full-tree XML
+    # filter has: forty markup characters per allowed segment, counted before the parse.
+    # #1382: attributes ('=') count too; each is a node of its own in the tree.
+    flat = data.replace(b"\x00", b"") if b"\x00" in data else data
+    if flat.count(b"<") + flat.count(b"=") > 40 * config.MAX_DOCUMENT_SEGMENTS:
+        raise TbxError(
+            "this TBX file has too much markup for strict validation "
+            f"(more than {40 * config.MAX_DOCUMENT_SEGMENTS} elements and attributes; "
+            "MAX_DOCUMENT_SEGMENTS "
+            f"is {config.MAX_DOCUMENT_SEGMENTS}). Import it without strict validation."
+        )
     # L1 (round-2): a malformed document reaches lxml inside tbx_conformance._as_tree
     # (etree.fromstring). Map its raw XMLSyntaxError to the honest TbxError every TBX surface
     # already renders cleanly, instead of leaking an lxml traceback type.
@@ -1685,9 +1781,17 @@ def validate_strict(data: bytes) -> None:
     except tbx_conformance.SchemasMissingError as exc:
         raise TbxError(str(exc)) from exc
     except _lxml.XMLSyntaxError as exc:
-        raise TbxError(f"this TBX file is not well-formed XML: {exc}") from exc
+        line = exc.lineno if isinstance(exc.lineno, int) and exc.lineno > 0 else None
+        where = f" (line {line})" if line else ""
+        raise TbxError(f"this TBX file is not well-formed XML{where}. Nothing was stored.") from exc
     if findings:
+        # #1576: libxml2 and Schematron messages quote the file's own attribute values, so the
+        # refusal is a fixed sentence: only the engine name and a parsed line number survive.
         f = findings[0]
+        engine = f.engine if f.engine in ("relaxng", "schematron") else "conformance"
+        m = re.match(r"[^:\n]{0,200}:(\d{1,9}):", f.message or "")
+        where = f", line {int(m.group(1))}" if m else ""
         raise TbxError(
-            f"strict TBX validation failed ({f.engine}): {f.message} [{f.context or f.locator}]"
+            f"strict TBX validation failed ({engine}{where}): the file does not follow the "
+            "TBX-Basic structure. Nothing was stored."
         )

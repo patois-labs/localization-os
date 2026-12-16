@@ -252,10 +252,15 @@ def policy() -> str:
     return value if value in POLICY_VALUES else DEFAULT_POLICY
 
 
-def applies_to(user) -> bool:
+def applies_to(user, via: str | None = None) -> bool:
     """True when `user` signs in with a password typed into this app (local or LDAP), so a
     second step here is possible. SSO/SAML/SCIM/trust identities and the auth-off SYSTEM
     operator are never asked.
+
+    #1061: `via` is the door this sign-in came through. A directory (LDAP) bind is a
+    password typed into this app whatever the row's provisioning source, so a SCIM-managed
+    row (auth_source scim, or a local row with a SCIM link and no password) that signed in
+    through the LDAP door is held to the policy like any LDAP account.
 
     #423 (identity-04): a "local" row the IdP adopted by SCIM (a SCIM link, no password)
     signs in only through the identity provider (SAML keeps auth_source too), so it is an
@@ -263,15 +268,18 @@ def applies_to(user) -> bool:
     sign-in wall, and its set-up page says the provider's MFA applies."""
     if not (user and getattr(user, "id", 0)):
         return False
+    if via == "ldap":
+        return True
     source = auth_source_of(user)
     if source not in PASSWORD_SOURCES:
         return False
     return not (source == "local" and signs_in_through_idp(user))
 
 
-def required_for(user, value: str | None = None) -> bool:
-    """True when the policy makes two-step sign-in mandatory for `user`."""
-    if not applies_to(user):
+def required_for(user, value: str | None = None, via: str | None = None) -> bool:
+    """True when the policy makes two-step sign-in mandatory for `user` (signed in through
+    the door `via`, see applies_to)."""
+    if not applies_to(user, via):
         return False
     value = policy() if value is None else value
     if value == "all":

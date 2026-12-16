@@ -5,7 +5,7 @@ Documented in: docs/architecture/surfaces-and-parity.md
 
 import logging
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from sqlmodel import Session, select
 
@@ -121,7 +121,7 @@ def _conn_in_org(ident: dict, cid: int):
     return None
 
 
-def _conn_gate(request: Request, cid: int, *, role: bool = True):
+def _conn_gate(request: Request, cid: int, *, role: bool = True, write: bool = False):
     """The shared inbound-API connector auth preamble, factored out of the ~22
     /api/connectors/{cid}/* handlers whose first five lines were byte-identical:
     resolve identity (401 when absent) -> _ai_role_block (write-role RBAC, skipped
@@ -137,8 +137,24 @@ def _conn_gate(request: Request, cid: int, *, role: bool = True):
         (_ai_role_block(ident) if role else None)
         or deps._api_org_block(request, ident)
         or _conn_in_org(ident, cid)
+        or (_conn_write_ring(ident, cid) if write else None)
     )
     return ident, blocked
+
+
+def _conn_write_ring(ident, cid: int):
+    """#468 / #913 write ring, for routes that CHANGE a connection's state (schedule, webhook
+    registration, id-map links, field maps): a shared global connection is read-only for a
+    customer-bound caller (403), as /update already is (security,
+    #1166). Run triggers stay open (they read the connection)."""
+    from app.kernel import access
+
+    conn = conn_store.get(cid)
+    if conn is not None and access.customer_write_blocks(
+        deps._ident_customer_id(ident), conn.customer_id
+    ):
+        return JSONResponse({"ok": False, "error": access.SHARED_ASSET_READ_ONLY}, status_code=403)
+    return None
 
 
 _FMT_LABELS = {
@@ -375,7 +391,15 @@ def api_job_status(jid: int, request: Request):
     if not job or not _job_readable(ident, job):
         # 404 for both missing and out-of-scope: ids must not be enumerable
         return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
-    return JSONResponse({"ok": True, **jobs.status_dict(job)})
+    out = jobs.status_dict_for(job, ident.get("user"))  # #1330 #1331
+    from app.web import background_calls
+
+    if background_calls.response_withheld(ident, job) and isinstance(out.get("result"), dict):
+        # #837: a kept /api answer goes only to a key with the creating key's grants.
+        res = {k: v for k, v in out["result"].items() if k not in ("response", "response_text")}
+        res["response_withheld"] = "this key lacks a scope the original call was made with"
+        out["result"] = res
+    return JSONResponse({"ok": True, **out})
 
 
 @router.post("/webhooks/connectors/{connection_id}")
@@ -422,11 +446,6 @@ async def connector_webhook_intake(connection_id: int, request: Request):
                 status_code=413,
             )
         chunks.append(piece)
-    # Disabled kinds have the same unauthorized status and body as missing connections.
-    conn0 = conn_store.get(connection_id)
-    if conn0 is not None and not connectors_registry.kind_enabled(conn0.kind):
-        result = webhooks.IntakeResult(401, False, "unauthorized")
-        return JSONResponse(result.as_dict(), status_code=result.status)
     body = b"".join(chunks)
     headers = {k: v for k, v in request.headers.items()}  # noqa: C416
 
@@ -484,7 +503,18 @@ async def connector_webhook_intake(connection_id: int, request: Request):
             # absorbs any further ping for the SAME connection.
             jid, _created = jobs.submit_unique("connector_translate", payload, actor="webhook")
             return jid
-        return jobs.submit("connector_translate", payload, actor="webhook")
+        # #1165: capped per connection; past the cap the ids are folded into a queued job
+        # (#1278), and only when none has room does handle_intake answer 429. A Jira edit
+        # that does not fit is kept as pending (visible, released by "Translate pending
+        # now") instead of being lost; any other kind turns one queued job into a
+        # whole-connection run (#1436).
+        try:
+            return webhooks.submit_webhook_job(cid, payload, sweep_on_full=kind != "jira")
+        except webhooks.WebhookBacklogFull:
+            if kind != "jira":
+                raise
+            conn_store.jira_record_pending(cid, record_ids)
+            return None
 
     result = webhooks.handle_intake(connection_id, body, headers, enqueue=_enqueue)
     return JSONResponse(result.as_dict(), status_code=result.status)
@@ -700,6 +730,13 @@ async def api_upload_document(
     # None (byte-identical to today).
     ctx_pkg = None
     if (context or "").strip():
+        # #1163: the document context layer outranks every stored card, so only the
+        # can_tune_ai roles set it, here as on PUT /api/documents/{id}/context (#1000).
+        from app.web.api_cli_common import _ai_block
+
+        blocked = _ai_block(ident)
+        if blocked:
+            return blocked
         import json as _json
 
         from app.kernel import context_pkg
@@ -958,7 +995,9 @@ async def api_translate_text(request: Request):
     if blocked:
         return blocked
     try:
-        payload = await request.json()
+        payload = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
@@ -982,11 +1021,26 @@ async def api_translate_text(request: Request):
     target_locale = str(raw_target or "").strip()
     from app.kernel import settings as _settings
 
-    source_locale = (
-        str(payload.get("source_locale") or "").strip()
-        or _settings.get("default_source_locale")
-        or "en-US"
-    )
+    # Security (#991): a caller-supplied source_locale goes into the
+    # engine's system prompt, so it gets the same type + catalog gate as target_locale (an
+    # unbounded string would get around the TRANSLATE_TEXT_MAX_CHARS single-call cap).
+    raw_source = payload.get("source_locale")
+    if raw_source is not None and not isinstance(raw_source, str):
+        return JSONResponse(
+            {"ok": False, "error": "source_locale must be a string."}, status_code=422
+        )
+    source_locale = (raw_source or "").strip()
+    if source_locale and not languages_catalog.is_valid(source_locale):
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "unknown locale code: "
+                + source_locale[:64]
+                + " (not in the language catalog).",
+            },
+            status_code=400,
+        )
+    source_locale = source_locale or _settings.get("default_source_locale") or "en-US"
     provider = str(payload.get("provider") or "").strip()
     if not target_locale:
         return JSONResponse({"ok": False, "error": "target_locale is required."}, status_code=400)
@@ -1051,7 +1105,8 @@ async def api_translate_text(request: Request):
     # retry backoff sleeps and truncation escalation), so it runs on a bounded worker, never
     # on the event loop. Inline, one slow call froze /health and every other request.
     try:
-        return await deps.offload_blocking(
+        return await deps.offload_long(
+            request,
             _translate_text_blocking,
             ident,
             payload,
@@ -1062,13 +1117,41 @@ async def api_translate_text(request: Request):
             request_ctx,
         )
     except deps.WorkerBusy as exc:
-        return deps.busy_response(str(exc))
+        return deps.busy_response(exc)
+
+
+def _text_call_stats(res) -> dict | None:
+    """The settle summary for a /api/translate/text department charge (#992): the engine's
+    real token usage, or None (charged the reservation estimate) when the call produced
+    none."""
+    if not isinstance(res, dict):
+        return None
+    usage = res.get("usage")
+    if usage is None:
+        return None
+
+    def _get(k):
+        v = usage.get(k) if isinstance(usage, dict) else getattr(usage, k, 0)
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    prov = res.get("provider_used")
+    stats = {
+        "tokens_in": _get("input_tokens"),
+        "tokens_out": _get("output_tokens"),
+        "provider_used": {str(prov): 1} if prov else {},
+    }
+    if res.get("cost_usd") is not None:
+        stats["cost_usd"] = res.get("cost_usd")
+    return stats
 
 
 def _translate_text_blocking(
     ident, payload, text, source_locale, target_locale, provider, request_ctx
 ) -> JSONResponse:
-    """The blocking half of POST /api/translate/text (#599), run by deps.offload_blocking."""
+    """The blocking half of POST /api/translate/text (#599), run by deps.offload_long."""
     from app.kernel import context_pkg, system_prompts, translate
 
     # #599: one user-perceived character carrying thousands of combining marks / joiners is
@@ -1158,17 +1241,48 @@ def _translate_text_blocking(
         workflow_id = raw_wf
     with Session(engine) as s:
         head_override = system_prompts.mt_head_body(s, _ident_org_id(ident), workflow_id)
+    # #992: the caller's department token cap gates this door and the call is charged to it,
+    # like the document, web and CLI translate doors.
+    from app.kernel import jobs as _jobs
+
     try:
-        res = translate.translate_text_once(
+        _dept_jid = _jobs.reserve_text_call(
             text,
-            source_locale,
-            target_locale,
-            spec=spec,
-            context_brief=context_brief,
-            head_override=head_override,
+            department=routing.department_for(ident),
+            actor=ident.get("actor", ""),
+            org_id=_ident_org_id(ident),
         )
-    except providers.DeadEngineError as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except _jobs.LiveBudgetRefused as exc:
+        return JSONResponse({"ok": False, "error": str(exc), "remaining": 0}, status_code=429)
+    from app.kernel import spend
+    from app.web.documents import _editor_ai_settle
+
+    res = None
+    with spend.cost_scope() as sink:
+        try:
+            # #820: under multi-org a caller-named engine:<id> owned by another org gets the
+            # same not-live answer a missing engine gets, before any engine call.
+            from app.kernel import engines as _engines
+
+            _org = _ident_org_id(ident)
+            if provider and _engines.ref_foreign_to_org(provider, _org):
+                providers.assert_provider_visible(provider.lower(), _org)
+                raise providers.DeadEngineError(
+                    f"provider '{provider.lower()}' references an engine profile that is not live."
+                )
+            res = translate.translate_text_once(
+                text,
+                source_locale,
+                target_locale,
+                spec=spec,
+                context_brief=context_brief,
+                head_override=head_override,
+            )
+        except providers.DeadEngineError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        finally:
+            if _dept_jid is not None:
+                _editor_ai_settle(_dept_jid, _text_call_stats(res), sink, "Text translation failed")
     if res.get("error"):
         return JSONResponse(
             {"ok": False, "error": res["error"], "context_applied": _context_given},

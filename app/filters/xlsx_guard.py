@@ -3,6 +3,7 @@
 Documented in: docs/architecture/translation-pipeline.md
 """
 
+import contextvars
 import io
 import posixpath
 import zipfile
@@ -17,14 +18,61 @@ from app.filters.base import InputLimitError
 _FEED_BLOCK = 64 * 1024
 _SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_DRAWING_RUN = "http://schemas.openxmlformats.org/drawingml/2006/main}r"
+
+
+class _Markup:
+    """Elements and DrawingML runs counted over every part the guard streams (#1043).
+
+    xlsx_package.Package builds full lxml trees of the sheets and drawings, and the
+    filter tokenizes every text-box run, so a drawing of millions of runs, or a sheet of
+    millions of junk elements, was parsed whole with no budget (DOCX and PPTX have one).
+    The same ratios as theirs: two runs and forty elements per allowed segment; sheets
+    and shared strings also get four elements per counted cell and string, so a big
+    workbook within the cell limits still opens."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.elements = self.runs = 0
+        self.base = 40 * config.MAX_DOCUMENT_SEGMENTS
+        # Never more than the cell limit allows, whatever is counted later.
+        self.ceiling = self.base + 4 * 2 * config.XLSX_MAX_CELLS
+        self.max_runs = 2 * config.MAX_DOCUMENT_SEGMENTS
+
+    def start(self, name: str) -> None:
+        self.elements += 1
+        if name == _DRAWING_RUN:
+            self.runs += 1
+            if self.runs > self.max_runs:
+                raise self.refuse()
+        if self.elements > self.ceiling:
+            raise self.refuse()
+
+    def finish(self, cells_and_strings: int) -> None:
+        if self.elements > self.base + 4 * cells_and_strings:
+            raise self.refuse()
+
+    def refuse(self) -> InputLimitError:
+        return InputLimitError(
+            f"This {self.label} has far more drawing text runs or markup than "
+            f"MAX_DOCUMENT_SEGMENTS allows ({config.MAX_DOCUMENT_SEGMENTS} segments). "
+            "Split it into smaller files."
+        )
+
+
+_MARKUP: contextvars.ContextVar = contextvars.ContextVar("xlsx_guard_markup", default=None)
 
 
 def _parse(zf, path, label, start, end=lambda name: None, characters=lambda text: None):
     """Incremental lxml target: identical encoding detection, without building a tree."""
+    markup = _MARKUP.get()
 
     class Target:
         def start(self, name, attrs):
-            start(name.removeprefix("{"), attrs)
+            name = name.removeprefix("{")
+            if markup is not None:
+                markup.start(name)
+            start(name, attrs)
 
         def end(self, name):
             end(name.removeprefix("{"))
@@ -159,14 +207,111 @@ def _relationships(zf, path, label):
     return [attrs for _, attrs in records]
 
 
+# The selection helpers below are shared with the readers (xlsx_package.Package and
+# office_comments; #1367, #1368, #1370, #1371): a reader that picks a part any other way
+# can read one this guard never streamed or counted, so readers pick parts only here.
+
+
+def manifest_parts(zf, label: str = "XLSX file") -> tuple[str, str | None]:
+    """(workbook part, shared-strings part or None) as openpyxl finds them: the first
+    [Content_Types].xml Override of a workbook content type (template, macro, plain, in
+    that order), else xl/workbook.xml when a Default declares one; and the first Override
+    of the shared-strings content type."""
+    from openpyxl.xml.constants import SHARED_STRINGS, XLSM, XLSX, XLTM, XLTX
+
+    manifest = _records(zf, "[Content_Types].xml", label, {"Override", "Default"})
+    overrides = [a for tag, a in manifest if tag == "Override"]
+    workbook = None
+    for content_type in (XLTM, XLTX, XLSM, XLSX):
+        workbook = next(
+            (a.get("PartName", "")[1:] for a in overrides if a.get("ContentType") == content_type),
+            None,
+        )
+        if workbook is not None:
+            break
+    if workbook is None:
+        if any(
+            a.get("ContentType") in (XLTM, XLTX, XLSM, XLSX)
+            for tag, a in manifest
+            if tag == "Default"
+        ):
+            workbook = "xl/workbook.xml"
+        else:
+            raise InputLimitError(f"This {label} has invalid spreadsheet XML: no workbook.")
+    shared = next(
+        (a.get("PartName", "")[1:] for a in overrides if a.get("ContentType") == SHARED_STRINGS),
+        None,
+    )
+    return workbook, shared
+
+
+def relationship_map(zf, part: str, label: str = "XLSX file") -> dict:
+    """rId -> relationship record of `part`, as openpyxl's to_dict builds it: every
+    direct child of the .rels part whatever its tag (a nested record is not one), the
+    last record of a repeated Id winning, the target resolved by _relationships. A
+    record whose TargetMode is exactly "External" names no package part (see internal)."""
+    return {r.get("Id"): r for r in _relationships(zf, part, label)}
+
+
+def internal(rel: dict) -> bool:
+    """True when a relationship record names a package part: its TargetMode is not
+    exactly "External", the only spelling openpyxl and this guard treat as external."""
+    return rel.get("TargetMode") != "External"
+
+
+def workbook_sheets(zf, workbook: str, by_id: dict, label: str = "XLSX file"):
+    """(every sheet record, [(sheet record, relationship record)] of the sheets the guard
+    scans as worksheets): direct children of the workbook's <sheets> whatever their tag,
+    with an r:id, in workbook order, whose target is in the package."""
+    sheets = _records(zf, workbook, label, None, parent="sheets")
+    names = set(zf.namelist())
+    selected = []
+    for _, sheet in sheets:
+        rid = sheet.get("{" + _REL_NS + "}id", sheet.get("id"))
+        if not rid:
+            continue
+        if rid not in by_id:
+            raise InputLimitError(f"This {label} has invalid spreadsheet XML: missing sheet.")
+        rel = by_id[rid]
+        if rel["Target"] not in names:
+            continue  # ExcelReader.read_worksheets skips missing worksheet targets.
+        selected.append((sheet, rel))
+    return sheets, selected
+
+
 def check(data: bytes, label: str = "XLSX file") -> None:
+    markup = _Markup(label)
+    token = _MARKUP.set(markup)
+    try:
+        counted = _check(data, label)
+    finally:
+        _MARKUP.reset(token)
+    markup.finish(counted)
+
+
+def check_part(zf, path: str, label: str = "XLSX file") -> None:
+    """#1527: bound a full-tree reader even when called outside the package crawl."""
+    token = _MARKUP.set(_Markup(label))
+    try:
+        _parse(zf, path, label, lambda name, attrs: None)
+    finally:
+        _MARKUP.reset(token)
+
+
+def _check(data: bytes, label: str) -> int:
+    """The checks of check(); returns the cells and shared strings counted."""
     # openpyxl is imported on first use (test speed, 2026-10-08): importing it costs about
     # 0.5 s, and every app and CLI process imports this guard through the filter registry.
     from openpyxl.formula.translate import Translator
     from openpyxl.utils.cell import get_column_letter, range_boundaries
-    from openpyxl.xml.constants import SHARED_STRINGS, XLSM, XLSX, XLTM, XLTX
 
     zip_guard.check(data, label)
+    # #869: a Strict Open XML workbook names its elements in the purl.oclc.org namespaces,
+    # which nothing below matches, so no limit was ever charged. Measure its Transitional
+    # rewrite: that is what openpyxl reads.
+    from app.filters import ooxml_strict
+
+    data = ooxml_strict.to_transitional(data, label)[0]
     cells = strings = area = materialised_cells = 0
     inline_chars = stored_chars = 0
     string_lengths = {}
@@ -413,52 +558,13 @@ def check(data: bytes, label: str = "XLSX file") -> None:
             validated.add(path)
             return (max_row, max_col), table_ids
 
-        manifest = _records(zf, "[Content_Types].xml", label, {"Override", "Default"})
-        overrides = [a for tag, a in manifest if tag == "Override"]
-        workbook = None
-        for content_type in (XLTM, XLTX, XLSM, XLSX):
-            workbook = next(
-                (
-                    a.get("PartName", "")[1:]
-                    for a in overrides
-                    if a.get("ContentType") == content_type
-                ),
-                None,
-            )
-            if workbook is not None:
-                break
-        if workbook is None:
-            if any(
-                a.get("ContentType") in (XLTM, XLTX, XLSM, XLSX)
-                for tag, a in manifest
-                if tag == "Default"
-            ):
-                workbook = "xl/workbook.xml"
-            else:
-                raise InputLimitError(f"This {label} has invalid spreadsheet XML: no workbook.")
-        shared = next(
-            (
-                a.get("PartName", "")[1:]
-                for a in overrides
-                if a.get("ContentType") == SHARED_STRINGS
-            ),
-            None,
-        )
+        workbook, shared = manifest_parts(zf, label)
         if shared is not None:
             scan_part(shared, "strings")
-        sheets = _records(zf, workbook, label, None, parent="sheets")
-        rels = _relationships(zf, workbook, label)
-        by_id = {r.get("Id"): r for r in rels}
-        for _, sheet in sheets:
-            rid = sheet.get("{" + _REL_NS + "}id", sheet.get("id"))
-            if not rid:
-                continue
-            if rid not in by_id:
-                raise InputLimitError(f"This {label} has invalid spreadsheet XML: missing sheet.")
-            rel = by_id[rid]
+        by_id = relationship_map(zf, workbook, label)
+        sheets, selected = workbook_sheets(zf, workbook, by_id, label)
+        for _, rel in selected:
             path = rel["Target"]
-            if path not in zf.namelist():
-                continue  # ExcelReader.read_worksheets skips missing worksheet targets.
             sheet_paths.append(path)
             extents, table_ids = scan_part(path, "worksheet")
             sheet_rels = _relationships(zf, path, label)
@@ -571,6 +677,15 @@ def check(data: bytes, label: str = "XLSX file") -> None:
         # These are read by fixed path, or by related XML readers, without creating
         # worksheet cells. Validate incrementally too; unrelated custom XML is ignored.
         pending = [workbook, *sheet_paths]
+        # #1527: localized export reads root relationships and their core-properties
+        # target, even when that target uses a nonstandard part name.
+        pending += [
+            r["Target"]
+            for r in _relationships(zf, "", label)
+            if internal(r)
+            and r.get("Type", "").rsplit("/", 1)[-1] == "core-properties"
+            and r["Target"] in zf.namelist()
+        ]
         pending += [
             p
             for p in ("xl/styles.xml", "docProps/core.xml", "docProps/custom.xml")
@@ -613,3 +728,4 @@ def check(data: bytes, label: str = "XLSX file") -> None:
     check_text(
         inline_chars + sum(count * string_lengths.get(i, 0) for i, count in references.items())
     )
+    return cells + strings

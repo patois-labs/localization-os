@@ -1,0 +1,26 @@
+{
+ "$schema": "../../../app/tools/tool.schema.json",
+ "name": "fixture_glossary_terms",
+ "family": "assets",
+ "summary": "Test fixture only (never shipped): list one glossary's terms, optionally filtered by a search string.",
+ "guidance": "Proves the JSON tool format in tests/verify_tool_manifest.py. Real JSON tools live in app/tools/.",
+ "tier": "read",
+ "scope": "docs",
+ "feature_gate": null,
+ "pins": [],
+ "input_schema": {
+  "type": "object",
+  "properties": {
+   "glossary_id": {"type": "integer", "description": "The glossary to read."},
+   "q": {"type": "string", "description": "Optional search string; empty lists every term."}
+  },
+  "required": ["glossary_id"]
+ },
+ "binding": {
+  "kind": "http",
+  "method": "GET",
+  "path": "/api/glossaries/{glossary_id}/terms",
+  "query": ["q"],
+  "body": []
+ }
+}

@@ -5,6 +5,7 @@ Documented in: docs/architecture/string-keys.md
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from sqlalchemy import and_, or_
@@ -227,6 +228,19 @@ def _write_key_edit(
         session.rollback()
         raise DuplicateKeyError(namespace, name, context) from exc
     session.refresh(key)
+    if namespace != old[1]:
+        # The old namespace may now be empty: its stored export templates go with it,
+        # or project delete (which finds templates through key namespaces) never would.
+        try:
+            from app.services import key_files_bridge
+
+            key_files_bridge.purge_namespace_templates(
+                session, _project(session, key.project_id), old[1]
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "key template purge failed (project=%s)", key.project_id
+            )
     return True
 
 

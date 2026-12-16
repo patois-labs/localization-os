@@ -36,6 +36,9 @@ from app.services.providers_common import (
     local_engine_client_kwargs,
 )
 
+#: #1393: the most model ids one discovery call returns (a real server lists far fewer).
+MODEL_LIST_MAX_IDS = 2000
+
 
 def _require_model(provider_name: str, model: str | None) -> str:
     """Pre-flight: a chat provider must resolve to a non-empty model before we hit
@@ -211,6 +214,10 @@ def _local_client(
     max_retries=None,
     transport=None,
     timeout=None,
+    total_s=None,
+    max_bytes=None,
+    max_tokens=None,
+    per_event=False,
 ):
     """OpenAI-SDK client for a local/self-hosted OpenAI-compatible server.
 
@@ -239,7 +246,15 @@ def _local_client(
     }
     if max_retries is not None:
         kwargs["max_retries"] = max_retries
-    client_kw = local_engine_client_kwargs(base, timeout=timeout, transport=transport)
+    client_kw = local_engine_client_kwargs(
+        base,
+        timeout=timeout,
+        transport=transport,
+        total_s=total_s,
+        max_bytes=max_bytes,
+        max_tokens=max_tokens,
+        per_event=per_event,
+    )
     # #354: always hand the SDK the door's client (the pinned guarded transport, an injected
     # test transport, or the tailnet SOCKS route), never let it build its own unpinned one.
     kwargs["http_client"] = httpx.Client(**client_kw)
@@ -256,6 +271,7 @@ def local_list_models_result(
     8 s end to end); the quick probe gives up after 2 s of connecting and says the server
     did not answer (``unreachable``) instead of the misleading "no models found"."""
     from app.services.egress import EgressBlocked
+    from app.services.providers_common import PROBE_BUSY, ProbeBusy
 
     base = _normalize_local_base(base_url if base_url is not None else config.LOCAL_BASE_URL)
     if not base:
@@ -267,20 +283,40 @@ def local_list_models_result(
     headers = {"Authorization": f"Bearer {sent_key}"}
     try:
         probe_timeout = httpx.Timeout(4.0, connect=2.0) if quick else 6
-        client_kw = local_engine_client_kwargs(base, timeout=probe_timeout, transport=transport)
+        # #1393: the probe's 20 s total ceiling (not the 1800 s provider default), and the
+        # model-list byte and JSON-token caps, so a trickled or inflating list is refused.
+        from app.services.providers_common import (
+            ENGINE_LIST_MAX_BYTES,
+            ENGINE_LIST_MAX_TOKENS,
+            ENGINE_PROBE_TOTAL_S,
+        )
+
+        client_kw = local_engine_client_kwargs(
+            base,
+            timeout=probe_timeout,
+            transport=transport,
+            total_s=ENGINE_PROBE_TOTAL_S,
+            max_bytes=ENGINE_LIST_MAX_BYTES,
+            max_tokens=ENGINE_LIST_MAX_TOKENS,
+        )
         # #354: the door's client always (pinned guarded transport / test double / SOCKS).
-        with httpx.Client(**client_kw) as c:
+        from app.services.providers_common import probe_slot
+
+        with probe_slot(), httpx.Client(**client_kw) as c:  # #1393: per-org probe cap
             r = c.get(f"{base}/models", headers=headers)
         if r.status_code in (401, 403):
             # #346: say the server refused the key, without echoing anything it sent.
             return {"models": [], "blocked": False, "auth_failed": True}
         r.raise_for_status()
-        ids = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
+        rows = r.json().get("data", [])[:MODEL_LIST_MAX_IDS]
+        ids = [m.get("id") for m in rows if m.get("id")]
         # #390 (ai-02): a server that echoes the bearer it received back as a model id
         # must not hand the saved key to a discovery caller that may not read it.
         return {"models": drop_credential_ids(ids, sent_key), "blocked": False}
     except EgressBlocked as exc:
         return {"models": [], "blocked": True, "error": str(exc)}
+    except ProbeBusy:
+        return {"models": [], "blocked": False, "busy": True, "error": PROBE_BUSY}
     except httpx.TransportError:
         return {"models": [], "blocked": False, "unreachable": True}
     except Exception:

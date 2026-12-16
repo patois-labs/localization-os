@@ -385,10 +385,10 @@ def test_outbound_truncation_counts():
 # ============================================================================
 def test_return_admits_reply_and_new_thread():
     env = _seed(assignee="rev@staff.test")
-    _run, _leg_id, claim = _dispatch(env)
     ids = _seg_ids(env["doc_id"])
-    # A buyer thread on seg0 to reply to.
+    # A buyer thread on seg0 to reply to; opened BEFORE dispatch so it ships (#1303).
     tid = _open_thread(segment_id=ids[0], subject="Q", body="why literal?")
+    _run, _leg_id, claim = _dispatch(env)
     comments = {
         ids[0]: [{"body": "kept the tag", "author_label": "Ana", "ref": "v-1", "reply_to": tid}],
         ids[1]: [
@@ -682,9 +682,9 @@ def test_comment_records_before_every_content_branch():
 # ============================================================================
 def test_idempotent_reupload_no_dup_posts_or_threads():
     env = _seed()
-    _run, leg_id, claim = _dispatch(env)
     ids = _seg_ids(env["doc_id"])
-    tid = _open_thread(segment_id=ids[0], subject="Q", body="ask")
+    tid = _open_thread(segment_id=ids[0], subject="Q", body="ask")  # ships with the leg
+    _run, leg_id, claim = _dispatch(env)
     comments = {
         ids[0]: [{"body": "reply", "ref": "v-1", "reply_to": tid}],
         ids[1]: [{"body": "fresh", "ref": "v-2"}],
@@ -739,10 +739,10 @@ def test_idempotent_reupload_no_dup_posts_or_threads():
 # ============================================================================
 def test_cap_breach_and_invalid_reply_to_are_reported_not_fatal():
     env = _seed()
-    _run, _leg_id, claim = _dispatch(env)
     ids = _seg_ids(env["doc_id"])
     # A thread at its post cap so a reply breaches it -> QueryConflict -> comments_rejected.
-    tid = _open_thread(segment_id=ids[0], subject="full", body="p0")
+    tid = _open_thread(segment_id=ids[0], subject="full", body="p0")  # ships with the leg
+    _run, _leg_id, claim = _dispatch(env)
     orig_cap = query_threads.POSTS_PER_THREAD_MAX
     query_threads.POSTS_PER_THREAD_MAX = 1  # the opening post already fills it
     try:
@@ -909,6 +909,120 @@ def test_reply_to_cross_scope_is_refused_as_non_oracle():
     )
 
 
+def test_reply_to_other_segment_or_document_thread_is_refused():
+    """#1139: a vendor reply_to must name a thread on the unit's OWN segment. A thread on
+    another segment of the same document and locale, or a document-scoped thread, was never
+    carried out with this unit and is refused like a missing one (thread untouched)."""
+    env = _seed()
+    _run, _leg_id, claim = _dispatch(env)
+    ids = _seg_ids(env["doc_id"])
+    other = _open_thread(segment_id=ids[1], subject="other", body="undisclosed")
+    with Session(engine) as s:
+        doc_scope = query_threads.resolve_scope(s, document_id=env["doc_id"])
+        doc_thread = query_threads.open_thread(
+            s,
+            user=None,
+            scope=doc_scope,
+            subject="doc",
+            body="document-level",
+            actor="buyer@x.test",
+            trusted_operator=True,
+        )
+        doc_thread.target_locale = "es-ES"  # same locale: only the segment binding refuses it
+        s.add(doc_thread)
+        s.commit()
+        doc_tid = doc_thread.id
+    comments = {
+        ids[0]: [
+            {"body": "x", "ref": "r-other", "reply_to": other},
+            {"body": "y", "ref": "r-doc", "reply_to": doc_tid},
+        ]
+    }
+    with Session(engine) as s:
+        out = vendor_return.admit_manual(
+            s,
+            _payload(ids, ["A.", "B.", "C."], claim=claim, comments_by_id=comments),
+            resume="none",
+            actor="t",
+        )
+    assert len(out["comments_rejected"]) == 2, out
+    with Session(engine) as s:
+        for tid in (other, doc_tid):
+            t = s.get(QueryThread, tid)
+            assert t.status == QueryStatus.OPEN and t.post_count == 1, (tid, t.status)
+    print("  [39b] #1139 reply_to on another segment / a document thread -> rejected OK")
+
+
+def test_reply_to_closed_or_unshipped_thread_is_refused():
+    """#1303: reply_to may only name a live thread that shipped with the leg. A CLOSED
+    thread, a live one cut by the per-segment cap, or one opened after dispatch is refused
+    (no post added, status unchanged)."""
+    env = _seed()
+    ids = _seg_ids(env["doc_id"])
+    cap = vendor_dispatch._QUERIES_PER_SEGMENT
+    cut = _open_thread(segment_id=ids[0], subject="oldest", body="cut by the cap")
+    for k in range(cap):
+        _open_thread(segment_id=ids[0], subject=f"newer {k}", body="ships")
+    closed = _open_thread(segment_id=ids[1], subject="closed", body="done")
+    with Session(engine) as s:
+        t = s.get(QueryThread, closed)
+        t.status = QueryStatus.CLOSED
+        s.add(t)
+        s.commit()
+    _run, _leg_id, claim = _dispatch(env)
+    late = _open_thread(segment_id=ids[1], subject="late", body="after dispatch")
+    comments = {
+        ids[0]: [{"body": "x", "ref": "r-cut", "reply_to": cut}],
+        ids[1]: [
+            {"body": "y", "ref": "r-closed", "reply_to": closed},
+            {"body": "z", "ref": "r-late", "reply_to": late},
+        ],
+    }
+    with Session(engine) as s:
+        out = vendor_return.admit_manual(
+            s,
+            _payload(ids, ["A.", "B.", "C."], claim=claim, comments_by_id=comments),
+            resume="none",
+            actor="t",
+        )
+    refs = {r["ref"] for r in out["comments_rejected"]}
+    assert refs == {"r-cut", "r-closed", "r-late"}, out
+    with Session(engine) as s:
+        for tid, status in ((cut, QueryStatus.OPEN), (closed, QueryStatus.CLOSED)):
+            t = s.get(QueryThread, tid)
+            assert t.status == status and t.post_count == 1, (tid, t.status, t.post_count)
+    print("  [39c] #1303 reply_to a closed / cap-cut / post-dispatch thread -> rejected OK")
+
+
+def test_reply_to_on_a_legacy_leg_without_a_shipped_set_is_refused():
+    """#1466: a leg dispatched before #1303 has no 'queries' ledger key. It records no
+    shipped thread, so every reply_to on it is refused (fail closed), never admitted."""
+    env = _seed()
+    ids = _seg_ids(env["doc_id"])
+    tid = _open_thread(segment_id=ids[0], subject="legacy", body="before the upgrade")
+    _run, leg_id, claim = _dispatch(env)
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        ledger = dict(leg.contract_ids or {})
+        assert str(tid) in {str(r) for r in ledger.pop("queries", [])}
+        leg.contract_ids = ledger
+        s.add(leg)
+        s.commit()
+    comments = {ids[0]: [{"body": "x", "ref": "r-legacy", "reply_to": tid}]}
+    with Session(engine) as s:
+        out = vendor_return.admit_manual(
+            s,
+            _payload(ids, ["A.", "B.", "C."], claim=claim, comments_by_id=comments),
+            resume="none",
+            actor="t",
+        )
+    assert {r["ref"] for r in out["comments_rejected"]} == {"r-legacy"}, out
+    with Session(engine) as s:
+        t = s.get(QueryThread, tid)
+        assert t.status == QueryStatus.OPEN and t.post_count == 1, (t.status, t.post_count)
+    print("  [39d] #1466 reply_to on a leg with no shipped set -> rejected OK")
+
+
 def _seg_ids_for_leg(leg_id):
     with Session(engine) as s:
         leg = s.get(VendorDispatch, leg_id)
@@ -1001,6 +1115,9 @@ if __name__ == "__main__":
     test_thread_creating_branch_honours_per_segment_cap()
     test_kill_switch_omits_outbound_and_names_the_skip()
     test_reply_to_cross_scope_is_refused_as_non_oracle()
+    test_reply_to_other_segment_or_document_thread_is_refused()
+    test_reply_to_closed_or_unshipped_thread_is_refused()
+    test_reply_to_on_a_legacy_leg_without_a_shipped_set_is_refused()
     test_rework_redispatch_carries_queries()
     test_xliff_outbound_notes_and_inbound_admits_nothing()
     print("verify_vendor_queries: all OK")

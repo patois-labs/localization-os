@@ -184,6 +184,16 @@ def export_locale(
                 f"to fill: import the {proj.source_locale} {bridged} file into it first "
                 "(that import is kept as the template the export writes)."
             )
+        if not include_hidden and bridge.template_names_hidden_key(
+            session, proj, namespace, template, bridged
+        ):
+            # Security run 2 (#886): a template build cannot drop a
+            # line, so a hidden key's template entry would ship its name and source text to a
+            # caller below manager. Refuse (naming no key), as a below-manager key run does.
+            raise KeyFileError(
+                "This namespace has keys hidden from translators, so only a manager can "
+                f"export it as a {bridged} file."
+            )
     if empty_as not in EMPTY_MODES:
         raise KeyFileError(
             "unknown empty_as {!r} (expected {}).".format(empty_as, ", ".join(EMPTY_MODES))
@@ -221,7 +231,8 @@ def export_locale(
         # matching what `approve_keys` covers, so a `--archived` export's empties are visible +
         # coverable (never a permanent 409). The gate DECISION above still uses the export's own
         # flags (it must hold exactly what THIS export would ship).
-        _empties = tm_delivery.key_empties(session, proj, locale)
+        # #956: a caller below manager never sees hidden keys here (#540 rule).
+        _empties = tm_delivery.key_empties(session, proj, locale, include_hidden=include_hidden)
         raise export_svc.ExportEmptyTargetsHeld(
             # #105: shared diagnosis seam (names an in-flight run) + the keys way-out.
             tm_delivery.held_message(

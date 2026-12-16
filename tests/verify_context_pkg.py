@@ -299,8 +299,12 @@ def test_resolve_org_scoping():
             s, org_id=org_b.id, customer_id=cust_b.id, context_raw={"domain": "foreign-domain"}
         )
         # Resolving for org A with the same customer id must NOT see org B's card.
-        eff_a, _ = cp.resolve(s, customer_id=cust_b.id, org_id=org_a.id)
-        assert not eff_a.get("domain"), f"foreign org card leaked: {eff_a!r}"
+        # (Org A is the default org, so the earlier test's org-less org-default card does
+        # apply to it, off-gate, as it would after the restart backfill; only org B's
+        # card must stay out.)
+        eff_a, prov_a = cp.resolve(s, customer_id=cust_b.id, org_id=org_a.id)
+        assert eff_a.get("domain") != "foreign-domain", f"foreign org card leaked: {eff_a!r}"
+        assert prov_a.get("domain") in (None, "org"), prov_a
         # Resolving with org B's id DOES see it.
         eff_b, prov_b = cp.resolve(s, customer_id=cust_b.id, org_id=org_b.id)
         assert eff_b.get("domain") == "foreign-domain" and prov_b["domain"] == "customer"

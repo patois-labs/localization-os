@@ -121,7 +121,7 @@ def web_checks():
     assert "Account sign-in lock cleared." in browser.get(response.headers["location"]).text
     assert throttle.locked_seconds(owner.email) == 0
     lock(owner.email)
-    row, raw = apikeys.create_key(owner.id, "unlock test", "api docs")
+    row, raw = apikeys.create_key(owner.id, "unlock test", "api docs admin")  # #1323
     _, viewer_key = apikeys.create_key(other.id, "refused unlock", "api docs")
     denied = anonymous.post(f"/api/users/{owner.id}/unlock", headers={"X-Loc-Token": viewer_key})
     assert denied.status_code == 403 and throttle.locked_seconds(owner.email) > 0
@@ -130,7 +130,15 @@ def web_checks():
     viewer.get("/")
     csrf_for(viewer)
     assert viewer.post(f"/users/{owner.id}/unlock").status_code == 403
+    # #1610: with remote administration off an admin target is the same 404, lock kept.
     response = anonymous.post(f"/api/users/{owner.id}/unlock", headers={"X-Loc-Token": raw})
+    assert response.status_code == 404, response.text
+    assert throttle.locked_seconds(owner.email) > 0
+    settings.set_many({"remote_admin_enabled": "1"})
+    try:
+        response = anonymous.post(f"/api/users/{owner.id}/unlock", headers={"X-Loc-Token": raw})
+    finally:
+        settings.set_many({"remote_admin_enabled": "0"})
     assert response.status_code == 200, response.text
     assert throttle.locked_seconds(owner.email) == 0
     lock(owner.email)
@@ -210,7 +218,12 @@ def storage_checks():
     with patch.object(throttle, "_now", return_value=300000):
         for i in range(100):
             assert throttle.reserve(f"quota-{i}", "quota-address")
-        assert throttle.reserve("quota-over", "quota-address") == ()
+        # #957: over quota, the name is still counted, in a bounded shared overflow row.
+        over = throttle.reserve("quota-over", "quota-address")
+        assert over and over[0] == throttle._overflow_key("quota-over"), over
+        throttle.settle(over, failed=False)
+        with Session(engine) as s:
+            assert s.get(LoginThrottle, throttle._key("quota-over")) is None
     with patch.object(throttle, "_now", return_value=400000):
         throttle.purge_expired()
         with Session(engine) as s:
@@ -353,6 +366,28 @@ def round_one_checks():
 
     check("global rowless admin", global_quota)
 
+    def over_quota_lock_parity():
+        # #957: with the creation quota spent, an unknown name must still count failures
+        # and lock exactly like a real account, so a probe cannot tell them apart.
+        real = user("parity")
+
+        def twenty_then_probe(name, net):
+            for src in range(4):
+                for _ in range(5):
+                    login(name, WRONG, ip=f"198.18.{net}.{src + 1}")
+            return login(name, WRONG, ip=f"198.18.{net}.50")
+
+        a = twenty_then_probe(real.email, 95)
+        b = twenty_then_probe("fix1-ghost@example.test", 96)
+        assert a.status_code == b.status_code == 429, (a.status_code, b.status_code)
+        assert throttle.LOCK_MESSAGE in a.text and throttle.LOCK_MESSAGE in b.text
+        with Session(engine) as s:
+            assert s.get(LoginThrottle, throttle._key("fix1-ghost@example.test")) is None
+            row = s.get(LoginThrottle, throttle._overflow_key("fix1-ghost@example.test"))
+            assert row is not None and row.locked_until > throttle._now()
+
+    check("over-quota unknown name locks like a real account", over_quota_lock_parity)
+
     def directory():
         email = "fix1-directory@example.test"
         held = [throttle.reserve("fix1-alias", "198.18.92.1")]
@@ -374,7 +409,7 @@ def round_one_checks():
     throttle._insert(throttle._key(operator.email))
     browser = TestClient(app)
     assert login(operator.email, client=browser).status_code == 303
-    _, raw = apikeys.create_key(operator.id, "fix1 unlock", "api docs")
+    _, raw = apikeys.create_key(operator.id, "fix1 unlock", "api docs admin")  # #1323
 
     def recovery(door):
         target = user(door)
@@ -382,7 +417,14 @@ def round_one_checks():
             code, out, err = run_cli(["--json", "user", "unlock", target.email])
             assert code == 0, (out, err)
         elif door == "api":
-            response = browser.post(f"/api/users/{target.id}/unlock", headers={"X-Loc-Token": raw})
+            # #1610: an admin target over /api needs remote administration on.
+            settings.set_many({"remote_admin_enabled": "1"})
+            try:
+                response = browser.post(
+                    f"/api/users/{target.id}/unlock", headers={"X-Loc-Token": raw}
+                )
+            finally:
+                settings.set_many({"remote_admin_enabled": "0"})
             assert response.status_code == 200
         elif door == "web":
             browser.get("/users")
@@ -417,7 +459,7 @@ def round_one_checks():
                 s.delete(s.get(User, target.id))
                 s.commit()
             replacement = user(kind)
-            assert replacement.id == target.id, "exercise SQLite ID reuse"
+            assert replacement.id != target.id, "a deleted user's id is never reused"
         assert not throttle.known_device(cookie, security.get_by_email(target.email))
         assert not throttle.known_device(cookie, target), "stale user objects cannot revive cookies"
         if kind == "delete":

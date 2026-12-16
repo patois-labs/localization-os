@@ -48,6 +48,7 @@ Documented in: docs/architecture/image-localization.md
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import io
 import json
@@ -137,6 +138,8 @@ RING_WIDTH = 3
 VLM_CONFIDENCE_THRESHOLD = 0.65
 # Whole-image context call: downscale the long edge to this before sending.
 CONTEXT_MAX_EDGE = 1024
+# #1577: at most this many low-confidence regions of one image go to vision recognition.
+MAX_ESCALATED_REGIONS = 10
 
 _FIXTURE_KEY = "loc_tms_regions"  # PNG tEXt sidecar key the MockDetector reads
 
@@ -285,7 +288,9 @@ class MockDetector:
                         bbox=[float(v) for v in bbox],
                         polygon=row.get("polygon"),
                         angle_deg=float(row.get("angle_deg", 0.0)),
-                        confidence=float(row.get("confidence", 0.99)),
+                        # #1577: outside test mode an uploaded sidecar never decides
+                        # which regions escalate to paid vision recognition.
+                        confidence=(float(row.get("confidence", 0.99)) if config.IS_TEST else 0.99),
                         source="mock",
                     )
                 )
@@ -581,6 +586,12 @@ def _guarded_vision_call(
     if blocked:
         spend.note_trip()
         return None
+    if not spend.ref_is_free(provider):
+        # #1449: an upload's vision calls answer to the department and project budgets.
+        from app.services import jobs
+
+        if jobs.paid_ingest_refusal():
+            return None
     model = config.DEFAULT_MODELS.get(provider, "")
     if vision_call_override is not None:
         text = vision_call_override(png_bytes, prompt)
@@ -748,10 +759,21 @@ def escalate_recognition(
     live = _vision_live(provider) or (vision_call_override is not None)
     if not live:
         return regions
+    from app.services import jobs, spend
+
     im = None
+    escalated = 0
     for r in regions:
         if r.get("confidence", 1.0) >= VLM_CONFIDENCE_THRESHOLD:
             continue
+        if escalated >= MAX_ESCALATED_REGIONS or spend.would_block()[0]:
+            break
+        if (
+            not spend.ref_is_free(provider or config.DEFAULT_PROVIDER)
+            and jobs.paid_ingest_refusal()
+        ):
+            break
+        escalated += 1
         if im is None:
             im = open_raster(data).convert("RGB")
         x, y, w, h = r["bbox_axis_aligned"]
@@ -765,6 +787,7 @@ def escalate_recognition(
             )
         )
         buf = io.BytesIO()
+        crop.thumbnail((CONTEXT_MAX_EDGE, CONTEXT_MAX_EDGE))
         crop.save(buf, format="PNG")
         text = _guarded_vision_call(buf.getvalue(), _RECOGNIZE_PROMPT, provider)
         if is_vision_error(text):
@@ -836,27 +859,64 @@ def fit_text_to_box(text: str, box_w: int, box_h: int) -> dict:
     font_degraded}. Search: inner box ~75%; start size from the box; iterate
     size DOWN; at each size try normal 1.15 spacing then the tighter 1.05
     (spacing reduction BEFORE size reduction, the comic-translate order); floor
-    at MIN_FONT_SIZE and FLAG overflow — never truncate the text."""
+    at MIN_FONT_SIZE and FLAG overflow — never truncate the text, except past
+    FIT_MAX_CHARS (see there). Results are cached per (text, box), and callers get
+    their own copy. #1448: the cache key holds at most FIT_MAX_CHARS characters (plus a
+    too-long flag), never the whole region text a writer saved."""
+    text = text or ""
+    fit = _fit_text_to_box_cached(
+        text[:FIT_MAX_CHARS], len(text) > FIT_MAX_CHARS, int(box_w), int(box_h)
+    )
+    return {**fit, "lines": list(fit["lines"])}
+
+
+# Text measuring is slow (FreeType, about 25 us a character here), and image review GETs
+# fit every translated region. A region text longer than this is flagged overflow without
+# a size search and only its first FIT_MAX_CHARS characters are typeset: no image region
+# holds that much legible text, and measuring a 100k-character target on every GET pinned
+# the process (#885).
+FIT_MAX_CHARS = 500
+
+
+@functools.lru_cache(maxsize=1024)
+def _fit_text_to_box_cached(text: str, too_long: bool, box_w: int, box_h: int) -> dict:
     inner_w = max(1, int(box_w * INNER_BOX_RATIO))
     inner_h = max(1, int(box_h * INNER_BOX_RATIO))
     start = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(box_h * 0.45)))
     degraded = _font_path(text) is None
-    size = start
-    while size >= MIN_FONT_SIZE:
-        font = _load_font(text, size)
-        lines = _wrap(text, font, inner_w)
+    if too_long:
+        start = MIN_FONT_SIZE - 1  # skip the search: flagged overflow below
+
+    def _at(size: int):
+        lines = _wrap(text, _load_font(text, size), inner_w)
         if lines is not None:
             for spacing in (LINE_SPACING, TIGHT_LINE_SPACING):
-                total_h = int(size * spacing * len(lines))
-                if total_h <= inner_h:
+                if int(size * spacing * len(lines)) <= inner_h:
                     return {
                         "size": size,
-                        "lines": lines,
+                        "lines": tuple(lines),
                         "spacing": spacing,
                         "overflow": False,
                         "font_degraded": degraded,
                     }
-        size -= 1
+        return None
+
+    # The largest size that fits: binary search (a smaller font never needs more room),
+    # trying the start size first since most region texts fit at once.
+    best = _at(start) if start >= MIN_FONT_SIZE else None
+    lo, hi = MIN_FONT_SIZE, start - 1
+    while best is None and lo <= hi:
+        found = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            got = _at(mid)
+            if got is None:
+                hi = mid - 1
+            else:
+                found, lo = got, mid + 1
+        best = found
+    if best is not None:
+        return best
     # Floor: render everything at the minimum readable size, tight spacing,
     # flagged OVERFLOW (research 03: flag, never silently truncate).
     font = _load_font(text, MIN_FONT_SIZE)
@@ -865,7 +925,7 @@ def fit_text_to_box(text: str, box_w: int, box_h: int) -> dict:
         lines = [text]  # even one char over: draw it anyway, flagged
     return {
         "size": MIN_FONT_SIZE,
-        "lines": lines,
+        "lines": tuple(lines),
         "spacing": TIGHT_LINE_SPACING,
         "overflow": True,
         "font_degraded": degraded,
@@ -881,13 +941,24 @@ def _ring_median_color(im, box: tuple[int, int, int, int]) -> tuple:
     x0, y0, x1, y1 = box
     rx0, ry0 = max(0, x0 - RING_WIDTH), max(0, y0 - RING_WIDTH)
     rx1, ry1 = min(im.width, x1 + RING_WIDTH), min(im.height, y1 + RING_WIDTH)
-    px = im.load()
+    # #1057: crop only the ring's strips (O(perimeter)), never walk the whole box in
+    # Python: a full-frame region on a 25 MP image cost about a second per region.
+    # The strips hold exactly the pixels of the dilated rect outside `box`.
+    iy0, iy1 = max(ry0, y0), min(ry1, y1)  # rows that cross the erase rect
+    ix0, ix1 = max(rx0, x0), min(rx1, x1)  # its columns within the dilated rect
+    if iy0 >= iy1 or ix0 >= ix1:
+        strips = [(rx0, ry0, rx1, ry1)]  # the erase rect misses the band: all of it
+    else:
+        strips = [
+            (rx0, ry0, rx1, iy0),  # above
+            (rx0, iy1, rx1, ry1),  # below
+            (rx0, iy0, ix0, iy1),  # left
+            (ix1, iy0, rx1, iy1),  # right
+        ]
     samples = []
-    for yy in range(ry0, ry1):
-        for xx in range(rx0, rx1):
-            if x0 <= xx < x1 and y0 <= yy < y1:
-                continue  # inside the erase rect: not part of the ring
-            samples.append(px[xx, yy])
+    for sx0, sy0, sx1, sy1 in strips:
+        if sx0 < sx1 and sy0 < sy1:
+            samples.extend(im.crop((sx0, sy0, sx1, sy1)).getdata())
     if not samples:
         return (255,) * len(im.getbands())
     nch = len(samples[0]) if isinstance(samples[0], tuple) else 1
@@ -1002,6 +1073,16 @@ def is_image_fmt(fmt: str) -> bool:
 
 
 def ingest_image(session, project, filename: str, data: bytes, actor: str = "") -> object:
+    """_ingest_image inside one paid-ingest budget scope (#1449): the context brief and every
+    recognition call answer to the uploader's department and the project's budget, and what
+    they spend is booked on both meters."""
+    from app.services.jobs import paid_ingest_scope
+
+    with paid_ingest_scope(getattr(project, "id", None), actor, "image_ingest"):
+        return _ingest_image(session, project, filename, data, actor)
+
+
+def _ingest_image(session, project, filename: str, data: bytes, actor: str = "") -> object:
     """Upload seam shared by web + CLI: validate, run the one-per-image context
     call (live only; offline skips cleanly), ingest through the STANDARD
     ingest_document seam (SEGMENTED — one Segment per region sentence), then
@@ -1133,11 +1214,17 @@ def translate_image(session, doc, locale: str, actor: str = "cli") -> dict:
     from app.services import access as _access
 
     _proj = session.get(_Project, doc.project_id)
-    allowed, _remaining, msg = budgets.check(
-        dept, org_id=getattr(_proj, "org_id", None) if _access.multi_org_active() else None
-    )
+    org_id = getattr(_proj, "org_id", None) if _access.multi_org_active() else None
+    # A cheap early refusal, before the locale check (the #823 order); the reservation below
+    # is the authoritative, locked check.
+    from app.services import project_budgets
+
+    allowed, _rem, msg = budgets.check(dept, org_id=org_id)
     if not allowed:
         raise ImageLocalizationError(msg)
+    p_allowed, _p_rem, p_msg = project_budgets.project_check(doc.project_id)
+    if not p_allowed:
+        raise ImageLocalizationError(p_msg)
     present = {
         s.target_locale
         for s in session.exec(select(Segment).where(Segment.document_id == doc.id)).all()
@@ -1147,32 +1234,38 @@ def translate_image(session, doc, locale: str, actor: str = "cli") -> dict:
             f"locale {locale!r} not on document #{doc.id} "
             f"(present: {', '.join(sorted(present)) or 'none'})"
         )
+    # #1160 (#823, #503): the department and project budgets are checked under their
+    # reservation locks together with a RUNNING translate_document row carrying the estimate,
+    # so concurrent image translates cannot all pass on the same remainder; the row is settled
+    # with the stream's real tokens and booked cost (the live stream's reserve/settle shape).
+    try:
+        jid = jobs.reserve_live_translate(
+            doc.id, locale, department=dept, actor=actor, org_id=org_id
+        )
+    except jobs.LiveBudgetRefused as exc:
+        raise ImageLocalizationError(str(exc)) from exc
     stats: dict = {}
     running: dict = {}  # #364: the stream's booked USD ("cost_usd"), for the Job row only
     n = 0
-    for ev in translate.pretranslate_stream(session, doc.id, locale, stats_sink=running):
-        if ev.get("type") == "segment":
-            n += 1
-        elif ev.get("type") == "summary":
-            stats = {k: v for k, v in ev.items() if k != "type"}
+    try:
+        for ev in translate.pretranslate_stream(session, doc.id, locale, stats_sink=running):
+            if ev.get("type") == "segment":
+                n += 1
+            elif ev.get("type") == "summary":
+                stats = {k: v for k, v in ev.items() if k != "type"}
+    finally:
+        jobs.settle_live_translate(
+            jid,
+            {**stats, "cost_usd": running.get("cost_usd")} if stats else None,
+            done=n,
+            partial=running or None,
+        )
     lifecycle.mark_completed_if_done(session, doc.project_id, actor=actor)
     # #588 / #624 (same rule as #572 and #612): any region failing is a FAILED run. All
     # failed carries the first engine error; a partial failure names the failed count and
     # keeps the per-region stats (errors, first_error) on the result. Regions that landed
     # stay saved. Only a run with no error ends COMPLETED.
     dead = jobs.run_error(stats, n or None)
-    try:  # noqa: SIM105
-        jobs.record_sync_job(
-            "translate_document",
-            {"document_id": doc.id, "locale": locale},
-            actor=actor,
-            result={**stats, "cost_usd": running.get("cost_usd")} if stats else {},
-            total=n,
-            status=jobs.JobStatus.FAILED if dead else jobs.JobStatus.COMPLETED,
-            error=dead,
-        )
-    except Exception:  # noqa: S110 -- job-history row only; the translation already committed
-        pass
     if dead:
         # The web route, /api route and CLI verb all turn this into their error answer.
         raise ImageLocalizationError(

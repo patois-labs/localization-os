@@ -39,7 +39,11 @@ from app.web.deps import (
     _missing_or,
     _visibility_block,
 )
-from app.web.documents_document_level_context_o import _deleted_key_block, _fulltext_residual_reason
+from app.web.documents_document_level_context_o import (
+    _deleted_key_block,
+    _fulltext_residual_reason,
+    _hidden_key_doc,
+)
 
 # Optional add-on: reached through the extension facade (no-op when absent); name unchanged.
 llmemory = _extensions.use("memory")
@@ -134,6 +138,8 @@ def segment_save(
     blocked = _visibility_block(request, session, doc.project_id if doc else None)
     if blocked:
         return blocked
+    if _hidden_key_doc(request, session, doc):  # #1076
+        return _missing_or(request, session, JSONResponse({"ok": False}, status_code=404))
     # A-F2/B-4: a SOFT-DELETED key's value row is not writable here either. The key
     # grid renders it read-only and `keys.set_value` refuses it; without this the
     # editor was a second, silent way in (a tombstoned key emits no `value` entries,

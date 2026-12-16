@@ -252,7 +252,12 @@
             </form>
             <form method="post" action="/vendors/{{ v.id }}/dispatches/{{ d.id }}/approve-quote" class="form inline-form">
               {% include "_csrf.html" %}
+              {%- if d.quoted_cost_usd is not none %}
+              <input type="hidden" name="expected_quoted_cost_usd" value="{{ d.quoted_cost_usd }}" />
+              <input type="hidden" name="expected_quote_currency" value="{{ d.quote_currency or 'USD' }}" />
+              {%- endif %}
               <label class="small">Approve (optional amount) <input type="number" step="0.01" min="0" name="quoted_cost_usd" /></label>
+              <label>Currency <input type="text" name="currency" placeholder="USD" size="4" /></label>
               <button type="submit">Approve &amp; proceed</button>
             </form>
             <form method="post" action="/vendors/{{ v.id }}/dispatches/{{ d.id }}/decline-quote" class="form inline-form">

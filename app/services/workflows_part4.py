@@ -401,6 +401,7 @@ _DEAD_FIELD_DEFAULT = {
     "memory_mode": None,
     "doc_agent_mode": "",
     "doc_agent_chunk": None,
+    "doc_agent_options": None,
     "lqa_threshold": None,
     "parallel_group": None,
     "vendor_id": None,
@@ -641,8 +642,8 @@ def refuse_if_workflow_customer_mismatch(
     doc_customer = getattr(project, "customer_id", None) if project is not None else None
     if doc_customer is None or wf.customer_id != doc_customer:
         raise WorkflowCustomerMismatchError(
-            f"workflow {wf.id} ({wf.name}) belongs to a different customer than this "
-            f"document; use a global workflow or one of the document's own customer."
+            f"workflow {wf.id} belongs to a different customer than this document; use a "
+            "global workflow or one of the document's own customer."
         )
 
 

@@ -286,6 +286,20 @@ def save_lens(session: Session, lens, *, commit=True):
     return lens
 
 
+def lens_org_visible(lens, org_id) -> bool:
+    """The org half of the lens ring: the caller's own org's lens, or an org-less one. Under
+    multi-org an org-less lens is visible only when it is a builtin: a custom lens authored
+    before the gate went on (org NULL, never backfilled) holds one org's quality rules and must
+    not be listed to, shown to, or used as a mission gate by every other org."""
+    if lens.org_id == org_id:
+        return True
+    if lens.org_id is not None:
+        return False
+    from app.services import access
+
+    return bool(lens.builtin) or not access.multi_org_active()
+
+
 def list_lenses(session: Session, *, org_id=None, customer_id=None, include_archived=False):
     """Every lens visible to this ring (§5.6), org-level and customer-owned, seeding the builtins
     for the ring on first use (L5). Ordered builtins-first then by slug, so the four builtins head
@@ -296,7 +310,7 @@ def list_lenses(session: Session, *, org_id=None, customer_id=None, include_arch
     for row in rows:
         if not include_archived and row.archived_at is not None:
             continue
-        if row.org_id not in (None, org_id):
+        if not lens_org_visible(row, org_id):
             continue
         if row.customer_id not in (None, customer_id):
             continue
@@ -423,7 +437,7 @@ def parse_findings(text, lens, source, target) -> list[dict]:
     contract's own fields, so a judge-authored `origin`/`adjudication_outcome`/`engine_ref`
     cannot survive at all. A judge must never author its own provenance."""
     try:
-        data = llm_json.loads(text, reject=_reject_non_findings)
+        data = llm_json.loads(text, reject=_reject_non_findings, exclude=(source, target))
     except Exception as exc:  # json.JSONDecodeError and friends
         raise LensVerdictUnreadable("judge output carried no readable JSON") from exc
     data = _normalize_envelope(data, "findings", "findings")
@@ -530,7 +544,7 @@ def parse_checklist(text, lens, source, target) -> tuple[list[dict], int, int]:
     if not assertions:
         raise InvalidLensConfig("a checklist lens needs at least one assertion")
     try:
-        data = llm_json.loads(text, reject=_reject_non_results)
+        data = llm_json.loads(text, reject=_reject_non_results, exclude=(source, target))
     except Exception as exc:
         raise LensVerdictUnreadable("checklist output carried no readable JSON") from exc
     data = _normalize_envelope(data, "results", "checklist")

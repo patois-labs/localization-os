@@ -65,8 +65,9 @@ _PAIR_CTYPES = {"bold", "italic", "underline", "link"}
 # Gate (#693): the native code an <x>/<ph> stands for can itself be order-bound: an
 # UNNUMBERED printf specifier (`%s`, `%d`, `%@`) or an empty `{}` takes the next argument,
 # so moving it swaps the values. Such a code keeps ⟦xN⟧ whatever its id says.
+# #862: possessive flags; a run of zeros is not split again between flags and width.
 _ORDER_BOUND_CODE = re.compile(
-    r"%(?!\d+\$)[-+ #0']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j|I64|I32|I)?"
+    r"%(?!\d+\$)[-+ #0']*+(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j|I64|I32|I)?"
     r"[@diouxXcCsSpaAeEfFgG]|\{\}"
 )
 
@@ -119,10 +120,16 @@ def check_markup_budget(raw: bytes, what: str = "This XLIFF file") -> None:
     refuse at twice the per-document cap so only a hostile file ever trips it.
     #571 gate: elements that are not <source> (notes, inline tags, alt-trans) still each
     cost a tree node and Python work; forty markup characters per allowed segment
-    (2000000 at the default) is far above a real file and bounds the tree."""
+    (2000000 at the default) is far above a real file and bounds the tree.
+    #1209: a declared encoding that hides '<' from the byte count (UTF-7) is refused."""
+    from app.filters import zip_guard
+    from app.filters.xml_guard import check_declared_encoding
+
+    check_declared_encoding(raw, what=what)
     if (
         raw.count(b"source>") // 2 > 2 * config.MAX_DOCUMENT_SEGMENTS
         or raw.count(b"<") > 40 * config.MAX_DOCUMENT_SEGMENTS
+        or zip_guard.attribute_count(raw) > zip_guard.attribute_budget()  # #1525
     ):
         raise InputLimitError(
             f"{what} has far more units than MAX_DOCUMENT_SEGMENTS allows "

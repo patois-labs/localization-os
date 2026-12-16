@@ -546,7 +546,7 @@ def _bound_findings_block(
     return _cap_keep_fence(res, cap)
 
 
-def _resolve_step_template(session: Session, step) -> "prompts.ResolvedPrompt":
+def _resolve_step_template(session: Session, step, project=None) -> "prompts.ResolvedPrompt":
     """Resolve THIS step's effective prompt (SPEC-prompt-template-runtime), the ONE seam
     both orchestrator loops (FULL_TEXT + segmented) call so the two paths can never drift.
     Honors the owner's precedence via the pure prompts.resolve_effective_prompt: inline
@@ -564,6 +564,14 @@ def _resolve_step_template(session: Session, step) -> "prompts.ResolvedPrompt":
         from app.models import PromptTemplate
 
         tmpl = session.get(PromptTemplate, tid)
+        # #1132: a SHARED workflow's binding is checked against the RUNNING project's ring
+        # (the glossary-pin rule): another customer's or org's template is skipped as if
+        # missing, so its body never becomes this project's prompt.
+        if tmpl is not None and project is not None:
+            from app.services import access
+
+            if not access.project_can_use_glossary(project, tmpl):
+                tmpl = None
         if tmpl is not None:
             exists, body, name = True, tmpl.body, tmpl.name
     return prompts.resolve_effective_prompt(
@@ -902,14 +910,22 @@ def author_prompt(
     # truncation message -- the loud-failure contract is preserved, not swallowed.
     spec = ProviderSpec(provider=provider or config.DEFAULT_PROVIDER, model=(auth_model or None))
     start_budget = min(config.model_output_ceiling(auth_model or None), 16384)
-    res = run_completion(
-        spec,
-        meta,
-        task="author_prompt",
-        payload={"description": description},
-        tap_meta={"task_origin": "author_prompt"},
-        max_tokens=start_budget,
-    )
+    from app.services import jobs
+    from app.services.egress import CALLER_ACTOR
+
+    actor = CALLER_ACTOR.get()
+    actor = actor() if callable(actor) else actor
+    with jobs.reserved_call(
+        None, "author_prompt", text=meta, est_out=start_budget, actor=actor or "", org_id=org_id
+    ):
+        res = run_completion(
+            spec,
+            meta,
+            task="author_prompt",
+            payload={"description": description},
+            tap_meta={"task_origin": "author_prompt"},
+            max_tokens=start_budget,
+        )
     if res["error"] is not None:
         if res.get("truncated"):
             # Escalation reached the model's output ceiling and the draft STILL

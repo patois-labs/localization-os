@@ -72,7 +72,7 @@ _CURSOR_SEP = "\x1f"
 # ownership is never cached). The capture hot path is UNTOUCHED (the fingerprint catches every
 # append/rotation/sweep on the READ side); see the errata for why no per-capture index write.
 _INDEX_NAME = "runs.index.json"
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2  # 2: advanced runs carry per-incarnation "owners" (#975)
 _INDEX_TTL_S = 2.0
 # In-process cache: the last-built index, its fingerprint, the monotonic time the last build
 # FINISHED (`at`), and how long that build took (`dur`). M1: the append-throttle window is
@@ -182,6 +182,33 @@ def _rings_for(s, run_keys, user=access.UNSCOPED):
         log.warning("tap_runs._rings_for failed", exc_info=True)
         return {}
     return out
+
+
+def _adv_owner_tokens(s, run_keys):
+    """{advrun key: the AdvancedRun row's action_id ("" when unset)} for the keys whose row
+    exists. #975: AdvancedRun ids are reused on SQLite (a deleted max id comes back on the next
+    insert, even in another org), so the CURRENT row's ring must not adopt an earlier run's
+    captures. Every advanced capture carries the run's launch nonce (`meta.action_id`, a uuid4
+    or ULID minted once per run and stored as AdvancedRun.action_id), which is never reused."""
+    from sqlmodel import select
+
+    from app.models import AdvancedRun
+
+    adv = {k: _adv_id_of(k) for k in run_keys if k and _ADV_RE.match(k)}
+    ids = sorted({v for v in adv.values() if v is not None})
+    if not ids:
+        return {}
+    rows = {r.id: r for r in s.exec(select(AdvancedRun).where(AdvancedRun.id.in_(ids))).all()}
+    return {k: str(rows[aid].action_id or "") for k, aid in adv.items() if aid in rows}
+
+
+def _adv_owned(token, record_action_id) -> bool:
+    """Whether an advanced capture belongs to the current AdvancedRun row. `token` None = no
+    row (the ring check already fails that closed under scoping; unscoped readers keep seeing
+    it). A row exists: only captures stamped with ITS launch nonce are its own."""
+    if token is None:
+        return True
+    return bool(token) and str(record_action_id or "") == token
 
 
 def _ring_visible(ring, org_id, customer_id) -> bool:
@@ -618,18 +645,30 @@ def _build_index(fp):
     from app.services import prompt_tap
 
     accs = {}
+    owners = {}  # #975: advanced run key -> {launch nonce: that incarnation's _Acc}
     for rec in prompt_tap._iter_records():
-        key, kind = _run_key_of(rec.get("meta") or {})
+        meta = rec.get("meta") or {}
+        key, kind = _run_key_of(meta)
         if key is None:
             continue
         acc = accs.get(key)
         if acc is None:
             acc = accs[key] = _Acc(key, kind)
         acc.add(rec)
+        if kind == "advanced":
+            nonce = str(meta.get("action_id") or "")
+            sub = owners.setdefault(key, {}).get(nonce)
+            if sub is None:
+                sub = owners[key][nonce] = _Acc(key, kind)
+            sub.add(rec)
     runs = {}
     for key, acc in accs.items():
         summ = acc.summary()
         summ["file"] = acc.file or ""
+        if key in owners:
+            summ["owners"] = {
+                n: dict(a.summary(), file=a.file or "") for n, a in owners[key].items()
+            }
         runs[key] = summ
     from datetime import datetime
 
@@ -728,7 +767,7 @@ def _cursor_key(summ) -> str:
 def _summary_public(summ) -> dict:
     """A copy of a stored index summary with the INTERNAL `file` key dropped (it is the capture
     file location, a host detail; never part of the served payload)."""
-    return {k: v for k, v in summ.items() if k != "file"}
+    return {k: v for k, v in summ.items() if k not in ("file", "owners")}
 
 
 def list_runs_page(
@@ -762,6 +801,7 @@ def list_runs_page(
             return {"runs": [], "truncated": False, "next_cursor": None}
         with _session() as s:
             rings = _rings_for(s, list(runs_map.keys()), user)
+            tokens = _adv_owner_tokens(s, list(runs_map.keys()))
         needs_membership = user is not access.UNSCOPED and not access.can_see_all(user)
         since_s = _date_lb(since)
         until_s = _date_ub(until)
@@ -771,6 +811,11 @@ def list_runs_page(
                 continue
             if not _ring_visible(rings.get(key), org_id, customer_id):
                 continue
+            if key in tokens:
+                # #975: only the current row's own incarnation, never a reused id's past run.
+                summ = (summ.get("owners") or {}).get(tokens[key]) if tokens[key] else None
+                if summ is None:
+                    continue
             if has_failures and not summ.get("failures"):
                 continue
             ft = summ.get("first_ts") or ""
@@ -911,13 +956,17 @@ def run_detail(
             ):
                 return None
             files = _files_for(s, run_key, kind)
+            token = _adv_owner_tokens(s, [run_key]).get(run_key)
         if not _ring_visible(rings.get(run_key), org_id, customer_id):
             return None  # foreign / unknown ring -> non-enumerable 404
         recs = []
         for p in files:
             for rec in prompt_tap._iter_file(p):
-                key, _k = _run_key_of(rec.get("meta") or {})
-                if key == run_key:
+                meta = rec.get("meta") or {}
+                key, _k = _run_key_of(meta)
+                if key == run_key and (
+                    kind != "advanced" or _adv_owned(token, meta.get("action_id"))
+                ):
                     recs.append(rec)
         if not recs:
             return None  # no captures for this run (unknown / TTL-swept) -> 404

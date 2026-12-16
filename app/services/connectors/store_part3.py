@@ -18,6 +18,7 @@ from app.models import (
     TransMode,
 )
 from app.services import audit, providers, seed_caps
+from app.services import project_budgets as _project_budgets
 from app.services.connectors import egress_guard, harvest
 from app.services.connectors.base import ConnectorError, PulledItem, content_hash, fetch_cap
 from app.services.connectors.store_common import (
@@ -30,6 +31,7 @@ from app.services.connectors.store_common import (
     get,
     locale_is_active,
 )
+from app.services.connectors.store_common_leaf import target_safe
 from app.services.connectors.store_part2 import (
     _new_connector_doc,
     _refuse_archived_sync,
@@ -108,7 +110,7 @@ def pull_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
     # Generic pull gets the reactive one-shot 401 retry (see _with_oauth_retry).
     ok_pull, payload = _with_oauth_retry(cid, _do_pull, transport=transport)
     if not ok_pull:
-        msg = payload
+        msg = target_safe(payload, cid)  # #1277
         _set_status(cid, ConnStatus.ERROR, msg, tested=True)
         _log(cid, "pull", False, 0, msg, actor)
         return False, msg, 0
@@ -162,10 +164,16 @@ def pull_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
     msg = f"Pulled {len(items)} item(s) into document #{doc_id}."
     if skipped_pages:
         # #587: a page the source would not let us read is left out of the document; say so,
-        # with the count and which pages, on the run log and the connection status.
-        shown = ", ".join(
-            f"{p['id']} ({p['title']})" if p.get("title") else p["id"] for p in skipped_pages[:10]
-        )
+        # with the count and which pages, on the run log and the connection status. The id
+        # and title are the vendor's text: sanitized and capped (#748 rule, locos2 output).
+        from app.services.connectors.vendor_text import clean_vendor_text
+
+        def page(p):
+            pid = clean_vendor_text(p.get("id"), 60)
+            title = clean_vendor_text(p.get("title"), 60) if p.get("title") else ""
+            return f"{pid} ({title})" if title else pid
+
+        shown = ", ".join(page(p) for p in skipped_pages[:10])
         more = f" and {len(skipped_pages) - 10} more" if len(skipped_pages) > 10 else ""
         msg += (
             f" Skipped {len(skipped_pages)} page(s) that could not be read: {shown}{more}."
@@ -220,6 +228,7 @@ def push_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
                         field=u["field"],
                         text=sg.target_text,
                         title=u.get("title", ""),
+                        source_text=sg.source_text,
                     )
                 )
     if not items:
@@ -238,13 +247,64 @@ def push_connection(cid: int, actor: str = "", transport=None) -> tuple[bool, st
         count, msg = build_fresh(cid, transport).push(items)
         ok = count > 0
     except Exception as e:
-        msg, ok, count = f"{type(e).__name__}: {e}", False, 0
+        msg, ok, count = target_safe(f"{type(e).__name__}: {e}", cid), False, 0  # #1277
     _set_status(cid, ConnStatus.CONNECTED if ok else ConnStatus.ERROR, msg, synced=ok)
     _log(cid, "push", ok, count, msg, actor)
     return ok, msg, count
 
 
-def dynamic_translate(
+def _pinned_jobs(jobs, src_field: str, pattern: str, cfg: dict, skipped: list) -> list:
+    """Explicit webhook jobs, kept only when the target column is one the connection's own
+    convention would pick for that language (naming_pattern, or the configured target_field)
+    and is never the source column (#1276). Anything else is skipped and reported, so a caller
+    cannot have machine translation written over an arbitrary column of the table."""
+    from app.services.connectors.airtable import detect_targets
+
+    cfg_target = str(cfg.get("target_field") or "").strip()
+    out: list = []
+    for j in jobs if isinstance(jobs, list) else []:
+        if not isinstance(j, dict):
+            continue
+        f = str(j.get("target_field") or "").strip()
+        loc = str(j.get("locale") or "").strip()
+        hit = detect_targets(src_field, [f], pattern) if f else []
+        ok = (
+            f
+            and f != src_field
+            and (
+                any(d_loc.lower() == loc.replace("_", "-").lower() for _n, d_loc in hit)
+                or f == cfg_target
+            )
+        )
+        if ok:
+            out.append(j)
+        else:
+            skipped.append(
+                {
+                    "field": f[:200],
+                    "type": None,
+                    "locale": loc[:40],
+                    "reason": (
+                        "not a target column of this connection (it must follow the naming "
+                        "pattern for its language and is never the source column)."
+                    ),
+                }
+            )
+    return out
+
+
+def dynamic_translate(cid: int, *args, **kwargs) -> tuple[bool, str, dict]:
+    """The Airtable convention-driven run (see _dynamic_translate), pinned to the connection
+    row it starts with: after a long MT phase a deleted connection's reused id (another
+    org's connection on SQLite) reads as missing, so its token, status and history are never
+    touched (security, #1275)."""
+    from app.services.connectors import run_ctx
+
+    with run_ctx.pinned(get(cid)):
+        return _dynamic_translate(cid, *args, **kwargs)
+
+
+def _dynamic_translate(
     cid: int,
     base_id: str | None = None,
     table: str | None = None,
@@ -369,7 +429,7 @@ def dynamic_translate(
                 for f, loc in detect_targets(src_field, list(detailed.keys()), pattern)
             ]
             if not jobs
-            else list(jobs)
+            else _pinned_jobs(jobs, src_field, pattern, cfg, skipped_fields)
         )
         # Connected projects: a project with a content source decides its own languages. A
         # column whose language is not on the project's active list (stopped, or never added)
@@ -696,6 +756,8 @@ def dynamic_translate(
     try:
         with Session(engine) as s:
             for loc in locales:
+                # #1135, #1292: re-checked before each locale, not once for the whole run.
+                _project_budgets.connector_record_gate(doc_id)
                 stats = translate.pretranslate_document(s, doc_id, loc)
                 translated += stats.get("translated", 0)
     except providers.DeadEngineError as e:
@@ -738,6 +800,13 @@ def dynamic_translate(
             from app.services.connectors.airtable import decode_cell
 
             decoded = decode_cell(sg.target_text, u.get("ctx") or {})
+            from app.filters.md_safety import inert_field
+
+            decoded = inert_field(
+                u.get("src_raw") or "",
+                decoded,
+                markdown=(u.get("ctx") or {}).get("kind") == "rich",
+            )
             is_sel = bool(u.get("typecast"))
             target_map = updates_select if is_sel else updates_plain
             target_map.setdefault(u["ext_id"], {})[u["write_field"]] = decoded
@@ -765,6 +834,8 @@ def dynamic_translate(
     # (potentially minutes-long) MT phase above. Re-mint and REBUILD the connector
     # for the write so the write-back uses a fresh token, not the stale one the
     # fetch instance still holds. (Token connections: build_fresh is a no-op refresh.)
+    if get(cid) is None:  # #1275: deleted during MT (a reused id reads as missing)
+        return False, "The connection was deleted during the run; nothing was written back.", {}
     at = build_fresh(cid, transport)
     failed_plain: set = set()
     failed_select: set = set()

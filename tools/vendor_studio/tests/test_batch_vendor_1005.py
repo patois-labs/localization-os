@@ -83,7 +83,7 @@ def _session_role(c):
     ],
 )
 def test_apikey_login_binds_role_to_the_keys_real_role(env, monkeypatch, main_role, studio_role):
-    c, r = _login(monkeypatch, {"ok": True, "role": main_role})
+    c, r = _login(monkeypatch, {"ok": True, "role": main_role, "sees_all_projects": True})
     assert r.status_code == 303
     assert _session_role(c) == studio_role
 
@@ -108,7 +108,9 @@ def test_apikey_login_fails_closed_for_unknown_or_unmapped_role(env, monkeypatch
 
 @pytest.mark.parametrize("status", [401, 403, 404, 500, 503])
 def test_apikey_login_fails_closed_on_non_2xx_account_answer(env, monkeypatch, status):
-    c, r = _login(monkeypatch, {"ok": True, "role": "admin"}, status=status)
+    c, r = _login(
+        monkeypatch, {"ok": True, "role": "admin", "sees_all_projects": True}, status=status
+    )
     assert r.status_code == 403
     assert not [ck for ck in c.cookies.jar if ck.name == security.COOKIE_NAME]
 
@@ -117,6 +119,55 @@ def test_apikey_login_fails_closed_on_ok_false_body(env, monkeypatch):
     c, r = _login(monkeypatch, {"ok": False, "role": "admin"})
     assert r.status_code == 403
     assert not [ck for ck in c.cookies.jar if ck.name == security.COOKIE_NAME]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # #919: a customer-bound or project-scoped account (sees_all_projects false), and an
+        # older main app that does not state the ring, never get a Studio session: Studio
+        # has no customer or project ring of its own.
+        {"ok": True, "role": "translator", "sees_all_projects": False},
+        {"ok": True, "role": "linguist", "sees_all_projects": False},
+        {"ok": True, "role": "manager", "sees_all_projects": False},
+        {"ok": True, "role": "admin"},
+        {"ok": True, "role": "admin", "sees_all_projects": "true"},
+    ],
+)
+def test_apikey_login_refuses_a_confined_account(env, monkeypatch, body):
+    c, r = _login(monkeypatch, body)
+    assert r.status_code == 403
+    assert not [ck for ck in c.cookies.jar if ck.name == security.COOKIE_NAME]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+    ],
+)
+def test_apikey_login_refuses_a_cross_site_post(env, monkeypatch, headers):
+    """Login CSRF: a cross-site page must not sign the victim's browser into a Studio
+    session bound to the attacker's key. Refused before the key is checked."""
+    seen = _stub_account(monkeypatch, body={"ok": True, "role": "admin", "sees_all_projects": True})
+    from vstudio.app import app
+
+    c = TestClient(app)
+    r = c.post("/login/apikey", data={"api_key": "lsu_k"}, headers=headers, follow_redirects=False)
+    assert r.status_code == 403
+    assert not seen.get("url"), "the key was checked for a cross-site post"
+    assert not [ck for ck in c.cookies.jar if ck.name == security.COOKIE_NAME]
+    # the Studio's own login form still works
+    r = c.post(
+        "/login/apikey",
+        data={"api_key": "lsu_k"},
+        headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
 
 
 def test_apikey_login_fails_closed_on_timeout(env, monkeypatch):
@@ -146,7 +197,7 @@ def test_apikey_login_fails_closed_on_timeout(env, monkeypatch):
 
 
 def test_apikey_login_asks_the_account_endpoint_not_languages(env, monkeypatch):
-    seen = _stub_account(monkeypatch, body={"ok": True, "role": "admin"})
+    seen = _stub_account(monkeypatch, body={"ok": True, "role": "admin", "sees_all_projects": True})
     from vstudio.app import app
 
     TestClient(app).post("/login/apikey", data={"api_key": "lsu_k"}, follow_redirects=False)
@@ -204,7 +255,7 @@ def test_self_assigned_role_in_persona_request_is_ignored(env, granted):
 
 
 def test_apikey_translator_cannot_persona_up_to_pm(env, monkeypatch):
-    c, r = _login(monkeypatch, {"ok": True, "role": "translator"})
+    c, r = _login(monkeypatch, {"ok": True, "role": "translator", "sees_all_projects": True})
     assert r.status_code == 303
     c.post("/persona", data={"role": "PM"}, follow_redirects=False)
     assert _session_role(c) == "Translator"

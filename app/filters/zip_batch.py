@@ -16,7 +16,9 @@ Untrusted input, so:
     links, OS junk (`__MACOSX/`, `.DS_Store`, `Thumbs.db`, `desktop.ini`), case-insensitive
     duplicate paths, members over MAX_UPLOAD_BYTES, or unsupported formats; every one of
     those is LISTED in the result with a reason, never silently dropped;
-  * more than ZIP_BATCH_MAX_DOCUMENTS supported members refuses the whole archive.
+  * more than ZIP_BATCH_MAX_DOCUMENTS documents refuses the whole archive (#871: a Trados
+    package member counts one document per target file, and the .sdlproj copies its
+    documents keep count against ZIP_MAX_UNCOMPRESSED_BYTES across the archive).
 
 The member's folder path is kept: the document name is the path with `/` written as `__`
 (a document name may not carry a path, issue #142), and the real relative path is stamped
@@ -133,6 +135,7 @@ def expand(data: bytes, archive: str = "upload.zip") -> ZipBatch:
     zip_guard.check(data, label="ZIP archive", duplicates=False, links=False)
     batch = ZipBatch(batch_id=uuid.uuid4().hex[:12], archive=archive)
     seen: set[str] = set()
+    documents = copies = 0  # #871
     with zf:
         for info in zf.infolist():
             raw = info.filename
@@ -167,15 +170,40 @@ def expand(data: bytes, archive: str = "upload.zip") -> ZipBatch:
             if reason:
                 batch.skipped.append({"path": path, "reason": reason})
                 continue
-            if len(batch.members) >= config.ZIP_BATCH_MAX_DOCUMENTS:
+            body = zf.read(info)
+            weight, copied = _document_cost(ext, body)
+            documents += weight
+            copies += copied
+            if documents > config.ZIP_BATCH_MAX_DOCUMENTS:
                 raise InputLimitError(
                     "This ZIP archive holds more than "
-                    f"{config.ZIP_BATCH_MAX_DOCUMENTS} supported files "
-                    "(ZIP_BATCH_MAX_DOCUMENTS). Split it into smaller archives. "
-                    "It was not processed."
+                    f"{config.ZIP_BATCH_MAX_DOCUMENTS} documents (supported files, and one per "
+                    "target file of a Trados package) (ZIP_BATCH_MAX_DOCUMENTS). Split it into "
+                    "smaller archives. It was not processed."
                 )
-            batch.members.append(ZipMember(path=path, name=document_name(path), data=zf.read(info)))
+            if copies > config.ZIP_MAX_UNCOMPRESSED_BYTES:
+                raise InputLimitError(
+                    "The Trados packages in this ZIP archive would store their .sdlproj files "
+                    f"more than {config.ZIP_MAX_UNCOMPRESSED_BYTES} bytes in all (one copy per "
+                    "target file). Split it into smaller archives. It was not processed."
+                )
+            batch.members.append(ZipMember(path=path, name=document_name(path), data=body))
     return batch
+
+
+def _document_cost(ext: str, body: bytes) -> tuple[int, int]:
+    """(documents, stored .sdlproj copy bytes) one member creates: a Trados package one
+    document per target file (sdl_package.ingest_package), anything else one. A package
+    that cannot be read counts as one: its import is refused and listed."""
+    from app.filters import sdl_package
+
+    if ext not in sdl_package.PACKAGE_EXTS:
+        return 1, 0
+    try:
+        info = sdl_package.inspect(body)
+    except (InputLimitError, ValueError, zipfile.BadZipFile, OSError):
+        return 1, 0
+    return len(info.targets), sdl_package.manifest_copy_bytes(info)
 
 
 def stamp(batch: ZipBatch, member: ZipMember) -> dict:

@@ -377,6 +377,7 @@ ENTITY_REGISTRY: tuple = (
         parent_col="connection_id",
         history="full",
         scrub_cols=frozenset({"message"}),
+        admin_only=True,  # #816: admin-only on its own routes
     ),
     Extractor(
         "webhook_event",
@@ -385,6 +386,7 @@ ENTITY_REGISTRY: tuple = (
         "parent_fk",
         parent_col="connection_id",
         history="full",
+        admin_only=True,  # #816: admin-only on its own routes
     ),
     Extractor(
         "tap_action",
@@ -395,6 +397,7 @@ ENTITY_REGISTRY: tuple = (
         provenance_col="project_id",
         history="full",
         scrub_cols=frozenset({"manifest", "totals"}),
+        admin_only=True,  # #816: admin-only on its own routes
     ),
     Extractor(
         "tap_run",
@@ -405,6 +408,7 @@ ENTITY_REGISTRY: tuple = (
         cursor_type=str,
         history="full",
         scrub_cols=frozenset({"detail"}),
+        admin_only=True,  # #816: admin-only on its own routes
     ),
     Extractor(
         "databricks_export_run",
@@ -555,7 +559,14 @@ ENTITY_REGISTRY: tuple = (
         global_bearing=True,
         scrub_cols=frozenset({"description"}),
     ),
-    Extractor("routing_rule", RoutingRule, "cust_or_proj", "own_customer", global_bearing=True),
+    Extractor(
+        "routing_rule",
+        RoutingRule,
+        "cust_or_proj",
+        "own_customer",
+        global_bearing=True,
+        admin_only=True,
+    ),
     Extractor(
         "query_thread",
         QueryThread,
@@ -614,8 +625,9 @@ ENTITY_REGISTRY: tuple = (
         drop_cols=frozenset({"secret_enc"}),
         scrub_cols=frozenset({"last_message"}),
         url_cols=frozenset({"endpoint_url"}),  # #217: legacy URL userinfo stripped
+        admin_only=True,  # #816: admin-only on its own routes
     ),
-    Extractor("vendor_customer", VendorCustomer, "customer_col", "own_customer"),
+    Extractor("vendor_customer", VendorCustomer, "customer_col", "own_customer", admin_only=True),
     Extractor(
         "vendor_dispatch",
         VendorDispatch,
@@ -623,9 +635,17 @@ ENTITY_REGISTRY: tuple = (
         "own_customer",
         drop_cols=frozenset({"claim_token"}),
         scrub_cols=frozenset({"rework_feedback", "last_error"}),
+        admin_only=True,  # #816: admin-only on its own routes
     ),
     Extractor("department_budget", DepartmentBudget, "org_col", "own_org", ws_only=True),
-    Extractor("project_budget", ProjectBudget, "project_col", "parent_fk", parent_col="project_id"),
+    Extractor(
+        "project_budget",
+        ProjectBudget,
+        "project_col",
+        "parent_fk",
+        parent_col="project_id",
+        admin_only=True,
+    ),
     Extractor(
         "custom_field_def", CustomFieldDef, "customer_col", "own_customer", global_bearing=True
     ),
@@ -941,7 +961,7 @@ def _csv_cell(v):
 # §8.2 The admin audit slice (D4/LAW5) -- workspace + admin only, emitted RAW (LAW3 carve-out
 # DX-08), chain-verified so a downstream store can re-verify the tamper-evident chain.
 # --------------------------------------------------------------------------------------
-def _write_audit_slice(zf, scope: ResolvedScope, members: list) -> dict:
+def _write_audit_slice(zf, scope: ResolvedScope, members: list, *, host: bool = False) -> dict:
     """Append `audit.jsonl` for a workspace export: `audit.iter_export` yields SIEM-ready dicts
     (each carrying `prev_hash`/`row_hash`) confined to the caller-org's actors, emitted RAW
     (LAW3 carve-out DX-08 -- scrubbing would break `row_hash` re-verification, the slice's whole
@@ -979,6 +999,10 @@ def _write_audit_slice(zf, scope: ResolvedScope, members: list) -> dict:
     )
     if stream_err is not None:
         raise stream_err
+    if access.multi_org_active() and not host:
+        # #1322/#1440: the chain spans every org (row count, first broken id), so under
+        # multi-org its verification is a host read; an org admin's slice carries none.
+        return {"included": True, "rows": nrows, "chain_verify": None}
     ok, checked, first_bad_id = audit.verify_chain()
     return {
         "included": True,

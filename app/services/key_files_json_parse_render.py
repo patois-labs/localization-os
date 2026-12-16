@@ -34,6 +34,7 @@ from app.services.key_files_po_parse_render import (
     _scalar,
     _take_json_meta,
     check_key_count,
+    check_key_parent_path,
     check_key_records,
     parse_po_keys,
 )
@@ -89,6 +90,8 @@ def flatten_json(obj, *, sep: str = NESTED_SEP, notes: list | None = None) -> li
         if isinstance(node, dict):
             if not node and path:
                 _note(f"{path}: dropped an empty object (it holds no translatable string)")
+            if node:
+                check_key_parent_path(path)  # before every child copies it (#887)
             for k, v in node.items():
                 seg = str(k)
                 if _UNREPRESENTABLE_SEGMENT.match(seg):
@@ -109,6 +112,8 @@ def flatten_json(obj, *, sep: str = NESTED_SEP, notes: list | None = None) -> li
         if isinstance(node, list):
             if not node and path:
                 _note(f"{path}: dropped an empty array (it holds no translatable string)")
+            if node:
+                check_key_parent_path(path)  # before every child copies it (#887)
             for i, v in enumerate(node):
                 child = (path + sep + str(i)) if path else str(i)
                 _walk(v, child, "%s[%d]" % (origin, i))  # noqa: UP031

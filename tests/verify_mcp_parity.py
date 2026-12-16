@@ -989,7 +989,9 @@ def app_scope_vocabulary() -> set:
             text = fh.read()
         for pattern in patterns:
             scopes.update(pattern.findall(text))
-    return scopes
+    # A closed scope (#1101: scim) is checked only to REFUSE the key on /api, so no tool can
+    # ever need it: it is not part of the vocabulary a tool's scope is drawn from.
+    return scopes - set(apikeys.CLOSED_SCOPES)
 
 
 def field_problems(tools, families, tiers, scopes, gate_keys) -> list:
@@ -1084,10 +1086,11 @@ def server_signature_gaps(server_source: str, tools) -> dict:
         if tool.name not in params:
             continue  # not shipped yet -- not a divergence
         declared = set((tool.input_schema or {}).get("properties") or {})
-        if tool.tier == "spend":
+        if tool.tier == "spend" or tool.name == "manage_install":
             # #757: `plan_id` is consumed by _dispatch before the handler runs (spend
             # tools only), so it is declared but never a handler parameter. Named, not
-            # derived, so no other property can hide behind this exemption.
+            # derived, so no other property can hide behind this exemption. #838:
+            # manage_install's billing action (jev_try, registry.SPEND_ACTIONS) too.
             declared -= {"plan_id"}
         actual = set(params[tool.name])
         missing = sorted(declared - actual)

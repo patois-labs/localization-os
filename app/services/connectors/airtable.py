@@ -177,12 +177,12 @@ def decode_cell(mt_text: str, ctx: dict) -> str:
 def webhook_changed_record_ids(payload: dict) -> list[str]:
     """Just the record ids a webhook payload names (THIN-payload intake contract —
     the job re-fetches content). Deduped, order-preserving."""
-    ids: list[str] = []
+    ids: dict[str, None] = {}  # #1352: insertion-ordered set, linear dedup
     for rec in parse_webhook_changed(payload):
         rid = str(rec.get("record_id") or "").strip()
-        if rid and rid not in ids:
-            ids.append(rid)
-    return ids
+        if rid:
+            ids.setdefault(rid)
+    return list(ids)
 
 
 def webhook_source_changed_record_ids(
@@ -204,7 +204,7 @@ def webhook_source_changed_record_ids(
     downstream written-hash guard + name-based source read decide. Deduped,
     order-preserving. Defensive: a malformed payload yields []."""
     src = source_field_ids or set()
-    ids: list[str] = []
+    ids: dict[str, None] = {}  # #1352: insertion-ordered set, linear dedup
     for rec in parse_webhook_changed(payload):
         rid = str(rec.get("record_id") or "").strip()
         if not rid or rid in ids:
@@ -213,8 +213,8 @@ def webhook_source_changed_record_ids(
             changed = set((rec.get("fields") or {}).keys())
             if not (changed & src):
                 continue  # only target/other columns changed -> skip (echo)
-        ids.append(rid)
-    return ids
+        ids[rid] = None
+    return list(ids)
 
 
 # Register the verifier + the thin-payload changed-ids extractor on the generalized

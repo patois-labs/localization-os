@@ -60,3 +60,30 @@
 
   items.forEach(function (li) { setTimeout(function () { poll(li); }, 1000); });
 })();
+
+/* #911: a large TM import is posted with the X-CSRF-Token header. The server no longer
+   reads a TMX-sized multipart body into memory to find the form's csrf_token field, so
+   a file past the ordinary upload size has to carry the token in the header. */
+(function () {
+  'use strict';
+  var form = document.querySelector('form[data-tm-import-form]');
+  if (!form || !window.fetch || !window.FormData) return;
+  var BIG = 8 * 1024 * 1024;
+  form.addEventListener('submit', function (ev) {
+    var input = form.querySelector('input[type="file"]');
+    var file = input && input.files && input.files[0];
+    if (!file || file.size <= BIG) return;  // small files: the ordinary form post
+    ev.preventDefault();
+    fetch(form.action, {
+      method: 'POST',
+      body: new FormData(form),
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': window.CSRF_TOKEN || '' }  // # pregate: allow-secret CSRF header name, value from the page
+    }).then(function (resp) {
+      if (resp.redirected) { window.location.assign(resp.url); return null; }
+      return resp.text().then(function (html) {
+        document.open(); document.write(html); document.close();
+      });
+    });
+  });
+})();

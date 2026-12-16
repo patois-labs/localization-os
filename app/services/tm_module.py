@@ -209,10 +209,34 @@ def _scope_clause(visible_pids):
     return SegmentTM.project_id.in_(list(visible_pids))
 
 
+def hidden_key_tm_clause():
+    """#1145: a SegmentTM predicate that drops rows sourced from keys hidden from
+    translators. A TM row carries no key link, so a row is dropped when its project holds a
+    live hidden key whose value segment has the same source text. Read-time, so a key hidden
+    AFTER its value was approved is covered too; a non-key row with identical source text in
+    that project is dropped as well (fail closed)."""
+    from sqlalchemy import and_, exists
+
+    from app.models import Document, Segment, StringKey
+
+    return ~exists().where(
+        and_(
+            Segment.key_id == StringKey.id,
+            StringKey.is_hidden.is_(True),
+            # #1312: no deleted_at test, so a soft-deleted hidden key's rows stay hidden.
+            StringKey.project_id == SegmentTM.project_id,
+            Segment.document_id == Document.id,
+            Document.project_id == SegmentTM.project_id,
+            Segment.source_text == SegmentTM.source_text,
+        )
+    )
+
+
 def _apply_filters(
     stmt,
     *,
     visible_pids=None,
+    hide_hidden_keys=False,
     source_locale=None,
     target_locale=None,
     project_id=None,
@@ -240,6 +264,8 @@ def _apply_filters(
     scope = _scope_clause(visible_pids)
     if scope is not None:
         stmt = stmt.where(scope)
+    if hide_hidden_keys:
+        stmt = stmt.where(hidden_key_tm_clause())
     if source_locale:
         stmt = stmt.where(SegmentTM.source_locale == source_locale)
     if target_locale:
@@ -350,13 +376,23 @@ def list_entries(
     }
 
 
-def get_entry(session: Session, entry_id: int, visible_pids=None) -> SegmentTM | None:
+def get_entry(
+    session: Session, entry_id: int, visible_pids=None, *, hide_hidden_keys=False
+) -> SegmentTM | None:
     """Fetch one TM entry only if it is in the caller's scope (else None -> 404).
-    The single read-authz seam for a single-entry route/command."""
+    The single read-authz seam for a single-entry route/command. `hide_hidden_keys`
+    (#1145): a row sourced from a key hidden from translators reads as missing."""
     e = session.get(SegmentTM, entry_id)
     if e is None:
         return None
     if visible_pids is not None and e.project_id not in set(visible_pids):
+        return None
+    if hide_hidden_keys and (
+        session.exec(
+            select(SegmentTM.id).where(SegmentTM.id == e.id, hidden_key_tm_clause())
+        ).first()
+        is None
+    ):
         return None
     return e
 
@@ -391,6 +427,7 @@ def edit_entry(
     actor: str = "system",
     ip: str = "",
     acknowledge_placeholder_loss: bool = False,
+    hide_hidden_keys: bool = False,
 ) -> SegmentTM | None:
     """Edit the TARGET text of one TM entry IN PLACE (scoped), audited old->new.
 
@@ -422,7 +459,8 @@ def edit_entry(
     Returns the updated entry, None when it is missing / out of scope (route 404s)."""
     from app.services import audit, quality
 
-    e = get_entry(session, entry_id, visible_pids=visible_pids)
+    # #1311: a row the caller may not read (a hidden key's) is not editable either.
+    e = get_entry(session, entry_id, visible_pids=visible_pids, hide_hidden_keys=hide_hidden_keys)
     if e is None:
         return None
     text = (new_target or "").strip()
@@ -473,14 +511,16 @@ def edit_entry(
 
 
 # --- stats summary ------------------------------------------------------------
-def stats(session: Session, visible_pids=None, top_n: int = 5) -> dict:
+def stats(session: Session, visible_pids=None, top_n: int = 5, *, hide_hidden_keys=False) -> dict:
     """Cheap aggregate summary for the page header: total entries, per-pair counts,
     used-vs-never-used split, top-used entries, oldest/newest created. All bounded
-    aggregate queries (no full-table load into python)."""
+    aggregate queries (no full-table load into python). `hide_hidden_keys` (#1311): rows
+    of keys hidden from translators are left out, the same as list_entries."""
     scope = _scope_clause(visible_pids)
 
     def _scoped(stmt):
-        return stmt.where(scope) if scope is not None else stmt
+        stmt = stmt.where(scope) if scope is not None else stmt
+        return stmt.where(hidden_key_tm_clause()) if hide_hidden_keys else stmt
 
     total = session.exec(_scoped(select(func.count()).select_from(SegmentTM))).one()
     used = session.exec(
@@ -552,10 +592,12 @@ def _forget_counts(project_id=None) -> None:
     tm_counts.invalidate(project_id)
 
 
-def delete_entry(session: Session, entry_id: int, visible_pids=None) -> bool:
+def delete_entry(
+    session: Session, entry_id: int, visible_pids=None, *, hide_hidden_keys=False
+) -> bool:
     """Delete ONE TM entry (scoped) + its semantic embedding. Returns True on delete,
     False if the entry is missing or out of scope (the route/command 404s)."""
-    e = get_entry(session, entry_id, visible_pids=visible_pids)
+    e = get_entry(session, entry_id, visible_pids=visible_pids, hide_hidden_keys=hide_hidden_keys)
     if e is None:
         return False
     _invalidate_embeddings(session, [e.id])
@@ -606,7 +648,12 @@ def strict_bulk_filters(raw: dict) -> dict:
             return None
         if not isinstance(v, str):
             raise BulkDeleteRefused(f"{name} must be text.")
-        return v.strip() or None
+        v = v.strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
+            # #1336: a browser posts a hidden field's LF back as CRLF, so a filter with a line
+            # break would delete different rows from the ones the confirm banner counted.
+            raise BulkDeleteRefused(f"{name} may not contain line breaks or control characters.")
+        return v or None
 
     def _count(name):
         v = raw.get(name)
@@ -756,6 +803,10 @@ def _ft_scope_clause(visible_pids):
     return FullTextTM.project_id.in_(list(visible_pids))
 
 
+#: #1320: TM rows scanned per page by scrub_hedges.
+_SCRUB_PAGE = 2000
+
+
 def scrub_hedges(
     session: Session,
     *,
@@ -764,6 +815,7 @@ def scrub_hedges(
     visible_pids=None,
     project_id=None,
     scope_label: str | None = None,
+    hide_hidden_keys: bool = False,
 ) -> dict:
     """Scan BOTH stored-TM targets — segment TM (SegmentTM) and full-text TM
     (FullTextTM) — for refusal / meta-assistant HEDGES and, on `apply`, quarantine
@@ -788,42 +840,54 @@ def scrub_hedges(
     vocabulary mid-string is not matched, so it is not deleted.
 
     Scoped through project_id like every other tm_module query: `visible_pids` (org /
-    membership / customer confinement) and an optional single-`project_id` filter."""
+    membership / customer confinement) and an optional single-`project_id` filter.
+    `hide_hidden_keys` (#1477, a caller below manager) leaves rows sourced from keys hidden
+    from translators out of both the dry run and the delete, as on every other TM door."""
     from app.models import FullTextTM
     from app.services import audit, refusal
 
-    seg_hits: list[dict] = []
-    seg_stmt = _apply_filters(select(SegmentTM), visible_pids=visible_pids, project_id=project_id)
-    for e in session.exec(seg_stmt).all():
-        if refusal.is_refusal(e.target_text):
-            seg_hits.append(
-                {
-                    "id": e.id,
-                    "kind": "segment",
-                    "project_id": e.project_id,
-                    "pair": f"{e.source_locale}->{e.target_locale}",
-                    "sample": (e.target_text or "")[:80],
-                }
-            )
+    def scan(model, stmt, kind):
+        # #1320: page through plain columns by id, never every row as an ORM object at once.
+        hits, last = [], 0
+        while True:
+            page = session.exec(
+                stmt.where(model.id > last).order_by(model.id).limit(_SCRUB_PAGE)
+            ).all()
+            for eid, pid, src, tgt, text in page:
+                if refusal.is_refusal(text):
+                    hits.append(
+                        {
+                            "id": eid,
+                            "kind": kind,
+                            "project_id": pid,
+                            "pair": f"{src}->{tgt}",
+                            "sample": (text or "")[:80],
+                        }
+                    )
+            if len(page) < _SCRUB_PAGE:
+                return hits
+            last = page[-1][0]
 
-    ft_hits: list[dict] = []
-    ft_stmt = select(FullTextTM)
+    def columns(model):
+        return select(
+            model.id, model.project_id, model.source_locale, model.target_locale, model.target_text
+        )
+
+    seg_stmt = _apply_filters(
+        columns(SegmentTM),
+        visible_pids=visible_pids,
+        project_id=project_id,
+        hide_hidden_keys=hide_hidden_keys,
+    )
+    seg_hits: list[dict] = scan(SegmentTM, seg_stmt, "segment")
+
+    ft_stmt = columns(FullTextTM)
     ft_scope = _ft_scope_clause(visible_pids)
     if ft_scope is not None:
         ft_stmt = ft_stmt.where(ft_scope)
     if project_id is not None:
         ft_stmt = ft_stmt.where(FullTextTM.project_id == project_id)
-    for e in session.exec(ft_stmt).all():
-        if refusal.is_refusal(e.target_text):
-            ft_hits.append(
-                {
-                    "id": e.id,
-                    "kind": "full_text",
-                    "project_id": e.project_id,
-                    "pair": f"{e.source_locale}->{e.target_locale}",
-                    "sample": (e.target_text or "")[:80],
-                }
-            )
+    ft_hits: list[dict] = scan(FullTextTM, ft_stmt, "full_text")
 
     matched = len(seg_hits) + len(ft_hits)
     deleted = 0

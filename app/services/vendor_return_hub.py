@@ -6,6 +6,7 @@ Documented in: docs/architecture/vendor-outsourcing.md
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 
 from sqlmodel import Session
@@ -188,8 +189,8 @@ def check_contract(leg: VendorDispatch, payload: dict) -> list[dict]:
     loc = payload.get("target_locale")
     if loc is not None and str(loc).strip() and str(loc).strip() != (leg.target_locale or ""):
         raise ReturnContractError(
-            f"return target_locale {str(loc).strip()!r} does not match dispatch "
-            f"{leg.id}'s locale {leg.target_locale!r}; the WHOLE return is refused."
+            f"return target_locale {str(loc).strip()!r} does not match the locale of "
+            f"dispatch {leg.id}, {leg.target_locale!r}; the WHOLE return is refused."
         )
     # F-MED-3: the leg is chosen by the HEADER claim token (webhook) or the arg/body token
     # (manual); the signature only proves the VENDOR's secret, not WHICH leg. The embedded
@@ -280,7 +281,28 @@ def check_contract(leg: VendorDispatch, payload: dict) -> list[dict]:
     return units
 
 
-def admit_return(
+_ADMIT_LOCK = threading.Lock()
+_ADMITTING: set[int] = set()
+
+
+def admit_return(session, leg, payload, *, actor="system", transport="manual", resume="async"):
+    """#1627: refuse concurrent copies before the per-unit pass (process-local).
+
+    The completion CAS remains the cross-process integrity backstop.
+    """
+    lid = leg.id
+    with _ADMIT_LOCK:
+        if lid in _ADMITTING:
+            raise ReturnStateError("Another return for this dispatch is being processed.")
+        _ADMITTING.add(lid)
+    try:
+        return _admit_return(session, leg, payload, actor=actor, transport=transport, resume=resume)
+    finally:
+        with _ADMIT_LOCK:
+            _ADMITTING.discard(lid)
+
+
+def _admit_return(
     session: Session,
     leg: VendorDispatch,
     payload,
@@ -488,6 +510,28 @@ def admit_return(
         # so the package is KEPT (the operator can still download the correct file). Single-
         # sourced lifecycle (vendor_dispatch._clear_or_keep_frozen).
         vendor_dispatch._clear_or_keep_frozen(leg, VendorDispatchStatus.RETURNED)
+    else:
+        # Security (#983): a PARTIAL return is a compare-and-set too.
+        # A partial prepared from a leg read before a concurrent COMPLETING return committed
+        # would otherwise rewrite the RETURNED leg's ledger (outstanding ids, actual cost) and
+        # its segments after the run resumed. The no-op UPDATE matches only a row still
+        # DISPATCHED and holds the row's write lock until the commit below.
+        from sqlalchemy import update as _sa_update
+
+        res = session.execute(
+            _sa_update(VendorDispatch)
+            .where(
+                VendorDispatch.id == leg.id,
+                VendorDispatch.status == VendorDispatchStatus.DISPATCHED,
+            )
+            .values(status=VendorDispatchStatus.DISPATCHED)
+        )
+        if res.rowcount != 1:
+            session.rollback()
+            raise ReturnStateError(
+                f"dispatch {leg.id} is no longer awaiting a return (a concurrent return "
+                "completed it); this partial return is DROPPED."
+            )
     session.add(leg)
     session.commit()
 

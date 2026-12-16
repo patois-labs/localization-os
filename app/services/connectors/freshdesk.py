@@ -566,8 +566,13 @@ class FreshdeskConnector(Connector, ConnectorPlugin):
             out = []
             for aid in chosen:
                 art = self._fetch_article(c, _safe_id(aid, "article id"))
-                if art is not None:
-                    out.append(self._charge_record(art))
+                if art is None:
+                    continue
+                # #587: a fetched record is charged whether or not it is kept; #1540: the
+                # list keeps only articles inside the configured folder and category.
+                rec = self._charge_record(art)
+                if self._in_scope(art):
+                    out.append(rec)
         return out[:cap]
 
     def _in_scope(self, art: dict) -> bool:

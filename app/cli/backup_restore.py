@@ -24,6 +24,8 @@ from app.cli.backup_common import (
     _PRE_RESTORE_SUFFIX,
     _STAGING_PREFIX,
     _STALE_LEFTOVER_AGE_S,
+    DB_ARC_PG,
+    DB_ARC_SQLITE,
     KEYFILE_NAMES,
     UPLOADS_PREFIX,
     BackupError,
@@ -110,6 +112,13 @@ def restore_archive(path: str, *, dry_run: bool = False, skip_verify: bool = Fal
     backend = manifest.get("backend")
     summary["backend"] = backend
     db_member = manifest.get("db_member")
+    # #923: db_member names a file to move into DB_PATH; on the --skip-verify path nothing
+    # else ties it to a member of the archive, so only the archive's own two names pass.
+    if db_member is not None and db_member not in (DB_ARC_SQLITE, DB_ARC_PG):
+        raise BackupError(
+            "the archive manifest names an unexpected database member: refusing to restore "
+            "it (nothing was changed)."
+        )
     # #525: a SQLite archive on a Postgres install swapped a file the app never reads,
     # reported db_restored and replaced the keyfiles (making the live Postgres rows'
     # Fernet-encrypted fields unreadable); the reverse stranded a dump. Refuse BEFORE
@@ -143,7 +152,9 @@ def restore_archive(path: str, *, dry_run: bool = False, skip_verify: bool = Fal
     if dry_run:
         refuse_backend_mismatch()
         summary["uploads_restored"] = len(archive_uploads)
-        summary["keyfiles_restored"] = list(manifest.get("keyfiles_included") or [])
+        summary["keyfiles_restored"] = [
+            n for n in (manifest.get("keyfiles_included") or []) if n in KEYFILE_NAMES
+        ]
         summary["db_restored"] = backend == "sqlite" and db_member is not None
         if backend == "postgres":
             summary["pg_restore_hint"] = _pg_restore_hint(config, db_member)
@@ -190,7 +201,10 @@ def restore_archive(path: str, *, dry_run: bool = False, skip_verify: bool = Fal
     staging = Path(config.DATA_DIR) / f"{_STAGING_PREFIX}{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=True)
+    # #1081: owner-only, so other local accounts cannot open the plaintext DB, the pg dump
+    # or the upload listing while the archive is extracted (members keep their 0644 mode).
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _chmod_dir_private(str(staging))
 
     # Release any DB handle THIS process holds (a prior in-process command, or the
     # verify step) so the os.replace DB swap cannot be blocked by our own open handle
@@ -228,6 +242,12 @@ def restore_archive(path: str, *, dry_run: bool = False, skip_verify: bool = Fal
 
         # keyfiles FIRST (irreplaceable material)
         src_keys = staging / "keyfiles"
+        # #922: only the keyfiles the manifest names (the ones the operator was shown and
+        # confirmed) are installed; any other keyfile in the archive is dropped here.
+        claimed = set(manifest.get("keyfiles_included") or [])
+        for name in KEYFILE_NAMES:
+            if name not in claimed and (src_keys / name).is_file():
+                (src_keys / name).unlink()
         # Refuse known conflicts before displacing any installation member. Keep
         # the per-swap guards too, in case a recovery copy appears after preflight.
         targets = [Path(config.UPLOADS_DIR)]
@@ -281,17 +301,24 @@ def restore_archive(path: str, *, dry_run: bool = False, skip_verify: bool = Fal
         # DB (sidecar removal is DEFERRED to the success block below - hardening: a
         # rollback must restore the OLD DB WITH its -wal/-shm, not orphan them).
         if backend == "sqlite" and db_member and (staging / db_member).is_file():
+            _chmod_private(str(staging / db_member))  # #921/#1081: owner-only before the swap
             _swap_file(str(staging / db_member), str(config.DB_PATH), swaps)
+            _chmod_private(str(config.DB_PATH))  # #921: the snapshot was made 0644
             summary["db_restored"] = True
         elif backend == "postgres" and db_member and (staging / db_member).is_file():
             dump_dst = config.DATA_DIR / "pg_dump-restore.dump"
-            shutil.copyfile(staging / db_member, dump_dst)
+            # #921: a full plaintext dump: created owner-only, like the DB it replaces
+            fd = os.open(dump_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            _chmod_private(str(dump_dst))
+            with os.fdopen(fd, "wb") as out, open(staging / db_member, "rb") as src:
+                shutil.copyfileobj(src, out)
             summary["pg_restore_hint"] = _pg_restore_hint(config, str(dump_dst))
 
         # uploads WHOLESALE (empty archive -> empty tree, so the swap is consistent)
         src_uploads = staging / "uploads"
         if not src_uploads.exists():
             src_uploads.mkdir(parents=True, exist_ok=True)
+        _chmod_dir_private(str(src_uploads))  # #1081: UPLOADS_DIR stays 0700 after the swap
         _swap_dir(str(src_uploads), str(config.UPLOADS_DIR), swaps)
         summary["uploads_restored"] = sum(1 for f in config.UPLOADS_DIR.rglob("*") if f.is_file())
         _set_restore_status(summary, db_member, backend)
@@ -410,6 +437,20 @@ def _rm(path: str) -> None:
         pass
 
 
+def _chmod_private(path: str) -> None:
+    try:  # noqa: SIM105 (a filesystem without POSIX modes)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _chmod_dir_private(path: str) -> None:
+    try:  # noqa: SIM105 (a filesystem without POSIX modes)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def _pg_restore_hint(config, dump_path: str) -> str:
     import shlex
 
@@ -417,7 +458,8 @@ def _pg_restore_hint(config, dump_path: str) -> str:
     argv = ["pg_restore", "--clean", "--if-exists", *flags, dump_path]
     return (
         "Postgres DB restore is NOT automated. Supply the password via PGPASSWORD "
-        "or ~/.pgpass (libpq postgresql connections), then restore the dump:\n"
+        "or ~/.pgpass (libpq postgresql connections), then restore the dump (it holds the "
+        "whole database in plain text: delete it once restored):\n"
         "  " + shlex.join(argv)
     )
 

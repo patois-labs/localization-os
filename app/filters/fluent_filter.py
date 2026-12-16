@@ -47,6 +47,7 @@ from app.filters.base import (
     TextUnit,
     UnsupportedEncodingError,
     _looks_binary,
+    check_key_path,
     check_line_budget,
     check_segment_cap,
     register,
@@ -106,9 +107,10 @@ def check_ftl_budget(text: str) -> None:
 class _Run:
     """One translatable stretch of a pattern."""
 
-    __slots__ = ("end", "indent", "label", "own_line", "placeables", "start", "text")
+    __slots__ = ("end", "has_text", "indent", "label", "own_line", "placeables", "start", "text")
 
-    def __init__(self, start, end, text, placeables, label, indent, own_line=False):
+    def __init__(self, start, end, text, placeables, label, indent, own_line=False, has_text=True):
+        self.has_text = has_text  # a letter or digit outside the placeables (#1086)
         self.start = start
         self.end = end
         self.text = text  # what the translator sees (dedented, placeables as written)
@@ -134,6 +136,13 @@ def _brace_literal(el, ast) -> str | None:
     return None
 
 
+def _line_start(src: str, start: int) -> int:
+    """Start of the line holding `start`. The CR search stops at the last LF, so an LF-only
+    file is not scanned back to its start once per run (#1086)."""
+    nl = src.rfind("\n", 0, start)
+    return max(nl, src.rfind("\r", nl + 1, start)) + 1
+
+
 def _indent_of(src: str, start: int, end: int) -> str:
     """Indentation for continuation lines.
 
@@ -141,22 +150,21 @@ def _indent_of(src: str, start: int, end: int) -> str:
     does not add indent
     every time (#811). Otherwise the run's own, else its line's plus four.
     """
-    bol = max(src.rfind("\n", 0, start), src.rfind("\r", 0, start)) + 1
+    bol = _line_start(src, start)
     before = src[bol:start]
     if before and not before.strip(" "):
         return before
     m = re.search(r"\n([ ]+)\S", src[start:end])
     if m:
         return m.group(1)
-    bol = max(src.rfind("\n", 0, start), src.rfind("\r", 0, start)) + 1
+    bol = _line_start(src, start)
     line = src[bol:start]
     return line[: len(line) - len(line.lstrip(" "))] + "    "
 
 
 def _starts_line(src: str, start: int) -> bool:
     """Only spaces before `start` on its line (a value that begins on its own line)."""
-    bol = max(src.rfind(chr(10), 0, start), src.rfind(chr(13), 0, start)) + 1
-    before = src[bol:start]
+    before = src[_line_start(src, start) : start]
     return not before.strip(" ")
 
 
@@ -169,9 +177,11 @@ def _walk_pattern(pattern, label, src, ast, out: list) -> None:
         start, end = run[0].span.start, run[-1].span.end
         parts: list[str] = []
         placeables: set[str] = set()
+        has_text = False
         for el in run:
             if isinstance(el, ast.TextElement):
                 parts.append(el.value)
+                has_text = has_text or any(c.isalnum() for c in el.value)
                 continue
             lit = _brace_literal(el, ast)
             if lit is not None:
@@ -180,6 +190,7 @@ def _walk_pattern(pattern, label, src, ast, out: list) -> None:
             raw = src[el.span.start : el.span.end]
             parts.append(raw)
             placeables.add(raw)
+        check_segment_cap(len(out) + 1)
         out.append(
             _Run(
                 start,
@@ -189,6 +200,7 @@ def _walk_pattern(pattern, label, src, ast, out: list) -> None:
                 label,
                 _indent_of(src, start, end),
                 _starts_line(src, start),
+                has_text,
             )
         )
         run.clear()
@@ -199,6 +211,7 @@ def _walk_pattern(pattern, label, src, ast, out: list) -> None:
             for variant in el.expression.variants:
                 key = variant.key
                 name = key.name if isinstance(key, ast.Identifier) else str(key.value)
+                check_key_path((label, name, ""))  # #1520: before copying the parent
                 _walk_pattern(variant.value, f"{label}[{name}]", src, ast, out)
             continue
         run.append(el)
@@ -218,21 +231,56 @@ def _runs(text: str) -> list[_Run]:
     for entry in resource.body:
         if isinstance(entry, fast.Message):
             ident = entry.id.name
+            check_key_path((ident, ""))
             if entry.value is not None:
                 _walk_pattern(entry.value, ident, text, fast, out)
             for attr in entry.attributes:
+                check_key_path((ident, attr.id.name, ""))
                 _walk_pattern(attr.value, f"{ident}.{attr.id.name}", text, fast, out)
         elif isinstance(entry, fast.Term) and terms:
+            check_key_path((entry.id.name, ""))
             # Term attributes are grammatical metadata (gender, case): never translated.
             _walk_pattern(entry.value, f"-{entry.id.name}", text, fast, out)
         # Comments, GroupComments, ResourceComments and Junk carry no units.
     return out
 
 
-def _translatable(s: str, placeables: list[str]) -> bool:
-    for p in placeables:
-        s = s.replace(p, "")
-    return any(c.isalnum() for c in s)
+_ODD_LITERAL_MAX = 16  # placeables per run tried literally (see _encode)
+_ODD_LITERAL_CHARS = 256
+_BRACE_EVENTS = re.compile(r'[{}"\n\\]')
+
+
+def _brace_ends(s: str, quoted: bool) -> dict[int, int]:
+    """{start of a "{": end just past its matching "}"} for spans nested at most
+    _MAX_NESTING deep, in one pass. With `quoted`, a string literal inside braces ("...",
+    backslash escapes, ending at a newline at the latest) hides the braces it holds, as in
+    Fluent's own grammar. #1086: _encode looks a placeable up by its span instead of trying
+    every placeable of the run at every "{" (quadratic in the number of placeables)."""
+    ends: dict[int, int] = {}
+    stack: list[list[int]] = []  # [start, deepest nesting inside]
+    in_str = False
+    skip = -1
+    for m in _BRACE_EVENTS.finditer(s):
+        i, c = m.start(), m.group()
+        if i < skip:
+            continue
+        if in_str:
+            if c == "\\":
+                skip = i + 2
+            elif c in ('"', "\n"):
+                in_str = False
+            continue
+        if c == "{":
+            stack.append([i, 0])
+        elif c == "}" and stack:
+            start, inner = stack.pop()
+            if inner < _MAX_NESTING:
+                ends[start] = i + 1
+            if stack:
+                stack[-1][1] = max(stack[-1][1], inner + 1)
+        elif c == '"' and quoted and stack:
+            in_str = True
+    return ends
 
 
 def _split_ws(s: str) -> tuple[str, str, str]:
@@ -269,18 +317,50 @@ def _encode(new: str, run: _Run, newline: str) -> str:
     new = new.replace("\r\n", "\n").replace("\r", "\n")
     pieces: list[str] = []
     i, n = 0, len(new)
-    pat = re.compile("|".join(map(re.escape, run.placeables))) if run.placeables else None
+    known = set(run.placeables)
+    spans = [_brace_ends(new, False)] if known else []
+    # A placeable whose string literal holds a brace ({ f("}") }) is not one balanced span
+    # when quotes are ignored. A few short ones (all real files) are tried literally at each
+    # "{" as before; past that, spans are read with Fluent's quoting, which misses them only
+    # after a stray brace or quote earlier in the translation.
+    odd = [p for p in run.placeables if _brace_ends(p, False).get(0) != len(p)]
+    odd_pat = None
+    if odd and len(odd) <= _ODD_LITERAL_MAX and max(map(len, odd)) <= _ODD_LITERAL_CHARS:
+        odd_pat = re.compile("|".join(map(re.escape, odd)))
+    elif odd:
+        spans.append(_brace_ends(new, True))
+
+    def placeable_at(k: int) -> int:
+        """End of the longest placeable of the run that starts at k, else -1."""
+        best = -1
+        for ends in spans:
+            e = ends.get(k, -1)
+            if e > best and new[k:e] in known:
+                best = e
+        m = odd_pat.match(new, k) if odd_pat else None
+        return max(best, m.end()) if m else best
+
     while i < n:
-        m = pat.search(new, i) if pat else None
-        j = m.start() if m else n
+        j, e = i, -1
+        while known:
+            j = new.find("{", j)
+            if j < 0:
+                j = n
+                break
+            e = placeable_at(j)
+            if e >= 0:
+                break
+            j += 1
+        if not known:
+            j = n
         if j > i:
             before = pieces[-1] if pieces else ""
             # g13: the first piece is at a line start when the value sits on its own line
             at_start = before.endswith("\n") if pieces else run.own_line
             pieces.append(_escape_text(new[i:j], at_start))
-        if m:
-            pieces.append(m.group(0))
-            i = m.end()
+        if e >= 0:
+            pieces.append(new[j:e])
+            i = e
         else:
             i = n
     body = "".join(pieces)
@@ -326,10 +406,6 @@ def _is_ordinal(selector, fast) -> bool:
         if arg.name.name == "type" and getattr(arg.value, "value", None) == "ordinal":
             return True
     return False
-
-
-def _line_start(text: str, pos: int) -> int:
-    return max(text.rfind("\n", 0, pos), text.rfind("\r", 0, pos)) + 1
 
 
 def _variant_fill_edits(text: str, edits: list, locale: str, splice) -> list:
@@ -380,7 +456,7 @@ class FluentFilter(Filter):
     def _units(runs: list[_Run]):
         k = 0
         for run in runs:
-            if not _translatable(run.text, run.placeables):
+            if not run.has_text:
                 continue
             yield k, run
             k += 1

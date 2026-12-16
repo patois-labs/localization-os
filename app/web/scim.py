@@ -17,11 +17,12 @@ never stalls the event loop or /ready (#495).
 Documented in: docs/architecture/sso-provisioning.md
 """
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from app import branding
 from app.kernel import scim, settings
+from app.web import deps
 from app.web.deps import WorkerBusy, offload_parse
 
 router = APIRouter()
@@ -66,16 +67,27 @@ def _extract_token(request: Request) -> str:
 
 
 def _authorize(request: Request) -> dict:
-    """Flag check (404 when off) THEN auth (401/403). Order matters: a disabled feature
-    is non-enumerable even to a valid caller."""
+    """Flag check (404 when off) and auth (401/403).
+
+    Security run 5 (#1514): a caller with no valid token gets the same 401 whether SCIM is
+    on or off (a 404 only when off told an anonymous prober the switch). A caller whose
+    token resolves to a key still gets the 404 when SCIM is off."""
+    token = _extract_token(request)
     if not scim.enabled():
+        try:
+            scim.resolve_identity(token)
+        except scim.ScimError as exc:
+            if exc.status == 401:
+                raise
         raise scim.ScimError(404, "SCIM is not enabled on this install.")
-    return scim.resolve_identity(_extract_token(request))
+    return scim.resolve_identity(token)
 
 
 async def _body(request: Request) -> dict:
     try:
-        data = await request.json()
+        data = await deps.request_json(request)
+    except HTTPException:
+        raise  # 503: no parse worker free
     except Exception:
         raise scim.ScimError(400, "Request body is not valid JSON.", "invalidSyntax") from None
     if not isinstance(data, dict):

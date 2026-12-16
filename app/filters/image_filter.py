@@ -282,7 +282,10 @@ def _declare_svg_language(tokens: list[str], tag: str) -> None:
 # to left. Values set in a <style> sheet or by a CSS class are not seen (only attributes and
 # inline style on the element and its ancestors).
 _ANCHOR_SWAP = {"start": "end", "end": "start"}
-_STYLE_PROP_RE = r"(?:^|(?<=[;\s])){prop}\s*:\s*([^;!]*?)\s*(?=[;!]|$)"
+# #867: the value is the whole run up to ';' / '!' with its trailing blanks cut in Python.
+# The lazy `([^;!]*?)\s*(?=[;!]|$)` this replaced rescanned a run of blanks at every step
+# (quadratic on `text-anchor:` + blanks + `x` + blanks + `y`); the spans are the same.
+_STYLE_PROP_RE = r"(?:^|(?<=[;\s])){prop}\s*:\s*+([^;!]*)"
 
 
 def _style_prop_span(tok: str, prop: str):
@@ -294,9 +297,10 @@ def _style_prop_span(tok: str, prop: str):
     if tok[start : start + 1] in ("'", '"'):
         start, end = start + 1, end - 1
     m = re.compile(_STYLE_PROP_RE.format(prop=re.escape(prop)), re.I).search(tok[start:end])
-    if m is None or not m.group(1):
+    value = m.group(1).rstrip() if m else ""
+    if not value:
         return None
-    return (start + m.start(1), start + m.end(1))
+    return (start + m.start(1), start + m.start(1) + len(value))
 
 
 def _own_prop(tok: str, prop: str) -> tuple[str | None, str]:

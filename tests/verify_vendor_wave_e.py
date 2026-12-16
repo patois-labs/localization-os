@@ -319,7 +319,7 @@ def test_record_approve_then_return_reconciles():
         leg = s.get(VendorDispatch, leg_id)
         vendor_dispatch.set_test_transport(_mock_transport())
         try:
-            out = vendor_quote.approve_quote(s, leg, actor="op")
+            out = vendor_quote.approve_quote(s, leg, expected_quoted_cost_usd=250.0, actor="op")
         finally:
             vendor_dispatch.set_test_transport(None)
         s.refresh(leg)
@@ -1132,6 +1132,217 @@ def test_rework_no_context_asset_and_pinned_glossary():
     print("  [R4] rework ships glossary+style (no context) + honors the pinned glossary: OK")
 
 
+def test_approve_pins_the_shown_quote():
+    """Security (#981): an approval carrying the quote the operator
+    was SHOWN is refused when the vendor re-quoted in between; the matching figure approves."""
+    env = _seed(quote_gated=True)
+    _run_id, leg_id, _claim = _dispatch(env)
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=100.0, source="manual")
+    # The vendor re-quotes after the operator viewed 100.
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=9000.0, source="manual")
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        try:
+            vendor_quote.approve_quote(s, leg, expected_quoted_cost_usd=100.0, actor="op")
+            assert False, "a re-quoted leg must not be approved at the new figure"
+        except vendor_quote.QuoteStateError:
+            pass
+        s.refresh(leg)
+        assert leg.status == VendorDispatchStatus.QUOTED and leg.quote_approved_at is None
+        vendor_dispatch.set_test_transport(_mock_transport())
+        try:
+            out = vendor_quote.approve_quote(s, leg, expected_quoted_cost_usd=9000.0, actor="op")
+        finally:
+            vendor_dispatch.set_test_transport(None)
+        assert out["approved"] is True and out["quoted_cost_usd"] == 9000.0, out
+    print(
+        "  [#981] approval pinned to the shown quote: a re-quote is refused, a match approves: OK"
+    )
+
+
+def test_approve_requires_a_pin_and_binds_currency():
+    """Security (#1149, #1150): without an override amount the pin is
+    required, and it binds the currency: a currency-only re-quote is refused."""
+    env = _seed(quote_gated=True)
+    _run_id, leg_id, _claim = _dispatch(env)
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=100.0, source="manual")
+        try:
+            vendor_quote.approve_quote(s, leg, actor="op")  # no pin, no amount
+            assert False, "an approval with no pin must be refused"
+        except vendor_quote.QuoteContractError:
+            pass
+        s.refresh(leg)
+        assert leg.status == VendorDispatchStatus.QUOTED and leg.quote_approved_at is None
+        # the vendor re-quotes the same number in another currency
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=100.0, currency="KWD", source="wire")
+        try:
+            vendor_quote.approve_quote(s, leg, expected_quoted_cost_usd=100.0, actor="op")
+            assert False, "a currency-only re-quote must not be approved"
+        except vendor_quote.QuoteStateError:
+            pass
+        s.refresh(leg)
+        assert leg.status == VendorDispatchStatus.QUOTED and leg.quote_approved_at is None
+        vendor_dispatch.set_test_transport(_mock_transport())
+        try:
+            out = vendor_quote.approve_quote(
+                s, leg, expected_quoted_cost_usd=100.0, expected_quote_currency="KWD", actor="op"
+            )
+        finally:
+            vendor_dispatch.set_test_transport(None)
+        assert out["approved"] is True and out["quote_currency"] == "KWD", out
+    print("  [#1149/#1150] approval needs the shown quote, amount and currency: OK")
+
+
+def test_record_quote_cannot_rewrite_an_approved_leg():
+    """Security (#1151): a quote read before an approval and committed
+    after it is refused; the approved figure stays."""
+    env = _seed(quote_gated=True)
+    _run_id, leg_id, _claim = _dispatch(env)
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=100.0, source="manual")
+    with Session(engine) as a:
+        stale = a.get(VendorDispatch, leg_id)  # the vendor's request read the leg QUOTED
+        assert stale.status == VendorDispatchStatus.QUOTED
+        with Session(engine) as b:
+            leg = b.get(VendorDispatch, leg_id)
+            vendor_dispatch.set_test_transport(_mock_transport())
+            try:
+                vendor_quote.approve_quote(b, leg, expected_quoted_cost_usd=100.0, actor="op")
+            finally:
+                vendor_dispatch.set_test_transport(None)
+        try:
+            vendor_quote.record_quote(a, stale, quoted_cost_usd=9000.0, source="wire")
+            assert False, "a quote must not land on an approved leg"
+        except vendor_quote.QuoteStateError:
+            pass
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        assert leg.status == VendorDispatchStatus.DISPATCHED and leg.quoted_cost_usd == 100.0
+    print("  [#1151] a late quote cannot rewrite the approved figure: OK")
+
+
+def test_unlinked_or_archived_vendor_return_is_dropped():
+    """Security (#1152): a vendor unlinked from the customer (or
+    archived) while its leg waited cannot complete the leg: the return is DROPPED, nothing is
+    written, and the leg is not offered to the poll sweep."""
+    from app.models import Customer
+    from app.services import vendor_return_common
+
+    for how in ("unlink", "archive"):
+        env = _seed(quote_gated=False)
+        _run_id, leg_id, claim = _dispatch(env)
+        ids = _seg_ids(env["doc_id"])
+        before = _targets(env["doc_id"])
+        with Session(engine) as s:
+            leg = s.get(VendorDispatch, leg_id)
+            v = s.get(Vendor, env["vendor_id"])
+            v.config = {**(v.config or {}), "poll_url": "https://vendor.example.test/poll"}
+            s.add(v)
+            s.commit()
+            due = vendor_return_common.pollable_legs(s, vendor_id=env["vendor_id"], throttle=False)
+            assert leg_id in [lg.id for lg in due], (how, "the linked leg is pollable")
+            if how == "unlink":
+                removed, _v = vendors.unlink_customer(s, env["vendor_id"], leg.customer_id)
+                assert removed
+            else:
+                vendors.archive(s, env["vendor_id"])
+            assert s.get(Customer, leg.customer_id) is not None
+            due = vendor_return_common.pollable_legs(s, vendor_id=env["vendor_id"], throttle=False)
+            assert leg_id not in [lg.id for lg in due], (how, "a cut-off vendor is polled")
+        try:
+            _admit(claim, ids, ["Vendor text"] * len(ids))
+            assert False, f"a return after a vendor {how} must be dropped"
+        except vendor_return.ReturnStateError:
+            pass
+        with Session(engine) as s:
+            assert s.get(VendorDispatch, leg_id).status == VendorDispatchStatus.DISPATCHED
+        assert _targets(env["doc_id"]) == before, how
+    print("  [#1152] an unlinked or archived vendor's return is dropped, never polled: OK")
+
+
+def test_override_approval_pins_and_never_inherits_vendor_currency():
+    """Security (#1313): an override amount still honours the shown
+    quote pins, and the approved figure is in the operator's currency, never the vendor's."""
+    env = _seed(quote_gated=True)
+    _run_id, leg_id, _claim = _dispatch(env)
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=450.0, currency="USD", source="manual")
+        # The vendor re-quotes the same figure in KWD after the operator viewed 450 USD.
+        vendor_quote.record_quote(s, leg, quoted_cost_usd=450.0, currency="KWD", source="wire")
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        try:
+            vendor_quote.approve_quote(
+                s,
+                leg,
+                quoted_cost_usd=500.0,
+                expected_quoted_cost_usd=450.0,
+                expected_quote_currency="USD",
+                actor="op",
+            )
+            assert False, "an override with stale pins must be refused"
+        except vendor_quote.QuoteStateError:
+            pass
+    with Session(engine) as s:
+        leg = s.get(VendorDispatch, leg_id)
+        assert leg.status == VendorDispatchStatus.QUOTED and leg.quote_currency == "KWD"
+        sent = []
+        vendor_dispatch.set_test_transport(_mock_transport(capture=sent))
+        try:
+            out = vendor_quote.approve_quote(s, leg, quoted_cost_usd=500.0, actor="op")
+        finally:
+            vendor_dispatch.set_test_transport(None)
+        assert out["quote_currency"] == "USD", out
+        s.refresh(leg)
+        assert leg.quote_currency == "USD" and leg.quoted_cost_usd == 500.0
+    print("  [#1313] override approval honours pins and approves in USD, not KWD: OK")
+
+
+def test_cut_off_vendor_takes_no_quote_action():
+    """Security (#1314): a vendor unlinked or archived while its leg is
+    QUOTED cannot record a quote, and approval is refused with the leg closed and no notice."""
+    for how in ("unlink", "archive"):
+        env = _seed(quote_gated=True)
+        _run_id, leg_id, _claim = _dispatch(env)
+        with Session(engine) as s:
+            leg = s.get(VendorDispatch, leg_id)
+            vendor_quote.record_quote(s, leg, quoted_cost_usd=100.0, currency="USD")
+            if how == "unlink":
+                vendors.unlink_customer(s, env["vendor_id"], leg.customer_id)
+            else:
+                vendors.archive(s, env["vendor_id"])
+        with Session(engine) as s:
+            leg = s.get(VendorDispatch, leg_id)
+            try:
+                vendor_quote.record_quote(s, leg, quoted_cost_usd=9999.0, note="rewritten")
+                assert False, f"a quote after a vendor {how} must be refused"
+            except vendor_quote.QuoteStateError:
+                pass
+            s.refresh(leg)
+            assert leg.quoted_cost_usd == 100.0 and not leg.quote_note, (how, leg.quote_note)
+            sent = []
+            vendor_dispatch.set_test_transport(_mock_transport(capture=sent))
+            try:
+                vendor_quote.approve_quote(s, leg, expected_quoted_cost_usd=100.0, actor="op")
+                assert False, f"approval after a vendor {how} must be refused"
+            except vendor_quote.QuoteStateError:
+                pass
+            finally:
+                vendor_dispatch.set_test_transport(None)
+            assert sent == [], (how, "no signed notice to a cut-off vendor")
+            s.refresh(leg)
+            assert leg.status == VendorDispatchStatus.CANCELLED and leg.quote_approved_at is None
+    print("  [#1314] a cut-off vendor cannot quote; approval is refused, leg closed, no notice: OK")
+
+
 def test_zero_quote_approval_refused():
     """#10: approving a $0/unknown quote is refused (approval authorizes spend)."""
     env = _seed(quote_gated=True)
@@ -1416,6 +1627,12 @@ def main():
     test_reject_rollback_on_dispatch_failure()
     test_rework_no_context_asset_and_pinned_glossary()
     test_zero_quote_approval_refused()
+    test_approve_pins_the_shown_quote()
+    test_approve_requires_a_pin_and_binds_currency()
+    test_record_quote_cannot_rewrite_an_approved_leg()
+    test_unlinked_or_archived_vendor_return_is_dropped()
+    test_override_approval_pins_and_never_inherits_vendor_currency()
+    test_cut_off_vendor_takes_no_quote_action()
     test_reject_precheck_refuses_foreign_pause()
     test_feedback_never_blames_undispatched_segment()
     test_cap_escalation_writes_notes_and_state()

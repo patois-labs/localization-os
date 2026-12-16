@@ -20,6 +20,11 @@ from __future__ import annotations
 
 PLURAL_ORDER = ("zero", "one", "two", "few", "many", "other")
 
+# The most msgstr[N] slots a gettext Plural-Forms header may ask for. Real rules have at
+# most six (Arabic, Welsh); a file's `nplurals=100000000` used to size lists and loops
+# (#888).
+MAX_GETTEXT_PLURALS = 10
+
 
 def target_categories(locale: str | None, *, ordinal: bool = False) -> list[str] | None:
     """The CLDR plural (or ordinal) categories a language uses, always with `other`, in
@@ -56,7 +61,7 @@ def gettext_slot_forms(num_plurals: int, plural_expr: str) -> list[str]:
     or "other" (takes the plural translation). The singular goes to the slot n = 1 lands
     on, unless that slot is the rule's catch-all (the slot most counts land on: a one-form
     language's slot 0), which takes the plural."""
-    num = max(1, int(num_plurals))
+    num = max(1, min(int(num_plurals), MAX_GETTEXT_PLURALS))
     picked = _gettext_one_and_catch_all(plural_expr)
     if picked is None:
         return ["one", *["other"] * (num - 1)] if num > 1 else ["other"]
@@ -69,7 +74,7 @@ def gettext_plural_slot(num_plurals: int, plural_expr: str) -> int:
     written for the target keeps its own other forms (gate, #729): slot 1, as gettext
     exports always wrote, unless slot 1 is where n = 1 lands (Arabic, Welsh); then the
     rule's catch-all slot (Arabic 4, Welsh 0)."""
-    num = max(1, int(num_plurals))
+    num = max(1, min(int(num_plurals), MAX_GETTEXT_PLURALS))
     if num == 1:
         return 0
     picked = _gettext_one_and_catch_all(plural_expr)

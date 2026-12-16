@@ -383,16 +383,31 @@ def _complete(
         assist_limits.reserve()
     # One charged attempt per reservation. A JSON repair reserves separately.
     spec = ProviderSpec(provider=ref, model=(resolve_model(ref, org_id) or None), retry_max=0)
+    from app.services import jobs
+    from app.services.egress import CALLER_ACTOR
+
+    actor = CALLER_ACTOR.get()
+    actor = actor() if callable(actor) else actor
     try:
-        res = run_completion(
-            spec,
-            prompt,
-            system=system,
-            task="assist",
-            payload={"question_chars": len(prompt)},
-            tap_meta={"task_origin": tap_origin},
-            max_tokens=min(config.model_output_ceiling(None) or max_tokens, max_tokens),
-        )
+        with jobs.reserved_call(
+            None,
+            "assist",
+            text=system + prompt,
+            est_out=max_tokens,
+            actor=actor or "",
+            org_id=org_id,
+        ):
+            res = run_completion(
+                spec,
+                prompt,
+                system=system,
+                task="assist",
+                payload={"question_chars": len(prompt)},
+                tap_meta={"task_origin": tap_origin},
+                max_tokens=min(config.model_output_ceiling(None) or max_tokens, max_tokens),
+            )
+    except jobs.LiveBudgetRefused as exc:
+        raise AssistError(str(exc), status=429) from exc
     except DeadEngineError as exc:
         raise AssistError(str(exc), status=400) from exc
     if res["error"] is not None:

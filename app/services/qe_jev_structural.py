@@ -23,7 +23,9 @@ _SENTENCE_PUNCT_RE = re.compile(
 # decision, so a short word with a closing mark is judged like the same word without
 # it, exactly as 'Save!' is judged like 'Save'. Only interior sentence punctuation
 # marks a multi-clause run.
-_TRAILING_PUNCT_RE = re.compile("[.!?,;:…、。！，．：；？๏๚๛]+$")
+# #1301: stripped with str.rstrip, not a "[...]+$" regex, which was quadratic on a long
+# punctuation run that ends in another character (one spaceless CJK word can be 100k long).
+_TRAILING_PUNCT = ".!?,;:…、。！，．：；？๏๚๛"
 
 # HTML void elements: one tag kind whether written <x>, <x/> or <x />.
 _VOID_ELEMENTS = frozenset(
@@ -51,7 +53,7 @@ def _single_token(text):
         return False
     word = parts[0]
     if _SPACELESS_SCRIPT_RE.search(word):
-        word = _TRAILING_PUNCT_RE.sub("", word)
+        word = word.rstrip(_TRAILING_PUNCT)
         return len(word) <= 8 and not _SENTENCE_PUNCT_RE.search(word)
     return True
 

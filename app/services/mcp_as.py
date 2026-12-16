@@ -46,6 +46,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -57,11 +58,12 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 import itsdangerous
+from sqlalchemy.orm import make_transient
 from sqlmodel import Session, select
 
 from app import config
 from app.db import engine
-from app.models import McpOAuthGrant, User
+from app.models import McpOAuthGrant, Role, User
 from app.services import access, egress, settings
 from app.services.mcp_as_common import (
     GRANTABLE_SCOPES,
@@ -86,6 +88,9 @@ CODE_TTL = 60
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
 REQUEST_TTL = 600  # a signed authorization request must be approved within 10 minutes
+#: #1495: an Allow must arrive at least this long after the consent page was served, so a
+#: double-click lure (page swapped in under the victim's second click) cannot approve.
+CONSENT_MIN_DWELL = 1.0
 MAX_GRANTS_PER_USER = 50
 MAX_DOC = 64 * 1024
 MAX_REDIRECTS = 5
@@ -294,6 +299,13 @@ def redirect_matches(presented: str, registered: list) -> bool:
 # --------------------------------------------------------------------------- clients
 _CIMD_CACHE: dict = {}
 _CIMD_LOCK = threading.Lock()
+#: #1231: concurrent anonymous CIMD fetches (each may hold a sync worker for _CIMD_TIMEOUT).
+_CIMD_FETCH_SLOTS = 4
+_CIMD_SLOTS = threading.BoundedSemaphore(_CIMD_FETCH_SLOTS)
+#: #1457/#1586: in-flight CIMD fetches per source network (IPv4 /24, IPv6 /48), so one network
+#: cannot hold every global slot while its hosts stall. Guarded by _CIMD_LOCK.
+_CIMD_FETCHES_PER_SOURCE = 1
+_CIMD_INFLIGHT: dict = {}
 _TEST_TRANSPORT = None
 
 
@@ -319,7 +331,19 @@ def _cache_ttl(headers) -> int:
     return _CIMD_DEFAULT_TTL
 
 
-def _fetch_cimd(client_id: str) -> dict:
+def _cimd_source_key(source: str) -> str:
+    """#1586: one in-flight fetch per IPv4 /24 or IPv6 /48 network."""
+    text = str(source or "").strip()
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ipaddress.ip_network(f"{ip}/{48 if ip.version == 6 else 24}", strict=False))
+
+
+def _fetch_cimd(client_id: str, source: str = "") -> dict:
     """Fetch and validate a Client ID Metadata Document (draft-ietf-oauth-client-id-metadata-
     document-00 / MCP 2026-07-28). The URL is attacker-chosen, so: https with a path, no
     userinfo/fragment, trust-list host, SSRF egress guard on every hop (private, loopback,
@@ -339,6 +363,9 @@ def _fetch_cimd(client_id: str) -> dict:
         or p.password
         or p.fragment
         or len(client_id) > 512
+        # #1130: printable ASCII only, like redirect URIs, so the consent page's publisher
+        # host can never be a Unicode homoglyph of a real vendor (an IDN host is punycode).
+        or any(ord(c) < 0x21 or ord(c) > 0x7E for c in client_id)
     ):
         raise OAuthError(
             "invalid_client",
@@ -348,7 +375,9 @@ def _fetch_cimd(client_id: str) -> dict:
     if not host_trusted(p.hostname, parse_hosts(settings.get("mcp_oauth_cimd_hosts"))):
         raise OAuthError(
             "invalid_client",
-            "This install does not accept clients published on " + p.hostname + ".",
+            # Fixed text: the hostname is the anonymous requester's to choose, and this
+            # message is shown on the install's own error page (run 2, content spoofing).
+            "This install does not accept clients published on that host.",
             redirect=False,
         )
     now = time.monotonic()
@@ -356,61 +385,170 @@ def _fetch_cimd(client_id: str) -> dict:
         hit = _CIMD_CACHE.get(client_id)
         if hit and hit[0] > now:
             return hit[1]
+
+    def _remaining() -> float:
+        # #916: the total budget applies to every socket operation (connect, TLS, header
+        # reads), not only between body chunks: a server dripping its headers held this
+        # unauthenticated request, and a sync worker, for hours.
+        left = _CIMD_TIMEOUT - (time.monotonic() - now)
+        if left <= 0:
+            raise OAuthError(
+                "invalid_client",
+                "The client metadata document took too long to arrive.",
+                redirect=False,
+            )
+        return left
+
+    # #1231: an anonymous caller picks the client id, so a slow host holds a sync worker for
+    # the whole budget. At most _CIMD_FETCH_SLOTS fetches run at once; the rest are refused at
+    # once instead of queueing on the shared worker pool every signed-in user needs.
+    busy = OAuthError(
+        "invalid_client",
+        "Too many client metadata documents are being fetched right now; try again shortly.",
+        redirect=False,
+    )
+    # #1457: one source holds at most _CIMD_FETCHES_PER_SOURCE fetches, checked BEFORE a
+    # global slot is taken, so one anonymous caller cannot starve every other client.
+    src = _cimd_source_key(source) if source else ""
+    if src:
+        with _CIMD_LOCK:
+            if _CIMD_INFLIGHT.get(src, 0) >= _CIMD_FETCHES_PER_SOURCE:
+                raise busy
+            _CIMD_INFLIGHT[src] = _CIMD_INFLIGHT.get(src, 0) + 1
+    if not _CIMD_SLOTS.acquire(blocking=False):
+        _cimd_source_done(src)
+        raise busy
     try:
-        egress.validate_target(client_id, subsystem="mcp_oauth")
-        with (
-            httpx.Client(
-                timeout=_CIMD_TIMEOUT,
-                follow_redirects=False,
-                **egress.guarded_transport_kwargs("mcp_oauth", transport=_TEST_TRANSPORT),
-            ) as client,
-            client.stream("GET", client_id, headers={"Accept": "application/json"}) as r,
-        ):
-            buf = bytearray()
-            for chunk in r.iter_bytes():
-                buf += chunk
-                if time.monotonic() - now > _CIMD_TIMEOUT:
-                    # Gate: the httpx timeout is per read; a server dripping bytes would
-                    # otherwise hold this unauthenticated request open far past 5 s in total.
-                    raise OAuthError(
-                        "invalid_client",
-                        "The client metadata document took too long to arrive.",
-                        redirect=False,
-                    )
-                if len(buf) > MAX_DOC:
-                    raise OAuthError(
-                        "invalid_client",
-                        "The client metadata document is larger than 64 KiB.",
-                        redirect=False,
-                    )
-            status, headers = r.status_code, r.headers
-    except OAuthError:
-        raise
-    except (egress.EgressBlocked, httpx.HTTPError) as e:
-        log.info("mcp_oauth: client metadata fetch failed (%s)", type(e).__name__)
-        raise OAuthError(
-            "invalid_client", "The client metadata document could not be fetched.", redirect=False
-        ) from e
+        try:
+            # #1062: resolve the host ONCE, inside the total budget, failing closed; the
+            # preflight, the transport check and the pinned dial all reuse these answers.
+            # #1129: public addresses only, egress_private_allowlist does not apply here.
+            pinned = _resolve_cimd_host(p.hostname, _remaining)
+            egress.validate_target(
+                client_id, subsystem="mcp_oauth", resolver=pinned, private_exceptions=False
+            )
+            with (
+                httpx.Client(
+                    timeout=_CIMD_TIMEOUT,
+                    follow_redirects=False,
+                    **egress.guarded_transport_kwargs(
+                        "mcp_oauth",
+                        transport=_TEST_TRANSPORT,
+                        remaining=_remaining,
+                        resolver=pinned,
+                        policy=egress.POLICY_PUBLIC_STRICT,
+                    ),
+                ) as client,
+                client.stream("GET", client_id, headers={"Accept": "application/json"}) as r,
+            ):
+                buf = bytearray()
+                for chunk in r.iter_bytes():
+                    buf += chunk
+                    if time.monotonic() - now > _CIMD_TIMEOUT:
+                        # Gate: the httpx timeout is per read; a server dripping bytes would
+                        # otherwise hold this unauthenticated request open far past 5 s in total.
+                        raise OAuthError(
+                            "invalid_client",
+                            "The client metadata document took too long to arrive.",
+                            redirect=False,
+                        )
+                    if len(buf) > MAX_DOC:
+                        raise OAuthError(
+                            "invalid_client",
+                            "The client metadata document is larger than 64 KiB.",
+                            redirect=False,
+                        )
+                status, headers = r.status_code, r.headers
+        except OAuthError:
+            raise
+        except (egress.EgressBlocked, httpx.HTTPError) as e:
+            log.info("mcp_oauth: client metadata fetch failed (%s)", type(e).__name__)
+            raise OAuthError(
+                "invalid_client",
+                "The client metadata document could not be fetched.",
+                redirect=False,
+            ) from e
+    finally:
+        _CIMD_SLOTS.release()
+        _cimd_source_done(src)
+    # #1129: one fixed message for a wrong status, a non-JSON body or a document that is not
+    # this client's own, so the fetch is no status / shape oracle for the anonymous caller.
+    unusable = OAuthError(
+        "invalid_client",
+        "The client metadata document could not be fetched or is not this client's.",
+        redirect=False,
+    )
     if status != 200:
-        raise OAuthError(
-            "invalid_client",
-            f"The client metadata document answered HTTP {status}.",
-            redirect=False,
-        )
+        log.info("mcp_oauth: client metadata fetch answered HTTP %s", status)
+        raise unusable
     try:
         doc = json.loads(bytes(buf).decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as e:
-        raise OAuthError(
-            "invalid_client", "The client metadata document is not JSON.", redirect=False
-        ) from e
+        raise unusable from e
+    if not isinstance(doc, dict) or doc.get("client_id") != client_id:
+        raise unusable
     client = _validate_client_doc(doc, client_id)
     ttl = _cache_ttl(headers)
     if ttl:
         with _CIMD_LOCK:
-            if len(_CIMD_CACHE) >= _CIMD_CACHE_MAX:
-                _CIMD_CACHE.clear()
+            # #1457: drop the oldest entries, never the whole cache (a flood of throwaway
+            # client ids used to evict every honest client's document at once).
+            _CIMD_CACHE.pop(client_id, None)
+            while len(_CIMD_CACHE) >= _CIMD_CACHE_MAX:
+                _CIMD_CACHE.pop(next(iter(_CIMD_CACHE)))
             _CIMD_CACHE[client_id] = (now + ttl, client)
     return client
+
+
+def _cimd_source_done(src: str) -> None:
+    if not src:
+        return
+    with _CIMD_LOCK:
+        left = _CIMD_INFLIGHT.get(src, 0) - 1
+        if left > 0:
+            _CIMD_INFLIGHT[src] = left
+        else:
+            _CIMD_INFLIGHT.pop(src, None)
+
+
+def _resolve_cimd_host(host: str, remaining):
+    """#1062: the CIMD host's addresses, looked up once within the request budget.
+
+    Returns a resolver (`host -> answers`) for the egress preflight and the pinned dial, or
+    None when the install has no resolver seam (the offline suites; production installs the
+    real one at startup) or the host is an IP literal. A lookup that outlives the budget,
+    raises or answers nothing FAILS CLOSED; the stuck lookup is left on a daemon thread
+    (getaddrinfo cannot be cancelled) instead of holding this anonymous request's worker."""
+    resolve = egress._RESOLVER
+    if resolve is None or egress._as_ip_literal(egress._hostname(host)) is not None:
+        return None
+    answers: list[str] = []
+    failed: list[bool] = []
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            answers.extend(str(a) for a in resolve(host))
+        except Exception:
+            failed.append(True)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name="cimd-resolve", daemon=True).start()
+    if not done.wait(remaining()):
+        log.info("mcp_oauth: client metadata host lookup exceeded the budget")
+        remaining()  # raises "took too long" once the budget is spent
+        raise OAuthError(
+            "invalid_client",
+            "The client metadata document took too long to arrive.",
+            redirect=False,
+        )
+    if failed or not answers:
+        raise OAuthError(
+            "invalid_client", "The client metadata document could not be fetched.", redirect=False
+        )
+    pinned = list(answers)
+    return lambda _host: pinned
 
 
 def _validate_client_doc(doc, client_id: str) -> dict:
@@ -498,12 +636,13 @@ def register(body) -> dict:
     }
 
 
-def resolve_client(client_id) -> dict:
+def resolve_client(client_id, source: str = "") -> dict:
     """{client_id, client_name, redirect_uris, kind} for a CIMD URL or one of our signed DCR
-    client ids. Anything else is an unknown client (never redirected to)."""
+    client ids. Anything else is an unknown client (never redirected to). `source` is the
+    requester's IP (#1457: per-source CIMD fetch cap)."""
     cid = str(client_id or "")
     if _is_cimd_id(cid):
-        return _fetch_cimd(cid)
+        return _fetch_cimd(cid, source)
     if cid.startswith(DCR_PREFIX) and dcr_enabled():
         try:
             rec = _serializer("mcp-oauth-dcr-v1").loads(cid[len(DCR_PREFIX) :])
@@ -519,6 +658,23 @@ def resolve_client(client_id) -> dict:
     raise OAuthError("invalid_client", "Unknown client.", redirect=False)
 
 
+def _client_still_allowed(client_id) -> bool:
+    """#1296: whether a grant's client is still admitted by the CURRENT settings. Turning DCR
+    off, or narrowing mcp_oauth_cimd_hosts, ends the grants of the clients it shuts out (a
+    pending consent, a code, a refresh and every issued token), not only new authorizations.
+    No fetch: only the client kind and the CIMD host are checked."""
+    cid = str(client_id or "")
+    if cid.startswith(DCR_PREFIX):
+        return dcr_enabled()
+    if _is_cimd_id(cid):
+        try:
+            host = urlsplit(cid).hostname or ""
+        except ValueError:
+            return False
+        return bool(host) and host_trusted(host, parse_hosts(settings.get("mcp_oauth_cimd_hosts")))
+    return True
+
+
 def _resource_ok(value) -> bool:
     return bool(value) and normalize_resource(value) == normalize_resource(resource())
 
@@ -528,14 +684,14 @@ def _scope_set(raw) -> set:
 
 
 # --------------------------------------------------------------------------- authorize
-def validate_authorize(params) -> dict:
+def validate_authorize(params, source: str = "") -> dict:
     """Validate an authorization request (RFC 6749 4.1.1 + PKCE + RFC 8707). Returns the
     request record the consent page signs. Client and redirect URI problems raise with
     redirect=False (shown on our page); the rest redirect back to the client with an error."""
     if not active():
         raise OAuthError("temporarily_unavailable", "Not found.", redirect=False, status=404)
     q = {k: params.get(k) for k in params}
-    client = resolve_client(q.get("client_id"))
+    client = resolve_client(q.get("client_id"), source)
     redirect_uri = str(q.get("redirect_uri") or "")
     if not redirect_uri or not redirect_matches(redirect_uri, client["redirect_uris"]):
         raise OAuthError(
@@ -544,7 +700,12 @@ def validate_authorize(params) -> dict:
             redirect=False,
         )
     state = str(q.get("state") or "")
-    base = {"redirect_uri": redirect_uri, "state": state[:_STATE_MAX]}
+    # #1176: an error is sent back to the redirect URI only for a client the install
+    # explicitly trusts (a CIMD host on a NON-blank mcp_oauth_cimd_hosts list; the fetch
+    # already refused any other host). With the blank default any public host, and any DCR
+    # client, can register its own landing page, so its errors are shown on our page.
+    trusted = client["kind"] == "cimd" and bool(parse_hosts(settings.get("mcp_oauth_cimd_hosts")))
+    base = {"redirect_uri": redirect_uri, "state": state[:_STATE_MAX], "trusted": trusted}
     if len(state) > _STATE_MAX:
         raise OAuthError("invalid_request", "state is too long.", **_redir(base))
     if q.get("response_type") != "code":
@@ -566,9 +727,11 @@ def validate_authorize(params) -> dict:
     requested = _scope_set(q.get("scope")) or set(GRANTABLE_SCOPES)
     unknown = requested - set(GRANTABLE_SCOPES)
     if unknown:
+        # #1128: a fixed description: the tokens are the link author's text, and this one is
+        # shown on the install's own error page.
         raise OAuthError(
             "invalid_scope",
-            "Unknown scope(s): " + ", ".join(sorted(unknown)) + ".",
+            "The request asks for a scope this install does not offer.",
             **_redir(base),
         )
     return {
@@ -589,6 +752,36 @@ def _redir(base: dict) -> dict:
 
 def sign_request(req: dict) -> str:
     return _serializer("mcp-oauth-authz-v1").dumps(req)
+
+
+def _consent_digest(blob) -> str:
+    return hashlib.sha256(str(blob or "").encode("utf-8")).hexdigest()[:32]
+
+
+def consent_shown_stamp(user_id, blob) -> str:
+    """#1495: signed proof that THIS user was served the consent page for THIS request, and
+    when. The approve POST must carry it and arrive CONSENT_MIN_DWELL seconds later."""
+    return _serializer("mcp-oauth-consent-shown-v1").dumps(
+        {"u": int(user_id or 0), "r": _consent_digest(blob), "t": time.time()}
+    )
+
+
+def consent_dwell_ok(stamp, user_id, blob) -> bool:
+    """True when `stamp` came from consent_shown_stamp for this user and request and the
+    page has been shown for at least CONSENT_MIN_DWELL seconds."""
+    try:
+        rec = _serializer("mcp-oauth-consent-shown-v1").loads(str(stamp or ""), max_age=REQUEST_TTL)
+    except itsdangerous.BadData:
+        return False
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("u") != int(user_id or 0) or rec.get("r") != _consent_digest(blob):
+        return False
+    try:
+        shown = float(rec.get("t"))
+    except (TypeError, ValueError):
+        return False
+    return time.time() - shown >= CONSENT_MIN_DWELL
 
 
 def load_request(blob) -> dict | None:
@@ -637,6 +830,8 @@ def approve(user, req: dict, chosen_scopes) -> str:
     to the client. `chosen_scopes` may only narrow what the client asked for."""
     if not active():
         raise OAuthError("temporarily_unavailable", "Not found.", redirect=False, status=404)
+    if not _client_still_allowed(req.get("client_id")):
+        raise OAuthError("invalid_client", "Unknown client.", redirect=False)
     if not _resource_ok(req.get("resource")):
         return client_error_redirect(req, "invalid_target")
     scopes = (set(chosen_scopes or ()) & set(req["scopes"])) | {"api"}
@@ -791,6 +986,7 @@ def _grant_code(form: dict) -> dict:
             or form.get("redirect_uri") != g.redirect_uri
             or not _pkce_ok(form.get("code_verifier") or "", g.code_challenge)
             or not _resource_ok(g.resource)
+            or not _client_still_allowed(g.client_id)
         ):
             raise _bad_grant()
         if _user_ok(s, g) is None:
@@ -834,6 +1030,7 @@ def _grant_refresh(form: dict) -> dict:
             or g.refresh_expires_at < now
             or form.get("client_id") != g.client_id
             or not _resource_ok(g.resource)
+            or not _client_still_allowed(g.client_id)
             or _user_ok(s, g) is None
         ):
             raise _bad_grant()
@@ -883,6 +1080,7 @@ def _live_grant_for_access(s: Session, access_token: str):
         or not g.access_expires_at
         or g.access_expires_at <= _now()
         or not _resource_ok(g.resource)
+        or not _client_still_allowed(g.client_id)
     ):
         return None, None
     user = _user_ok(s, g)
@@ -924,6 +1122,7 @@ def api_identity(raw: str) -> dict | None:
             or not g.access_expires_at
             or g.access_expires_at <= _now()
             or not _resource_ok(g.resource)
+            or not _client_still_allowed(g.client_id)
         ):
             return None
         user = _user_ok(s, g)
@@ -932,12 +1131,22 @@ def api_identity(raw: str) -> dict | None:
         s.expunge(user)
         scopes = g.scopes or "api"
         grant_id = g.id
+    org_id = access.current_org_id(user)
+    if user.role == Role.ADMIN:
+        # #839: a consented connection "never includes administration" (consent page,
+        # docs/architecture/mcp-oauth.md), but admin-only /api routes gate on the ROLE (the
+        # docs scope plus _admin_block and friends), so an admin's grant reached them. The
+        # app acts at manager rank instead. make_transient first: the object loses its
+        # database identity, so no later session can flush the lowered role onto the
+        # stored account (an add would be an INSERT that fails on the key, never an UPDATE).
+        make_transient(user)
+        user.role = Role.MANAGER
     return {
         "kind": "user",
         "actor": user.email,
         "user": user,
         "scopes": scopes,
-        "org_id": access.current_org_id(user),
+        "org_id": org_id,
         "auth_kind": "mcp_oauth",
         "mcp_grant_id": grant_id,
     }

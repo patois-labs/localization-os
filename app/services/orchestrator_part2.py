@@ -120,7 +120,13 @@ class UnderTranslationError(Exception):
 
 
 def _resolved_glossary_id(
-    session, steps, source_locale, target_locale, project_content_type_id=None, notes=None
+    session,
+    steps,
+    source_locale,
+    target_locale,
+    project_content_type_id=None,
+    notes=None,
+    project=None,
 ):
     """The module Glossary a run's steps PIN, or None (fall through to auto-attach /
     project-scoped matching, byte-identical to pre-module when nothing is pinned).
@@ -149,6 +155,18 @@ def _resolved_glossary_id(
         g = gm.get(session, gid)
         if g is None or g.status != GlossaryStatus.APPROVED:
             continue
+        # A shared workflow's pin is checked against the RUNNING project's customer/org ring
+        # (the same authority a project-level pin uses), so another customer's glossary never
+        # reaches this project's prompts.
+        if project is not None:
+            from app.services import access
+
+            if not access.project_can_use_glossary(project, g):
+                if notes is not None:
+                    notes.append(
+                        f"skipped pinned glossary {gid}: it is not available to this project."
+                    )
+                continue
         if not gm.covers_pair(session, gid, source_locale, target_locale):
             if notes is not None:
                 notes.append(

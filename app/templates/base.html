@@ -276,7 +276,7 @@
     {% endif %}
     {% if meta.spend_cap_tripped %}
     <div class="warnbar spendbar" role="alert"{{ _ui_lang_attr }}>
-      {% if can_see_ai_spend(me) %}{{ t(request, 'chrome.spend_cap_html', spent='%.2f'|format(meta.spend_spent), cap='%.2f'|format(meta.spend_cap))|safe }}{% else %}{{ t(request, 'chrome.spend_cap_short') }}{% endif %}
+      {% if can_see_install_spend(me) %}{{ t(request, 'chrome.spend_cap_html', spent='%.2f'|format(meta.spend_spent), cap='%.2f'|format(meta.spend_cap))|safe }}{% else %}{{ t(request, 'chrome.spend_cap_short') }}{% endif %}
       {% if can_tune_ai(me) %}<a href="/setup-ai">{{ t(request, 'chrome.spend_cap_link') }}</a>{% endif %}
       {# The banner only ever shows once the cap IS tripped, so this compact meter
          is always the at/over-cap (danger) state - full red bar; the exact numbers

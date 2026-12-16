@@ -81,10 +81,14 @@ async def api_srx_validate(request: Request):
     if blocked:
         return blocked
     body = await _json(request)
-    raw, err = _decode_b64(body.get("srx_b64"))
+    try:
+        # #1619: a base64 decode of up to MAX_UPLOAD_BYTES runs off the event loop.
+        raw, err = await deps.offload_parse(_decode_b64, body.get("srx_b64"))
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
-    ok, msg = srx.validate(raw)
+    ok, msg = await deps.offload_check(srx.validate, raw)  # #1399: off the event loop
     if not ok:
         return JSONResponse({"ok": False, "error": f"invalid SRX: {msg}"}, status_code=400)
     return JSONResponse({"ok": True, "message": msg})
@@ -115,10 +119,14 @@ async def api_srx_upload(request: Request):
             status_code=403,
         )
     body = await _json(request)
-    raw, err = _decode_b64(body.get("srx_b64"))
+    try:
+        # #1619: a base64 decode of up to MAX_UPLOAD_BYTES runs off the event loop.
+        raw, err = await deps.offload_parse(_decode_b64, body.get("srx_b64"))
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
-    ok, msg = srx.validate(raw)
+    ok, msg = await deps.offload_check(srx.validate, raw)  # #1399: off the event loop
     if not ok:
         return JSONResponse({"ok": False, "error": f"rejected: {msg}"}, status_code=400)
     srx.write_custom_ruleset(raw)
@@ -443,6 +451,21 @@ def _write_validated_settings(
             ),
             None,
         )
+    # 1-mcp. #1355: while the MCP OAuth authorization server is on, app_base_url IS its issuer
+    # and the base of its authorize and token endpoints, so it decides where MCP clients send
+    # sign-ins and tokens, like the host-only mcp_oauth_* keys. Host-only for that time.
+    if "app_base_url" in normalized and _settings.get("mcp_oauth_enabled") == "1":
+        return (
+            JSONResponse(
+                {
+                    "ok": False,
+                    "error": "app_base_url is the MCP OAuth issuer while MCP OAuth is on, so it "
+                    "can only be changed on the host (`config set`), not over /api.",
+                },
+                status_code=400,
+            ),
+            None,
+        )
     # 1b. THE FEATURE-FLAG ARM. Flags get their own named wire door so the change is
     # recorded as `feature.toggle` and the MCP exclusion is real (see the docstring).
     # AFTER the immutable law on purpose: the four feature keys that are ALSO
@@ -576,8 +599,16 @@ def api_admin_config_get(request: Request):
     _ident, _org_id, blocked = _r3_gate(request)
     if blocked:
         return blocked
-    payload = {k: _masked_setting(k) for k in _settings.DEFAULTS}
-    payload["egress_private_allowlist"] = _settings.egress_policy_view()
+    keys = _settings.DEFAULTS
+    if access.multi_org_active():
+        # Security run 2: under multi-org the install's identity, mail and other security
+        # configuration is a host-operator view (its writes are refused, #281). Secret keys
+        # stay listed: they only ever read as (set)/(unset).
+        hidden = _settings.security_setting_keys()
+        keys = [k for k in keys if k not in hidden or _settings.is_secret_key(k)]
+    payload = {k: _masked_setting(k) for k in keys}
+    if not access.multi_org_active():
+        payload["egress_private_allowlist"] = _settings.egress_policy_view()
     return JSONResponse({"ok": True, "settings": payload})
 
 

@@ -247,12 +247,53 @@ def check_linguist_backfill():
     assert linguist is not None and linguist.password_must_change, "backfilled linguist"
 
 
+def check_seeded_defaults_beyond_loopback():
+    """#828: a seeded linguist/user1 (or admin) that still holds its published default
+    password cannot be claimed by the first caller once the install is reachable beyond
+    loopback: the sign-in gets the ordinary invalid-credentials answer."""
+    for name in ("linguist", "user1"):
+        row = security.get_by_email(name)
+        assert row is not None and row.password_must_change, f"{name} seeded must-change"
+    loopback = patch.object(config, "HOST", "127.0.0.1")
+    with loopback:
+        assert security.authenticate("user1", "user1") is not None, "plain local install"
+    postures = (
+        patch.object(config, "HOST", "0.0.0.0"),
+        patch.object(config, "IS_SERVER", True),
+        patch.object(config, "SECURITY_ALLOWED_HOSTS", "machine.tailnet.test"),
+        patch.object(config, "APP_BASE_URL", "https://tms.example.test"),
+    )
+    for posture in postures:
+        with loopback, posture:
+            for name in ("linguist", "user1"):
+                assert security.authenticate(name, name) is None, (name, posture.attribute)
+    with patch.object(config, "HOST", "0.0.0.0"):
+        client = TestClient(app, base_url="http://localhost")
+        csrf_for(client)
+        result = client.post(
+            "/auth/login",
+            data={"email": "linguist", "password": "linguist", "next": "/"},
+            follow_redirects=False,
+        )
+        assert "password-change" not in result.headers.get("location", ""), result.headers
+        assert result.status_code != 303 or "/auth/login" in result.headers["location"]
+        # An administrator reset on the host gives the account a real password again.
+        row = security.get_by_email("user1")
+        fresh = "Seed-Reset-" + "x" * 12  # pregate: allow-secret disposable test password
+        with Session(engine) as session:
+            ok, _msg = security.admin_set_password(session, row.id, fresh, actor="test")
+        assert ok
+        assert security.authenticate("user1", fresh) is not None, "reset restores sign-in"
+    print("  #828: seeded default passwords refused beyond loopback; reset restores")
+
+
 def main():
     init_db()
     failures = []
     for check in (
         check_seed,
         check_linguist_backfill,
+        check_seeded_defaults_beyond_loopback,
         check_hosts,
         check_mode,
         check_dev_seed_bind,

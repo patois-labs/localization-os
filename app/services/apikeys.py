@@ -182,9 +182,11 @@ def create_remote_key(
 # over /api refuses it, so a stolen admin-scoped key can never self-replicate.
 # "scim" (Train I) is the grant an IdP's SCIM key carries: it is what unlocks the /scim/v2
 # provisioning mount (Bearer + X-Loc-Token), and only when the key's owner is an active
-# admin. It adds NO reach on the ordinary /api surface beyond the base "api" grant every
-# key implicitly holds — the document/key/admin routes stay gated by "docs"/"keys"/"admin".
+# admin. It is a CLOSED scope (#1101): a key carrying it is refused on the ordinary /api
+# surface altogether (deps._resolve_api_identity), whatever else it carries.
 ALL_SCOPES: frozenset = frozenset({"api", "docs", "keys", "admin", "scim"})
+#: Grants that close the /api surface to the key that carries them (#1101).
+CLOSED_SCOPES: frozenset = frozenset({"scim"})
 
 
 def normalize_scopes(scopes: str) -> str:

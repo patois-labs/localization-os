@@ -40,7 +40,7 @@ import logging
 from collections import namedtuple
 from datetime import datetime
 
-from sqlalchemy import false, func
+from sqlalchemy import false, func, or_
 from sqlmodel import Session, select
 
 from app.models import (
@@ -65,6 +65,7 @@ SUBJECT_MAX = 200
 BODY_MAX = 4000
 POSTS_PER_THREAD_MAX = 200
 OPEN_THREADS_PER_SEGMENT_MAX = 20
+OPEN_THREADS_PER_AUTHOR_MAX = 50  # #1465: open threads one author may hold per project
 LIST_PAGE_MAX = 50
 
 
@@ -312,6 +313,30 @@ def _require_view(session: Session, user, project_id: int, *, trusted: bool = Fa
         raise QueryNotFound("no such query thread.")
 
 
+def _hides_hidden_keys(user, trusted: bool) -> bool:
+    """#1302: keys hidden from translators are manager-and-up, and so are their threads."""
+    from app.services import security
+
+    if trusted or not security.auth_required():
+        return False
+    return not security.can_manage(user)
+
+
+def visible_key_threads(stmt, user, trusted_operator=False):
+    """#1302/#1603: the same hidden-key boundary for lists and worklist counts."""
+    if _hides_hidden_keys(user, trusted_operator):
+        hidden = select(StringKey.id).where(StringKey.is_hidden.is_(True))
+        stmt = stmt.where(or_(QueryThread.key_id.is_(None), QueryThread.key_id.not_in(hidden)))
+    return stmt
+
+
+def _key_is_hidden(session: Session, key_id) -> bool:
+    if key_id is None:
+        return False
+    sk = session.get(StringKey, key_id)
+    return bool(sk is not None and sk.is_hidden)
+
+
 def _visible_thread(
     session: Session, user, thread_id: int, *, trusted: bool = False, org_id=None
 ) -> QueryThread:
@@ -319,6 +344,8 @@ def _visible_thread(
     if t is None:
         raise QueryNotFound("no such query thread.")
     _require_view(session, user, t.project_id, trusted=trusted, org_id=org_id)
+    if _hides_hidden_keys(user, trusted) and _key_is_hidden(session, t.key_id):
+        raise QueryNotFound("no such query thread.")  # #1302
     return t
 
 
@@ -341,6 +368,7 @@ def _validate_assignee(
     *,
     project_id: int | None = None,
     trusted: bool = False,
+    key_id: int | None = None,
 ) -> str:
     """`assignee_email` must resolve to an existing, active user WITHIN THE CALLER'S
     VISIBILITY RING, or be empty (clears the assignment). This closes both the mail-relay
@@ -430,6 +458,13 @@ def _validate_assignee(
         proj = session.get(Project, project_id)
         if proj is None or not access.can_view_project(session, u, proj):
             raise generic
+    # #1458: a thread on a key hidden from translators is manager-and-up (#1302), so only a
+    # manager can be its assignee (and its mail recipient).
+    if key_id is not None and _key_is_hidden(session, key_id):
+        from app.services import security
+
+        if security.auth_required() and not security.can_manage(u):
+            raise generic
     return u.email
 
 
@@ -474,11 +509,18 @@ def open_thread(
     author is the UNFORGEABLE identity (H2): `user.email` when authenticated, the `actor`
     string only on the trusted-operator (console) arm."""
     _require_view(session, user, scope.project_id, trusted=trusted_operator, org_id=org_id)
+    if _hides_hidden_keys(user, trusted_operator) and _key_is_hidden(session, scope.key_id):
+        raise QueryNotFound("no such query thread.")  # #1302: as if the key did not exist
     me = _identity(user, actor, trusted_operator)
     subj = _check_subject(subject)
     text = _check_body(body)
     assignee = _validate_assignee(
-        session, user, assignee_email, project_id=scope.project_id, trusted=trusted_operator
+        session,
+        user,
+        assignee_email,
+        project_id=scope.project_id,
+        trusted=trusted_operator,
+        key_id=scope.key_id,
     )
 
     # Open-threads-per-segment cap (§3.4) — counts rows, not post_count.
@@ -494,6 +536,23 @@ def open_thread(
             raise QueryConflict(
                 "segment %s has reached its %d open-query limit; close a query before "  # noqa: UP031
                 "opening another." % (scope.segment_id, OPEN_THREADS_PER_SEGMENT_MAX)
+            )
+    # #1465: and per author per project, whatever the anchor (a project- or document-anchored
+    # thread has no segment cap), so one account cannot open threads, and mail, without end.
+    if not trusted_operator:
+        mine = session.exec(
+            select(func.count())
+            .select_from(QueryThread)
+            .where(
+                QueryThread.project_id == scope.project_id,
+                QueryThread.author == me,
+                QueryThread.status != QueryStatus.CLOSED,
+            )
+        ).one()
+        if mine >= OPEN_THREADS_PER_AUTHOR_MAX:
+            raise QueryConflict(
+                "you have %d open queries on this project, the limit; close one before "  # noqa: UP031
+                "opening another." % OPEN_THREADS_PER_AUTHOR_MAX
             )
 
     now = _utcnow()
@@ -657,7 +716,12 @@ def assign(
     if not (trusted_operator or _is_reopen_authorized(user, me, thread)):
         raise QueryForbidden("only the query author or a reviewer may assign it.")
     thread.assignee_email = _validate_assignee(
-        session, user, assignee_email, project_id=thread.project_id, trusted=trusted_operator
+        session,
+        user,
+        assignee_email,
+        project_id=thread.project_id,
+        trusted=trusted_operator,
+        key_id=thread.key_id,
     )
     thread.updated_at = _utcnow()
     session.add(thread)
@@ -740,6 +804,7 @@ def list_threads(
         stmt = stmt.where(QueryThread.segment_id == segment_id)
     if key_id is not None:
         stmt = stmt.where(QueryThread.key_id == key_id)
+    stmt = visible_key_threads(stmt, user, trusted_operator)
     if status is not None:
         stmt = stmt.where(QueryThread.status == status)
     if assignee is not None:
@@ -769,7 +834,9 @@ def list_threads(
 
 
 # --- the vendor writer (§7.3) — the ONLY vendor path into these tables ------- #
-def _vendor_thread_assignee(session: Session, leg: VendorDispatch, project_id) -> str:
+def _vendor_thread_assignee(
+    session: Session, leg: VendorDispatch, project_id, *, key_id=None
+) -> str:
     """The address a vendor-originated thread is assigned to so it lands in a human's
     worklist (§7.3): the paused step's `assignee_email` if any, else the run's `created_by`.
 
@@ -802,7 +869,7 @@ def _vendor_thread_assignee(session: Session, leg: VendorDispatch, project_id) -
         # short-circuit (org_id/customer None), but existence/active + the thread-customer
         # ring + the assignee's project visibility all still run against the resolved user.
         return _validate_assignee(
-            session, security.SYSTEM, candidate, project_id=project_id, trusted=False
+            session, security.SYSTEM, candidate, project_id=project_id, trusted=False, key_id=key_id
         )
     except QueryError:
         log.warning(
@@ -865,6 +932,11 @@ def record_vendor_post(
             thread is None
             or thread_doc != leg.document_id
             or (thread.target_locale or "").lower() != (leg.target_locale or "").lower()
+            # #1139: and on THIS unit's segment. Only threads on dispatched segments ever go
+            # out with a leg, so a document-scoped thread or one on another segment of the
+            # document was never disclosed to the vendor and is refused like a missing one.
+            or thread.segment_id is None
+            or str(thread.segment_id) != str(segment_id)
         ):
             raise QueryNotFound("no such query thread for reply_to.")
         # Post-level idempotency: an already-admitted (thread, external_id) is a no-op.
@@ -876,6 +948,12 @@ def record_vendor_post(
             ).first()
             if existing is not None:
                 return existing
+        # #1303: only a live thread that shipped with this leg. A CLOSED thread, or a live
+        # one cut by the per-segment dispatch cap, was never disclosed to the vendor.
+        # #1466: a leg with no recorded set (dispatched before #1303) shipped none: fail closed.
+        shipped = (leg.contract_ids or {}).get("queries") or []
+        if thread.status == QueryStatus.CLOSED or str(thread.id) not in {str(r) for r in shipped}:
+            raise QueryNotFound("no such query thread for reply_to.")
         if _post_count_rows(session, thread.id) >= POSTS_PER_THREAD_MAX:
             raise QueryConflict(
                 "this thread has reached its %d-post limit; open a new query."  # noqa: UP031
@@ -958,7 +1036,7 @@ def record_vendor_post(
         status=QueryStatus.OPEN,
         author="",
         author_kind="vendor",
-        assignee_email=_vendor_thread_assignee(session, leg, scope.project_id),
+        assignee_email=_vendor_thread_assignee(session, leg, scope.project_id, key_id=scope.key_id),
         vendor_id=vendor_id,
         dispatch_id=dispatch_id,
         external_id=external_id,

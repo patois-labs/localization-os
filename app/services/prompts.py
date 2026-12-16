@@ -234,6 +234,23 @@ def fence_source_value(value: str) -> str:
     return CONTENT_FENCE_OPEN + _neutralise_fence_markers(value) + CONTENT_FENCE_CLOSE
 
 
+#: Step-template placeholders whose value is the same for every call of a run.
+STABLE_STEP_KEYS = frozenset({"source_locale", "target_locale", "context", "style_guide"})
+
+
+def step_prompt_head(template: str, ctx: dict) -> str:
+    """The rendered text of `template` up to its first per-call placeholder (one in `ctx` and
+    not in STABLE_STEP_KEYS): the part of an llm_agent step prompt that is identical for
+    every segment of a run, used as run_completion's cache_prefix. A template that starts
+    with per-call text has an empty head."""
+    t = template or ""
+    for m in _PLACEHOLDER.finditer(t):
+        if m.group(1) in ctx and m.group(1) not in STABLE_STEP_KEYS:
+            t = t[: m.start()]
+            break
+    return render_step_prompt(t, ctx)[0]
+
+
 def render_step_prompt(template: str, ctx: dict) -> tuple[str, bool]:
     """`render` + the <content> fence (GitHub #344) -- THE single llm_agent render
     seam, called from BOTH orchestrator loops instead of `render` directly.
@@ -765,11 +782,19 @@ def resolve_effective_prompt(
     return ResolvedPrompt(default_text, PROMPT_SOURCE_DEFAULT, None, None)
 
 
+def _term_text(value) -> str:
+    """A glossary term as ONE prompt line: any line break becomes a space, so a stored
+    multi-line term can never add its own prompt lines or sections (#822). A single-line
+    term is returned unchanged."""
+    return " ".join(str(value or "").splitlines())
+
+
 def glossary_line(terms: list[dict]) -> str:
     """Inline one-line glossary text for prompt injection ("(none)" when empty)."""
     return (
         "; ".join(
-            f"{t['source_term']}→{'(do not translate)' if t['dnt'] else t['target_term']}"
+            f"{_term_text(t['source_term'])}→"
+            f"{'(do not translate)' if t['dnt'] else _term_text(t['target_term'])}"
             for t in terms
         )
         or "(none)"
@@ -1102,13 +1127,14 @@ def translation_prompt(
     if must_use:
         lines.append("Use these term translations exactly:")
         lines += [
-            f"  - {t['source_term']} -> {t['target_term']}"
-            f"{' (' + t['sense_label'] + ')' if t.get('sense_label') else ''}"
+            f"  - {_term_text(t['source_term'])} -> {_term_text(t['target_term'])}"
+            f"{' (' + _term_text(t['sense_label']) + ')' if t.get('sense_label') else ''}"
             for t in must_use
         ]
     if dnt:
         lines.append(
-            "Do NOT translate (keep verbatim): " + ", ".join(t["source_term"] for t in dnt)
+            "Do NOT translate (keep verbatim): "
+            + ", ".join(_term_text(t["source_term"]) for t in dnt)
         )
     # TM few-shot (2B): the fenced examples block supersedes the legacy single
     # tm_ref line. Byte-stable when absent (no line emitted).

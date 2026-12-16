@@ -35,11 +35,11 @@ log = logging.getLogger(__name__)
 _IN_WIDTH = 500
 # Read size of the streamed pre-scan (its memory: about two blocks).
 _SCAN_BLOCK = 1024 * 1024
-_ENTITY = re.compile(rb"<!ENTITY", re.IGNORECASE)
+_ENTITY = re.compile(rb"<!(?:ENTITY|ATTLIST)", re.IGNORECASE)  # #1544: DTD attribute defaults
 # Bytes carried from one block into the next: the longest pattern minus one, so a match that
 # straddles two blocks is found. A <tu> match lying wholly inside the carried tail was already
 # counted with the previous block, so it is subtracted (see _count_tus).
-_CARRY = len(b"<!ENTITY") - 1
+_CARRY = len(b"<!ATTLIST") - 1
 
 
 def _count_tus(data: bytes) -> int:
@@ -95,11 +95,56 @@ class CountingReader:
     def __init__(self, fh):
         self._fh = fh
         self.bytes_read = 0
+        # Set by the importer while one <tu> is open: ElementTree only hands the unit over
+        # at its end tag, holding all of it (and several copies of its text) in memory, so
+        # the bytes one unit may span are checked here, as the parser reads (#898).
+        self.unit_start: int | None = None
+        self.unit_cap = 0
+        # #1070: and wherever no <tu> is open (a header note, text loose in <body>, a
+        # namespaced TMX), ElementTree holds everything read since the last end tag, so the
+        # bytes between two end tags get the same cap. Set by the importer at each end event.
+        self.last_end = 0
+        # #1238: the parser builds a start tag's whole attribute dict before any event, so
+        # the attributes per tag are counted here, on each block before the parser gets it.
+        self._attrs = None
+        self._head = True
 
     def read(self, n: int = -1) -> bytes:
+        if self.unit_cap and (
+            (self.unit_start is not None and self.bytes_read - self.unit_start > self.unit_cap)
+            or self.bytes_read - self.last_end > self.unit_cap
+        ):
+            from app.services.seed_caps import InputLimitError
+
+            raise InputLimitError(
+                f"one translation unit or element of this TMX file is over {self.unit_cap} "
+                "bytes. Nothing was stored. A segment may hold at most MAX_SEGMENT_CHARS "
+                "characters."
+            )
         data = self._fh.read(n)
         self.bytes_read += len(data)
+        self._check_attributes(data)
         return data
+
+    def _check_attributes(self, data: bytes) -> None:
+        from app.filters import xml_guard
+        from app.services.seed_caps import InputLimitError
+
+        if self._head:
+            self._head = False
+            if xml_guard.unsafe_declared_encoding(data):  # #1213: its tags cannot be counted
+                raise InputLimitError(
+                    "this TMX file declares an encoding that is not supported. Save it as "
+                    "UTF-8 and try again. Nothing was stored."
+                )
+            codec = xml_guard.sniff_codec(data[: xml_guard.XML_HEAD_BYTES])
+            if codec is not None:
+                self._attrs = xml_guard.AttributeStream(codec)
+        if self._attrs is not None and self._attrs.feed(data, final=not data):
+            raise InputLimitError(
+                f"this TMX file has a start tag with more than {xml_guard.MAX_TAG_ATTRIBUTES} "
+                "attributes or namespace declarations. Nothing was stored."
+            )
 
 
 class ImportSpool:

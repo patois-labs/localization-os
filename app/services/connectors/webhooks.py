@@ -32,6 +32,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 from datetime import datetime
 
 from sqlmodel import Session
@@ -41,6 +42,125 @@ from app.models import Connection, WebhookEvent
 from app.services import access
 
 log = logging.getLogger("loc_tms.connectors.webhooks")
+
+#: #1165: at most this many webhook connector_translate jobs QUEUED per connection. A verified
+#: delivery past it is answered 429 and left unsettled, so the sender's retry is processed once
+#: the backlog drains; a secret holder can no longer fill the shared long job pool.
+WEBHOOK_MAX_QUEUED_PER_CONNECTION = 5
+_ENQUEUE_LOCK = threading.Lock()
+
+
+class WebhookBacklogFull(Exception):
+    """The connection already has WEBHOOK_MAX_QUEUED_PER_CONNECTION webhook jobs queued."""
+
+
+def submit_webhook_job(connection_id: int, payload: dict, *, sweep_on_full: bool = False) -> int:
+    """Queue one targeted webhook connector_translate job, refusing past the per-connection
+    backlog cap (#1165). Raises WebhookBacklogFull. With `sweep_on_full`, a full backlog
+    turns one queued job into a whole-connection run (#1436). Confluence always refuses
+    overflow instead: its listing cannot cover every named page (#1575)."""
+    from sqlmodel import select
+
+    from app.models import Job, JobStatus
+    from app.services import jobs
+
+    # #1575: a capped or unscoped Confluence listing cannot cover named pages.
+    # Keep queued ids intact and leave overflow unsettled for the sender to retry.
+    with Session(engine) as s:
+        conn = s.get(Connection, connection_id)
+        if conn and conn.kind == "confluence":
+            sweep_on_full = False
+
+    with _ENQUEUE_LOCK:
+        with Session(engine) as s:
+            queued = s.exec(
+                select(Job).where(
+                    Job.kind == "connector_translate",
+                    Job.status == JobStatus.QUEUED,
+                )
+            ).all()
+        mine = [
+            j
+            for j in queued
+            if (j.payload or {}).get("connection_id") == connection_id
+            and (
+                j.created_by == "webhook" or (j.payload or {}).get("connector_trigger") == "webhook"
+            )
+        ]
+        if len(mine) >= WEBHOOK_MAX_QUEUED_PER_CONNECTION:
+            # #1278: the cap bounds WORK, not acceptance. Fold the new ids into a queued job
+            # with room, so a secret holder who keeps the backlog full cannot make a real
+            # delivery be refused (the caller records Jira overflow as pending instead).
+            new_ids = [str(x) for x in (payload.get("webhook_record_ids") or [])]
+
+            def _room(j):
+                return len((j.payload or {}).get("webhook_record_ids") or [])
+
+            for job in sorted(mine, key=_room) if new_ids else []:
+                jid = _coalesce_into(job.id, new_ids)
+                if jid is not None:
+                    return jid
+            for job in sorted(mine, key=_room) if new_ids and sweep_on_full else []:
+                jid = _to_sweep(job.id)
+                if jid is not None:
+                    return jid
+            raise WebhookBacklogFull(
+                f"{len(mine)} webhook jobs are already queued for this connection; retry later"
+            )
+        return jobs.submit("connector_translate", payload, actor="webhook")
+
+
+def _coalesce_into(job_id: int, new_ids: list[str]) -> int | None:
+    """Union `new_ids` into a still-QUEUED webhook job's id list (capped at _MAX_CHANGED_IDS).
+    Returns the job id, or None when the job has no room or was claimed meanwhile (the
+    conditional UPDATE only touches a row that is still queued)."""
+    from sqlalchemy import update
+
+    from app.models import Job, JobStatus
+
+    with Session(engine) as s:
+        job = s.get(Job, job_id)
+        if job is None or job.status != JobStatus.QUEUED:
+            return None
+        pl = dict(job.payload or {})
+        if pl.get("webhook_sweep"):
+            return job_id  # a whole-connection run already covers every id (#1436)
+        ids = [str(x) for x in (pl.get("webhook_record_ids") or [])]
+        merged = list(dict.fromkeys(ids + new_ids))
+        if len(merged) > _MAX_CHANGED_IDS:
+            return None
+        pl["webhook_record_ids"] = merged
+        pl["webhook_article_ids"] = merged
+        res = s.exec(
+            update(Job).where(Job.id == job_id, Job.status == JobStatus.QUEUED).values(payload=pl)
+        )
+        s.commit()
+        return job_id if res.rowcount else None
+
+
+def _to_sweep(job_id: int) -> int | None:
+    """Turn a still-QUEUED webhook job into a whole-connection run (no id list, so the job
+    handler runs translate_now): what a backlog that a secret holder keeps full of ids
+    falls back to, so a genuine delivery is still covered and answered 200 (#1436). Returns
+    the job id, or None when the job was claimed meanwhile."""
+    from sqlalchemy import update
+
+    from app.models import Job, JobStatus
+
+    with Session(engine) as s:
+        job = s.get(Job, job_id)
+        if job is None or job.status != JobStatus.QUEUED:
+            return None
+        pl = dict(job.payload or {})
+        pl["webhook_record_ids"] = []
+        pl["webhook_article_ids"] = []
+        pl["webhook_sweep"] = True
+        res = s.exec(
+            update(Job).where(Job.id == job_id, Job.status == JobStatus.QUEUED).values(payload=pl)
+        )
+        s.commit()
+        return job_id if res.rowcount else None
+
 
 # Hard cap on the number of changed record ids one delivery may carry into the job
 # payload/logs (D5 audit). Enforced DURING extraction (early break + set-based O(1)
@@ -380,6 +500,7 @@ def handle_intake(connection_id: int, body: bytes, headers: dict, *, enqueue) ->
     diagnosable response, but a BAD SIGNATURE returns 401 without revealing whether
     the connection exists (do not leak connection existence to an unsigned caller).
     """
+    from app.services.connectors import kind_enabled
     from app.services.connectors import store as conn_store  # lazy: avoid import cycle
 
     conn = conn_store.get(connection_id)
@@ -391,7 +512,14 @@ def handle_intake(connection_id: int, body: bytes, headers: dict, *, enqueue) ->
     # secret — equalizing BOTH operations a latency probe could otherwise use to
     # distinguish "connection exists" from "does not exist" (both branches still
     # return an identical 401).
-    if conn is None or not access.org_active(conn.org_id) or not supports_webhook(conn.kind):
+    # A missing id still pays the org lookup when multi-org is enabled.
+    org_active = access.org_active((conn.org_id if conn is not None else None) or -1)
+    if (
+        conn is None
+        or not org_active
+        or not supports_webhook(conn.kind)
+        or not kind_enabled(conn.kind)
+    ):
         conn_store.dec_secret(_dummy_encrypted_token())
         hmac.new(b"loc-studio-dummy-equalize-secret", body or b"", hashlib.sha256).digest()
         return IntakeResult(401, False, "unauthorized")
@@ -424,7 +552,10 @@ def handle_intake(connection_id: int, body: bytes, headers: dict, *, enqueue) ->
         # into a full paid-MT sweep (review finding) — the watermark backstop
         # reconciles anything missed.
         if is_ping_pull(conn.kind):
-            job_id = enqueue(conn.id, conn.kind, [])
+            try:
+                job_id = enqueue(conn.id, conn.kind, [])
+            except WebhookBacklogFull as exc:
+                return IntakeResult(429, False, str(exc))  # unsettled: the retry re-processes
             # SETTLE regardless of whether a job resulted (D4): otherwise a replay
             # of a job-less accept would re-run.
             settle_event(conn.id, event_id, job_id)
@@ -439,7 +570,10 @@ def handle_intake(connection_id: int, body: bytes, headers: dict, *, enqueue) ->
         # same signed no-op body dedups instead of re-extracting.
         settle_event(conn.id, event_id, None)
         return IntakeResult(200, True, "accepted (no changed records identified)")
-    job_id = enqueue(conn.id, conn.kind, record_ids)
+    try:
+        job_id = enqueue(conn.id, conn.kind, record_ids)
+    except WebhookBacklogFull as exc:
+        return IntakeResult(429, False, str(exc))  # unsettled: the retry re-processes (#1165)
     # SETTLE on every accept — including the default button-trigger posture where
     # enqueue records PENDING and returns None (job_id stays NULL). Keying dedup on
     # settlement (not job_id) is what stops a captured signed POST replaying

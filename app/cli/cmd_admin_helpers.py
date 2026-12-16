@@ -660,7 +660,10 @@ def _lqa_rulebook_get(args, emit) -> int:
         emit.json({"ok": True, "source": args.source, "target": args.target, "rulebook": text})
     else:
         if text:
-            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+            from app.cli._common import write_data_stdout
+
+            # #1413: an org admin's text, escaped on a terminal
+            write_data_stdout(text if text.endswith("\n") else text + "\n", text_mode=True)
         else:
             emit.say(f"(no rulebook for {args.source}->{args.target})")
     return 0

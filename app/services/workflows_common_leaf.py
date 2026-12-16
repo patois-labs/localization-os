@@ -118,6 +118,21 @@ def _coerce_doc_agent_chunk(v):
     )
 
 
+def _coerce_doc_agent_options(v, current=None):
+    """Per-step add-on settings (`doc_agent_options`): validated and merged by the add-on
+    module when it is installed. None clears. Without the add-on module installed any real
+    setting is refused."""
+    if v is None:
+        return None
+    try:
+        from app.services import doc_agent
+    except ImportError:
+        if isinstance(v, dict) and any(x is not None and str(x).strip() for x in v.values()):
+            raise WorkflowError(DOC_AGENT_MISSING_MESSAGE) from None
+        return None
+    return doc_agent.validate_options(v, current)
+
+
 def doc_agent_enabled() -> bool:
     """The install switch (strict "1" allowlist; unreadable = off)."""
     try:
@@ -161,6 +176,33 @@ def _require_doc_agent_settable(new_mode: str, current_mode: str = "") -> None:
         raise WorkflowError(DOC_AGENT_MISSING_MESSAGE)
     if not doc_agent_enabled():
         raise WorkflowError(DOC_AGENT_OFF_MESSAGE)
+
+
+def _require_doc_agent_options_settable(new_opts, current_opts=None) -> None:
+    """Same gate as the mode: SETTING (changing to) a non-empty set of settings needs the
+    switch on and the module installed; clearing them (all or some), or re-saving what the step
+    already carries, is always allowed."""
+    if not new_opts or new_opts == (current_opts or None):
+        return
+    cur = current_opts or {}
+    if all(k in cur and cur[k] == v for k, v in new_opts.items()):
+        return  # only taking settings away (a reset to the default), nothing new is set
+    if not doc_agent_enabled():
+        raise WorkflowError(DOC_AGENT_OFF_MESSAGE)
+    if not doc_agent_installed():
+        raise WorkflowError(DOC_AGENT_MISSING_MESSAGE)
+
+
+def _require_doc_agent_notes_fit(mode: str, opts) -> None:
+    """Add-on settings check, run by the add-on module when it is installed. Without the
+    add-on module there is nothing to check."""
+    if mode != "decision_log" or not opts:
+        return
+    try:
+        from app.services import doc_agent
+    except ImportError:
+        return
+    doc_agent.check_notes_fit(opts, mode)
 
 
 def _require_doc_agent_engine(mode: str, provider) -> None:
@@ -511,6 +553,7 @@ _LQA_DEAD_FIELDS = (
     "memory_mode",
     "doc_agent_mode",
     "doc_agent_chunk",
+    "doc_agent_options",
 )
 
 
@@ -543,6 +586,7 @@ _HUMAN_REVIEW_DEAD_FIELDS = (
     "memory_mode",
     "doc_agent_mode",
     "doc_agent_chunk",
+    "doc_agent_options",
     "lqa_threshold",
     "parallel_group",
 )

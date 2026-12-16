@@ -3,6 +3,9 @@
 Documented in: docs/architecture/content-and-projects.md
 """
 
+import re
+from contextlib import aclosing
+
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse, Response
 from sqlmodel import Session
@@ -39,11 +42,21 @@ from app.web.deps import (
     _wants_html,
     offload_parse,
     read_capped_upload,
+    tmx_form,
 )
 from app.web.form_errors import redirect_with_error
 from app.web.streaming import StreamingResponse
 
 router = APIRouter()
+
+# #1178: the Trados return-package refusals that carry no stored package value
+_SDL_OWN_REFUSALS = frozenset(
+    {
+        "this project has no documents imported from a Trados package",
+        "that Trados package is not in this project",
+    }
+)
+_SDL_REBUILD = re.compile(r"document \d+ did not rebuild as a Trados return package")
 
 
 # --- delivery / download (P1, item 3) ---
@@ -78,10 +91,17 @@ def project_export(project_id: int, request: Request, session: Session = Depends
         except ValueError as exc:
             from urllib.parse import quote
 
-            page_guard.attest(request, "err", str(exc))
-            return RedirectResponse(
-                f"/projects/{project_id}?err=" + quote(str(exc)), status_code=303
-            )
+            msg = str(exc)
+            # #1178: two refusals name the uploader's package GUIDs or file names; they get
+            # the product's fixed sentence. Only the service's own sentences are attested.
+            if msg.startswith("this project holds documents from more than one"):
+                return redirect_with_error(f"/projects/{project_id}", "sdl_return_pick_package")
+            if msg.startswith("nothing to return"):
+                return redirect_with_error(f"/projects/{project_id}", "sdl_return_nothing")
+            if msg not in _SDL_OWN_REFUSALS and not _SDL_REBUILD.fullmatch(msg):
+                return RedirectResponse(f"/projects/{project_id}?err=export", status_code=303)
+            page_guard.attest(request, "err", msg)
+            return RedirectResponse(f"/projects/{project_id}?err=" + quote(msg), status_code=303)
         audit.log(
             actor=_actor_email(request),
             action="project.export",
@@ -111,7 +131,9 @@ def project_export(project_id: int, request: Request, session: Session = Depends
 
         # B13: a key project's refusal NAMES the key surface, so it is surfaced
         # verbatim rather than folded into the generic `err=export` flash.
-        if keys_svc.is_key_project(project):
+        # #1009: only with no `batch`: a batch refusal quotes the request's own batch text,
+        # which must never be attested as the product's message.
+        if keys_svc.is_key_project(project) and batch is None:
             # A GET: record the service's own sentence for the page guard (it names the
             # key surface and the project id, never a value from this request).
             page_guard.attest(request, "err", str(exc))
@@ -193,10 +215,6 @@ def project_export(project_id: int, request: Request, session: Session = Depends
 async def tm_import(
     project_id: int,
     request: Request,
-    source_locale: str = Form(...),
-    target_locale: str = Form(...),
-    file: UploadFile = File(...),
-    acknowledge_placeholder_loss: str = Form(""),
     session: Session = Depends(get_session),
 ):
     blocked = _visibility_block(request, session, project_id)
@@ -205,6 +223,25 @@ async def tm_import(
     me = security.session_user(request)
     if security.auth_required() and not security.can_write(me):
         return _error_page(request, 403, "Importing TM requires a write role.")
+    # The ring and role checks run before the multipart body is read: a foreign or unknown
+    # project answers 404 whatever the form holds (#1613 caps the form via tmx_form).
+    async with aclosing(tmx_form(request)) as forms:
+        async for form in forms:
+            return await _tm_import_form(project_id, request, form, session)
+    return _error_page(request, 400, "Pass one file and source and target locales.")
+
+
+async def _tm_import_form(project_id: int, request: Request, form, session: Session):
+    file = form.get("file")
+    source_locale = form.get("source_locale")
+    target_locale = form.get("target_locale")
+    acknowledge_placeholder_loss = form.get("acknowledge_placeholder_loss", "")
+    if (
+        not hasattr(file, "file")
+        or not isinstance(source_locale, str)
+        or not isinstance(target_locale, str)
+    ):
+        return _error_page(request, 400, "Pass one file and source and target locales.")
     # S6 (ADR 0094): a file at or under TMX_IMPORT_INLINE_MAX_BYTES is imported right here,
     # as before (counts on the page at once). A bigger one is never buffered in memory: what
     # was read so far plus the rest of the upload is copied to disk in a bounded worker (under
@@ -320,13 +357,13 @@ def tm_export(
 
 
 # --- attach an already-established TM / glossary (feedback item 5) -------------
-# Four thin routes over app/services/project_sources. Each carries the SAME two gates
-# every other project mutation on this page carries — the visibility block, then
-# can_write — because attaching is a write to how the project translates, not a read.
+# Four thin routes over app/services/project_sources. Each carries the visibility block,
+# then can_tune_ai (admin, linguist) -- attaching memory or terminology changes how every
+# later run translates, and the /api and CLI twins gate it the same way (#1010).
 # All scoping (org/customer ring, source visibility) happens in the service, so the
 # web and CLI surfaces cannot drift on it.
 def _sources_write_block(request, session, project_id, what: str):
-    """Shared preamble: resolve + visibility-block + can_write-gate. Returns
+    """Shared preamble: resolve + visibility-block + can_tune_ai gate. Returns
     (project, response) — `response` non-None means stop and return it."""
     project = session.get(Project, project_id)
     if not project:
@@ -335,8 +372,8 @@ def _sources_write_block(request, session, project_id, what: str):
     if blocked:
         return None, blocked
     me = security.session_user(request)
-    if security.auth_required() and not security.can_write(me):
-        return None, _error_page(request, 403, f"{what} requires a write role.")
+    if security.auth_required() and not security.can_tune_ai(me):
+        return None, _error_page(request, 403, f"{what} requires an admin or linguist role.")
     return project, None
 
 
@@ -354,8 +391,10 @@ async def glossary_import(
     if blocked:
         return blocked
     me = security.session_user(request)
-    if security.auth_required() and not security.can_write(me):
-        return _error_page(request, 403, "Importing a glossary requires a write role.")
+    if security.auth_required() and not security.can_configure_customer(me):  # #822
+        return _error_page(
+            request, 403, "Importing a glossary is limited to admins, managers and linguists."
+        )
     # Bounded read: abort past the cap so a hostile/huge upload can never be
     # fully buffered into memory (shared helper in app/web/deps.py).
     data = await read_capped_upload(file, config.MAX_UPLOAD_BYTES)

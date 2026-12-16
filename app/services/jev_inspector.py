@@ -65,6 +65,7 @@ BUSY_RETRY_S = 5
 TRY_DEADLINE_MARGIN_S = 2.0
 _ENGINE_LOCKS: dict[int, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
+_TRY_COUNTS: dict[tuple, int] = {}
 _PRICED_LOCK = threading.Lock()
 # One env import at a time in this process; a cross-process race converges afterwards.
 _IMPORT_LOCK = threading.Lock()
@@ -302,9 +303,10 @@ def tap_meta(prof) -> dict:
 
 
 def _cap_block_message(spent: float, cap: float) -> str:
+    # #1131: no figures in user-facing stop text.
     return (
-        f"Spend cap reached (USD {spent:.2f} of USD {cap:.2f} this month), so nothing was "
-        "sent to Jev. Raise or clear the cap in Setup AI to try again."
+        "Spend cap reached this month, so nothing was sent to Jev. "
+        "A manager can raise or clear the cap in Setup AI to try again."
     )
 
 
@@ -397,7 +399,16 @@ def _try_slot(prof, target, caller, org_id):
             BUSY_RETRY_S,
         )
     priced_held = False
+    held = []
     try:
+        # #1605: shared by web, API, CLI and MCP, including unpriced local judges.
+        limits = [(("total",), 8), (("org", org_id), 4), (("caller", org_id, caller), 2)]
+        with _LOCKS_GUARD:
+            if any(_TRY_COUNTS.get(key, 0) >= cap for key, cap in limits):
+                raise TryBusy("Other judge tries are running. Wait for one to finish.")
+            for key, _cap in limits:
+                _TRY_COUNTS[key] = _TRY_COUNTS.get(key, 0) + 1
+                held.append(key)
         if target.priced:
             if not _PRICED_LOCK.acquire(blocking=False):
                 raise TryBusy(
@@ -408,6 +419,11 @@ def _try_slot(prof, target, caller, org_id):
             priced_held = True
         yield
     finally:
+        with _LOCKS_GUARD:
+            for key in held:
+                _TRY_COUNTS[key] -= 1
+                if not _TRY_COUNTS[key]:
+                    del _TRY_COUNTS[key]
         if priced_held:
             _PRICED_LOCK.release()
         lock.release()

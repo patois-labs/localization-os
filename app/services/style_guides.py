@@ -59,8 +59,89 @@ class StyleGuideError(ValueError):
 # (600) — a real guide would never fit that. Head-first truncation with a visible
 # marker keeps the most important guidance (authors put the headline rules first) and
 # never silently drops the whole thing.
-BODY_CAP = 2000  # rendered <style_guide> body ceiling (chars)
+#
+# #843: the budget was a fixed 2,000 characters, so a normal guide (a 35-rule, 8,770-character
+# test guide) reached the model as rules 1 to 7 only, on every segment, with no warning. The
+# budget is now the install-wide setting `style_guide_body_cap` (default BODY_CAP = 16,000
+# characters, about 4,000 tokens: a whole normal guide, and still small enough for the 8k to
+# 32k context windows of the local engines next to the source, glossary lines and TM examples).
+# A guide over the budget is still cut head-first, but `body_fit` reports it so the guide page,
+# the /api and MCP summaries and the job result can say so.
+BODY_CAP = 16000  # default rendered <style_guide> body ceiling (chars); see body_cap()
+# Local engines get their own, smaller budget (`style_guide_body_cap_local`). A guide-size test
+# (ADR 0112) sent one guide whole at 16 sizes from 758 to 15,964 characters: Claude Sonnet 5.5
+# followed the rules in it at 99 % at every size, but Gemma 4 26B-A4B fell from 99 % at 6,876
+# characters to 96-97 % at 7,795 and about 94 % from 9k on, its first rules slipped, and it began
+# to break tables. So a local engine gets about 7,000 characters.
+BODY_CAP_LOCAL = 7000
+BODY_CAP_MIN = 2000
+BODY_CAP_MAX = 100000
 _TRUNC_MARK = "\n[... style guide truncated at %d chars ...]"
+
+
+def _cap_setting(key: str, default: int) -> int:
+    try:
+        from app.services import settings
+
+        raw = str(settings.get(key) or "").strip()
+        value = int(raw) if raw.isascii() and raw.isdigit() else default
+    except Exception:
+        value = default
+    return max(BODY_CAP_MIN, min(BODY_CAP_MAX, value))
+
+
+def is_local_engine(provider) -> bool:
+    """True when a provider ref runs on a local or self-hosted model: the built-in `local`
+    provider, or an `engine:<id>` profile of a local-slot kind (`local`, `openai_compatible`).
+    Anything else (claude, openai, gemini, mock, an unknown ref) is not local. Never raises."""
+    name = str(provider or "").strip()
+    if not name:
+        return False
+    if name == "local":
+        return True
+    try:
+        from app.services import engines
+
+        return engines.ref_kind(name) in engines.LOCAL_SLOT_KINDS
+    except Exception:
+        return False
+
+
+def body_cap(provider=None) -> int:
+    """The rendered body budget in characters for the engine that will read the guide:
+    `style_guide_body_cap_local` (default BODY_CAP_LOCAL) when `provider` is a local engine
+    (is_local_engine), else `style_guide_body_cap` (default BODY_CAP). Each is clamped to
+    BODY_CAP_MIN..BODY_CAP_MAX and falls back to its default when unset or unreadable. Never
+    raises. No provider -> the cloud budget, exactly as before."""
+    if is_local_engine(provider):
+        return _cap_setting("style_guide_body_cap_local", BODY_CAP_LOCAL)
+    return _cap_setting("style_guide_body_cap", BODY_CAP)
+
+
+def cap_for_providers(providers) -> int:
+    """One budget for a run whose guide block is shared by several engines (a workflow renders
+    the block once and every AI step reads it): the smallest of their budgets, so a local step
+    never gets more than it follows well. No providers -> body_cap()."""
+    caps = [body_cap(p) for p in (providers or [])]
+    return min(caps) if caps else body_cap()
+
+
+def body_fit(body, cap: int | None = None) -> dict:
+    """How a guide body fits the prompt budget: its sanitized length in characters, the budget
+    (`cap`, default the cloud body_cap()), and whether rendering would cut it. `cap_local` and
+    `truncated_local` say the same for a local engine. Used by to_dict (guide page, /api, CLI,
+    MCP) and by the translation run's job result."""
+    chars = len(_san_body(body, cap=10**9))
+    cap = body_cap() if cap is None else cap
+    local = body_cap("local")
+    return {
+        "chars": chars,
+        "cap": cap,
+        "truncated": chars > cap,
+        "cap_local": local,
+        "truncated_local": chars > local,
+    }
+
 
 # Built from the SHARED scaffold tokens (app.services.scaffold) so the fence and the
 # scaffold-echo gate that detects it can never drift. Byte-identical to the prior literal
@@ -69,7 +150,7 @@ _HEAD = f'<{scaffold.STYLE_GUIDE_TAG} source="%s" {scaffold.TRUST_ATTR}>'
 _TAIL = f"</{scaffold.STYLE_GUIDE_TAG}>"
 
 
-def _san_body(text, cap: int = BODY_CAP) -> str:
+def _san_body(text, cap: int | None = None) -> str:
     """Sanitize a long-form guide body for injection — the SAME layered defense the
     context chassis uses (`context_pkg._san`), but PRESERVING newlines/tabs because a
     style guide is genuinely multi-line prose (context fields are short, so `_san`
@@ -89,13 +170,15 @@ def _san_body(text, cap: int = BODY_CAP) -> str:
     # Strip C0 control chars except \n (0x0a) and \t (0x09); keep printable + newlines.
     s = "".join(ch for ch in s if ch in "\n\t" or ord(ch) >= 0x20)
     s = s.replace("<", "&lt;").replace(">", "&gt;").strip()
+    if cap is None:
+        cap = body_cap()
     if len(s) > cap:
         mark = _TRUNC_MARK % cap
         s = s[: max(0, cap - len(mark))].rstrip() + mark
     return s
 
 
-def render_style_guide(guide, formality=None) -> str:
+def render_style_guide(guide, formality=None, cap: int | None = None) -> str:
     """Render ONE fenced, sanitized, budget-capped `<style_guide>` block for a resolved
     guide, or "" when the guide is None / has a blank body AND no formality applies.
 
@@ -112,11 +195,14 @@ def render_style_guide(guide, formality=None) -> str:
     run's target language, or None. When it carries an instruction, ONE sentence is appended
     INSIDE the fence after the body (so the body cap never truncates it); with no guide, a
     block with `source="formality"` holds just that sentence. The sentence is code text, never
-    user input. None / `auto` -> not a byte changes."""
+    user input. None / `auto` -> not a byte changes.
+
+    `cap`: the body budget for the engine that reads the block (body_cap(provider) or
+    cap_for_providers); None -> the cloud budget, exactly as before."""
     note = ""
     if formality is not None:
         note = (getattr(formality, "instruction", "") or "").strip()
-    body = _san_body(getattr(guide, "body", "") or "") if guide is not None else ""
+    body = _san_body(getattr(guide, "body", "") or "", cap=cap) if guide is not None else ""
     if not body and not note:
         return ""
     if not body:
@@ -127,14 +213,14 @@ def render_style_guide(guide, formality=None) -> str:
     return (_HEAD % attr) + "\n" + body + "\n" + _TAIL
 
 
-def style_guide_prefix(guide, formality=None) -> str:
+def style_guide_prefix(guide, formality=None, cap: int | None = None) -> str:
     """The `<style_guide>` block as a PROMPT PREFIX: the rendered block plus the "\\n\\n"
     separator that seats it near the top of a step prompt (next to {context}), or ""
     when absent. Centralizes the separator convention so the `{style_guide}` substitution
     renders `<block>\\n\\n` when present and NOTHING (no stray blank line) when absent —
     the byte-stability contract for guide-less runs, exactly mirroring
     context_pkg.render_prefix."""
-    block = render_style_guide(guide, formality)
+    block = render_style_guide(guide, formality, cap=cap)
     return block + "\n\n" if block else ""
 
 
@@ -287,7 +373,9 @@ def visible(session: Session, guide_id: int, *, org_id=None, customer_id=None) -
     g = session.get(StyleGuide, guide_id)
     if g is None:
         return None
-    if org_id is not None and getattr(g, "org_id", None) != org_id:
+    if org_id is not None and access.normalized_org_id(
+        getattr(g, "org_id", None)
+    ) != access.normalized_org_id(org_id):
         return None
     if (
         customer_id is not None
@@ -312,7 +400,7 @@ def list_guides(session: Session, *, org_id=None, customer_id=None) -> list[Styl
     org_id = access.org_scope_value(org_id)
     stmt = select(StyleGuide)
     if org_id is not None:
-        stmt = stmt.where(StyleGuide.org_id == org_id)
+        stmt = stmt.where(access.org_id_clause(StyleGuide.org_id, org_id))
     if customer_id is not None:
         stmt = stmt.where(
             (StyleGuide.customer_id == customer_id) | (StyleGuide.customer_id.is_(None))
@@ -518,14 +606,16 @@ def resolve_style_guide(
     def _eq(col, value, name):
         return (col == sa.bindparam(name)) if value is not None else col.is_(None)
 
-    org_gated = False
-    if org_id is not None:  # the org narrowing, applied inside _build
-        org_gated = True
+    # The org narrowing, applied inside _build. Off-gate the default org also matches a
+    # NULL-org guide (access.org_id_clause): a guide made through MCP, the API or the CLI
+    # has no org, the restart backfill moves the project to the Default org but not the
+    # guide, and a strict match made the guide silently stop applying.
+    org_gated = access.org_match_mode(org_id)
 
     def _build():
         stmt = select(StyleGuide).where(StyleGuide.status == StyleGuideStatus.APPROVED)
         if org_gated:  # decided by the enclosing function
-            stmt = stmt.where(StyleGuide.org_id == sa.bindparam("org_id"))
+            stmt = stmt.where(access.org_bind_clause(StyleGuide.org_id, org_gated))
         return stmt.where(
             sa.or_(
                 *(
@@ -592,9 +682,11 @@ def has_resolvable_guide(session: Session, *, org_id=None, customer_id=None) -> 
     builder's honest "a style guide would resolve per document" note (it cannot know
     the content type or pair at build time, so this is a scope-level availability
     check, NOT a promise a specific guide resolves)."""
+    from app.services import access
+
     stmt = select(StyleGuide.id).where(StyleGuide.status == StyleGuideStatus.APPROVED)
     if org_id is not None:
-        stmt = stmt.where(StyleGuide.org_id == org_id)
+        stmt = stmt.where(access.org_id_clause(StyleGuide.org_id, org_id))
     if customer_id is not None:
         stmt = stmt.where(
             (StyleGuide.customer_id == customer_id) | (StyleGuide.customer_id.is_(None))
@@ -639,6 +731,23 @@ def to_dict(session: Session, g: StyleGuide, *, include_body: bool = True) -> di
         "updated_at": g.updated_at.isoformat() if g.updated_at else None,
         "body_chars": len(g.body or ""),
     }
+    # #843: say when the guide is longer than the prompt budget, so the cut is never silent.
+    fit = body_fit(g.body or "")
+    out["prompt_cap"] = fit["cap"]
+    out["prompt_truncated"] = fit["truncated"]
+    out["prompt_cap_local"] = fit["cap_local"]
+    out["prompt_truncated_local"] = fit["truncated_local"]
+    if fit["truncated"]:
+        out["warning"] = (
+            f"This guide is {fit['chars']} characters; translation prompts get only the first "
+            f"{fit['cap']}. Shorten the guide or raise the style_guide_body_cap setting."
+        )
+    elif fit["truncated_local"]:
+        out["warning"] = (
+            f"This guide is {fit['chars']} characters; a local engine gets only the first "
+            f"{fit['cap_local']} (or its most relevant sections when style guide retrieval is "
+            f"on). Cloud engines get it whole."
+        )
     if include_body:
         out["body"] = g.body or ""
     return out

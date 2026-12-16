@@ -95,6 +95,20 @@ def get_by_name(name: str) -> ProjectTemplate | None:
         return s.exec(select(ProjectTemplate).where(ProjectTemplate.name == name)).first()
 
 
+def _name_taken(session, name: str, *, org_id=None, bound_customer_id=None) -> bool:
+    """The create-time duplicate check, scoped to what the caller can see (#976).
+
+    Like rename_template's check: a template in ANOTHER org is never a conflict, and for a
+    customer-bound caller another customer's template is neither a conflict nor confirmed
+    by the error text (a name-existence oracle across customers). Staff callers keep the
+    org-wide check."""
+    q = select(ProjectTemplate).where(ProjectTemplate.name == name)
+    if org_id is not None:
+        q = q.where(ProjectTemplate.org_id == org_id)
+    bound = _coerce_id(bound_customer_id)
+    return any(bound is None or row.customer_id in (None, bound) for row in session.exec(q).all())
+
+
 def list_templates(customer_id=None, org_id=None) -> list[ProjectTemplate]:
     """Templates offered in a given context: GLOBAL ones plus — when a customer
     is given — that customer's own. A foreign customer's template is never
@@ -164,14 +178,19 @@ def save_as_template(
     name = (name or "").strip()
     if not name:
         raise TemplateError("template name is required")
-    if get_by_name(name) is not None:
-        raise TemplateError(f"a template named {name!r} already exists")
     proj = session.get(Project, project_id)
     if proj is None:
         raise TemplateError(f"no such project: {project_id}")
     bound = None
     if bound_customer_id is not None and str(bound_customer_id).strip().isdigit():
         bound = int(bound_customer_id)
+    if _name_taken(
+        session,
+        name,
+        org_id=org_id if org_id is not None else proj.org_id,
+        bound_customer_id=bound,
+    ):
+        raise TemplateError(f"a template named {name!r} already exists")
     if bound is not None:
         if proj.customer_id != bound:
             raise TemplateError(f"no such project: {project_id}")
@@ -395,6 +414,11 @@ def apply_template(
         # scope=GLOBAL and still be owned by another customer.
         elif wf.customer_id is not None and wf.customer_id != proj.customer_id:
             warnings.append(f"default workflow #{wf.id} belongs to another customer — skipped.")
+        # #1144: and, under multi-org, the project's own org (another org's id reads as missing).
+        elif not _in_ring(wf, proj.customer_id, getattr(proj, "org_id", None)):
+            warnings.append(
+                f"default workflow #{tpl.default_workflow_id} no longer exists — skipped."
+            )
         else:
             proj.default_workflow_id = wf.id
             session.add(proj)
@@ -413,6 +437,22 @@ def apply_template(
                 warnings.append(f"segmentation profile skipped: {exc}")
     session.refresh(proj)
     return proj, warnings
+
+
+def _in_ring(obj, customer_id, org_id, *, any_customer=False) -> bool:
+    """#1144: a workflow or segmentation profile a template may reference: global or this
+    customer's (skipped with `any_customer`, an unbound staff reader), and under multi-org
+    in this org. Anything else is treated EXACTLY like a missing id (same wording), so the
+    answer is no oracle for other customers' or orgs' ids."""
+    from app.services import access
+
+    if not any_customer and obj.customer_id is not None and obj.customer_id != customer_id:
+        return False
+    return not (
+        access.multi_org_active()
+        and isinstance(org_id, int)
+        and getattr(obj, "org_id", None) != org_id
+    )
 
 
 def prefill_draft(
@@ -510,7 +550,7 @@ def prefill_draft(
     # always a warning, never a value, when the template captured one.
     if tpl.default_workflow_id:
         wf = session.get(Workflow, tpl.default_workflow_id)
-        if wf is None:
+        if wf is None or not _in_ring(wf, bound_cid, org_id, any_customer=bound_cid is None):
             warnings.append(f"default workflow #{tpl.default_workflow_id} no longer exists.")
         else:
             warnings.append(
@@ -524,7 +564,8 @@ def prefill_draft(
     # dangling or customer-scoped degrades to a warning instead of a lost value.
     if tpl.segmentation_profile_id:
         sp = session.get(SegmentationProfile, tpl.segmentation_profile_id)
-        if sp is None:
+        # #1144: named only inside the READER's ring (a bound caller: global or its own).
+        if sp is None or not _in_ring(sp, bound_cid, org_id, any_customer=bound_cid is None):
             warnings.append(
                 f"segmentation profile #{tpl.segmentation_profile_id} no longer "
                 "exists — the project will inherit the chain."
@@ -674,11 +715,12 @@ def rename_template(
         raise TemplateError(f"no such template: {template_id}")
     row_org = getattr(tpl, "org_id", None)
     if name != tpl.name:
-        dup_q = select(ProjectTemplate).where(ProjectTemplate.name == name)
-        if row_org is not None:
-            dup_q = dup_q.where(ProjectTemplate.org_id == row_org)
-        existing = session.exec(dup_q).first()
-        if existing is not None and existing.id != tpl.id:
+        from app.services import access
+
+        # #976: a bound caller's check covers only templates it can see (its own customer's
+        # and global ones), as on the create paths.
+        bound = access.current_customer_id(actor) if actor is not None else None
+        if _name_taken(session, name, org_id=row_org, bound_customer_id=bound):
             raise TemplateError(f"a template named {name!r} already exists")
         tpl.name = name
         session.add(tpl)
@@ -734,7 +776,7 @@ def create_template_from_fields(
     name = (name or "").strip()
     if not name:
         raise TemplateError("template name is required")
-    if get_by_name(name) is not None:
+    if _name_taken(session, name, org_id=org_id, bound_customer_id=bound_customer_id):
         raise TemplateError(f"a template named {name!r} already exists")
 
     warnings: list[str] = []
@@ -781,11 +823,10 @@ def create_template_from_fields(
     wf_id = None
     if default_workflow_id:
         wf = session.get(Workflow, _coerce_id(default_workflow_id) or -1)
-        if wf is None:
+        # customer_id alone, never scope (see customers.customer_workflows); #1144: plus
+        # the org under multi-org, and a foreign id reads exactly like a missing one.
+        if wf is None or not _in_ring(wf, tpl_customer, org_id):
             warnings.append(f"default workflow #{default_workflow_id} no longer exists -- skipped.")
-        # customer_id alone, never scope (see customers.customer_workflows).
-        elif wf.customer_id is not None and wf.customer_id != tpl_customer:
-            warnings.append(f"default workflow #{wf.id} belongs to another customer -- skipped.")
         else:
             wf_id = wf.id
 
@@ -793,7 +834,9 @@ def create_template_from_fields(
     seg_id = None
     if segmentation_profile_id:
         sp = session.get(SegmentationProfile, _coerce_id(segmentation_profile_id) or -1)
-        if sp is None:
+        # #1144: another customer's (or, under multi-org, another org's) profile is skipped
+        # with the missing-id wording.
+        if sp is None or not _in_ring(sp, tpl_customer, org_id):
             warnings.append(
                 f"segmentation profile #{segmentation_profile_id} no longer exists -- skipped."
             )

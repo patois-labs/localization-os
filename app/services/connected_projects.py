@@ -489,14 +489,21 @@ def safe_return_to(value) -> str:
     """The `return_to` a form or query may carry, or "" when it is not an in-site project path.
     An allow-list, not a blacklist: `/projects/<id>` (optionally one sub-path, a query and a
     fragment), so no scheme, host, protocol-relative `//`, backslash or control character can
-    pass."""
+    pass.
+
+    Message parameters (src_msg, err, msg ...) are dropped from its query: every caller
+    redirects to it after a real, CSRF-checked POST, and page_guard records the message
+    parameters of such a redirect as server-written, so a crafted link's text would render
+    as the product's own notice (security run 2, connector-create return_to)."""
+    from app.services.oidc import _sanitize_next
+
     s = value or ""
     if not isinstance(s, str):
         return ""
     s = s.strip()
     if not s or len(s) > 300 or not _RETURN_RE.match(s):
         return ""
-    return s
+    return _sanitize_next(s)
 
 
 def with_params(path: str, **params) -> str:

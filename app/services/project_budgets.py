@@ -48,6 +48,7 @@ scan, fine at pilot scale. The workflow + vendor legs are project-scoped selects
 Documented in: docs/architecture/cost-and-budgets.md
 """
 
+import contextlib
 import logging
 import threading
 import time
@@ -61,13 +62,16 @@ from app.models import (
     Connection,
     Document,
     Job,
+    JobStatus,
     ProjectBudget,
+    RunStatus,
     StepRun,
     VendorDispatch,
     VendorDispatchStatus,
     WorkflowRun,
 )
 from app.services import audit, ids
+from app.services.providers_common import DeadEngineError
 
 log = logging.getLogger("loc_tms.project_budgets")
 
@@ -612,6 +616,205 @@ def project_spend_this_month(
     }
 
 
+# --- in-flight work (#891) ----------------------------
+def _estimate_usd(
+    session: Session,
+    project,
+    locale: str,
+    est_in: int,
+    provider: str | None = None,
+    est_out: int | None = None,
+) -> float:
+    """USD for `est_in` source tokens with the pre-flight output estimate (the live stream's
+    convention, jobs._live_estimate), priced on `provider` when the work names its engine
+    (a caller- or rule-stamped job provider, a workflow step's provider: #1064, #1136), else
+    on the engine this project resolves for `locale`. `est_out` replaces the output estimate
+    when the stamp carries its own (#1229: est_in then includes per-segment prompt overhead,
+    which is not translated)."""
+    from app.services import jobs as _jobs
+    from app.services import reports, spend
+    from app.services.providers import est_output_tokens
+
+    if est_in <= 0 or project is None:
+        return 0.0
+    provider = (str(provider or "").strip().lower()) or _jobs._live_provider(
+        session, project, locale
+    )
+    out = est_output_tokens(int(est_in)) if est_out is None else max(0, int(est_out))
+    usage = {"input_tokens": int(est_in), "output_tokens": out}
+    try:
+        return float(
+            spend.cost_for_ref(provider, reports._model_for_provider(provider), usage) or 0.0
+        )
+    except Exception:
+        log.warning("project budget: could not price in-flight work", exc_info=True)
+        return 0.0
+
+
+# Step types that call an engine (an LLM agent, an LQA judge); the others never spend.
+_PAID_STEP_TYPES = ("llm_agent", "lqa")
+
+
+def _run_source_tokens(session: Session, run) -> int:
+    """Source tokens (chars / 4) one pass of `run` sends: its document's segments for the run's
+    locale, else (members queued before that locale's segments exist, #1047) one copy of the
+    document's source units."""
+    from app.models import Segment
+
+    rows = session.exec(
+        select(Segment.target_locale, Segment.order_index, Segment.source_text).where(
+            Segment.document_id == run.document_id
+        )
+    ).all()
+    loc = run.target_locale or ""
+    chars = sum(len(t or "") for tl, _o, t in rows if (tl or "") == loc)
+    if not chars:
+        seen: dict = {}
+        for _tl, o, t in rows:
+            seen.setdefault(o, len(t or ""))
+        chars = sum(seen.values())
+    return chars // 4
+
+
+def _open_run_usd(session: Session, project, run) -> float:
+    """#1136: an open workflow run's cost still to come: one pass of its source tokens for each
+    paid step it has NOT booked a cost on yet, priced on that step's own provider. A run whose
+    first step stamped a cost (0.0 included) keeps counting its remaining paid steps; the cost
+    a visited step booked is already in the enforced spend."""
+    from app.models import WorkflowStep
+
+    est_in = _run_source_tokens(session, run)
+    if est_in <= 0:
+        return 0.0
+    booked_steps = set(
+        session.exec(
+            select(StepRun.step_id).where(
+                StepRun.workflow_run_id == run.id, StepRun.cost_usd.is_not(None)
+            )
+        ).all()
+    )
+    steps = session.exec(
+        select(WorkflowStep.id, WorkflowStep.step_type, WorkflowStep.provider).where(
+            WorkflowStep.workflow_id == run.workflow_id
+        )
+    ).all()
+    paid = [(sid, prov) for sid, st, prov in steps if (st or "llm_agent") in _PAID_STEP_TYPES]
+    if not paid:
+        # No step rows to read (a legacy or step-less run): one pass, until any cost books.
+        if booked_steps:
+            return 0.0
+        return _estimate_usd(session, project, run.target_locale or "", est_in)
+    total = 0.0
+    for sid, prov in paid:
+        if sid in booked_steps:
+            continue
+        total += _estimate_usd(session, project, run.target_locale or "", est_in, prov)
+    return total
+
+
+def _inflight_usd(session: Session, project_id: int, doc_ids: list[int]) -> float:
+    """An ESTIMATE of cost-bearing work this project has QUEUED or RUNNING that has not booked
+    a cost yet, so a burst of submissions cannot all pass project_check before the first one
+    books its spend (#891, the department cap's #503 fix for the project budget).
+
+      * a QUEUED/RUNNING cost job with no stored cost and no result tokens -> its stamped
+        payload est_tokens, priced on the job's stamped provider (#1064) else the project's
+        engine for the job's locale (a job that already carries a cost or a provisional result
+        is counted by _ai_job_spend; a running connector run books its cost so far, #1135);
+      * a non-terminal workflow run -> its paid steps not yet visited (#1136).
+    Only the gate reads this; the meter shows booked spend."""
+    from app.models import Project
+
+    project = session.get(Project, project_id)
+    if project is None:
+        return 0.0
+    doc_set = set(doc_ids)
+    conn_ids = set(
+        session.exec(select(Connection.id).where(Connection.project_id == project_id)).all()
+    )
+    total = 0.0
+    for j in session.exec(
+        select(Job).where(
+            Job.kind.in_(_COST_JOB_KINDS),
+            Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
+        )
+    ).all():
+        if j.cost_usd is not None or not _job_attributes_to(j, project_id, doc_set, conn_ids):
+            continue
+        res = j.result or {}
+        if any(res.get(k) for k in ("tokens_in", "tokens_out", "chars")):
+            continue
+        payload = j.payload or {}
+        try:
+            est = int(payload.get("est_tokens") or 0)
+        except (TypeError, ValueError):
+            est = 0
+        # #1229: a translate stamp carries its output half; est_tokens is input + output.
+        try:
+            est_out = payload.get("est_out_tokens")
+            est_out = None if est_out is None else max(0, min(int(est_out), est))
+        except (TypeError, ValueError):
+            est_out = None
+        total += _estimate_usd(
+            session,
+            project,
+            str(payload.get("locale") or ""),
+            est - (est_out or 0),
+            str(payload.get("provider") or "") or None,
+            est_out,
+        )
+    if doc_ids:
+        open_runs = session.exec(
+            select(WorkflowRun).where(
+                WorkflowRun.document_id.in_(doc_ids),
+                # #1299: a run PAUSED at human review still has its post-review paid steps to
+                # come (resume is never re-gated), so it stays in flight.
+                WorkflowRun.status.in_(
+                    [RunStatus.PENDING, RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.PAUSED]
+                ),
+            )
+        ).all()
+        for run in open_runs:
+            total += _open_run_usd(session, project, run)
+    return round(total, 6)
+
+
+# --- connector runs (#1135) --------------------------------------------------
+class ConnectorBudgetStop(DeadEngineError):
+    """A connector run stops before its next record because the project budget is used up
+    (#1135). A DeadEngineError subclass on purpose: every connector translate seam already
+    aborts the whole run cleanly on that class (status, history row, a readable failure)."""
+
+
+def connector_record_gate(doc_id) -> None:
+    """#1135: called before each connector record's engine calls. Books the running job's
+    spend so far onto its row (so concurrent runs and other doors see it), then re-checks the
+    record's project budget; raises ConnectorBudgetStop once it is used up. A connector run is
+    checked once at its start, and concurrent runs of one project used to pass that check
+    together and each spend a whole run's worth past the cap."""
+    from app.services import jobs as _jobs
+
+    _jobs.flush_running_cost()
+    # #1424: the department monthly token budget of the member who started the run.
+    dept_msg = _jobs.connector_dept_refusal()
+    if dept_msg:
+        raise ConnectorBudgetStop(f"Run stopped: {dept_msg} The records before this one were sent.")
+    pid = _jobs._payload_project_id({"document_id": doc_id})
+    if pid is None:
+        return
+    ok, rem, msg = project_check(pid)
+    # #1292: a synchronous connector door has no job row to flush to; count what its run has
+    # booked so far against what the meter says is left.
+    running = _jobs.sync_run_cost()
+    if ok and rem >= 0 and running > 0 and running >= rem:
+        ok, msg = False, EXHAUSTED_MESSAGE
+    if not ok:
+        evaluate_thresholds(pid, actor="system")
+        raise ConnectorBudgetStop(
+            f"Run stopped: {msg or EXHAUSTED_MESSAGE} The records before this one were sent."
+        )
+
+
 # --- enforcement -------------------------------------------------------------
 def project_check(project_id, now: datetime | None = None) -> tuple[bool, float, str]:
     """Gate a NEW machine-translate submission (or a new vendor dispatch) for a
@@ -626,14 +829,67 @@ def project_check(project_id, now: datetime | None = None) -> tuple[bool, float,
     if project_id is None:
         return True, -1.0, ""
     with Session(engine) as s:
+        return _check_in(s, project_id, now)
+
+
+def _check_in(s: Session, project_id, now: datetime | None) -> tuple[bool, float, str]:
+    """project_check's arithmetic on a caller's session (shared by the locked check)."""
+    budget = get_project_budget(s, project_id)
+    if budget is None or budget.monthly_usd_limit <= 0:
+        return True, -1.0, ""
+    spent = project_spend_this_month(s, project_id, now)["enforced_usd"]
+    # #891: queued and running work that has not booked its cost yet counts too.
+    with contextlib.suppress(TypeError, ValueError):
+        spent += _inflight_usd(s, int(project_id), _project_document_ids(s, int(project_id)))
+    remaining = budget.monthly_usd_limit - spent
+    if remaining <= 0:
+        return False, 0.0, EXHAUSTED_MESSAGE
+    return True, round(remaining, 6), ""
+
+
+def has_project_cap(project_id) -> bool:
+    """True when the project has a budget row with a positive limit (so a reservation must
+    take the lock). Opens its own session, BEFORE the caller's locked transaction."""
+    if project_id is None:
+        return False
+    with Session(engine) as s:
         budget = get_project_budget(s, project_id)
-        if budget is None or budget.monthly_usd_limit <= 0:
-            return True, -1.0, ""
-        spent = project_spend_this_month(s, project_id, now)["enforced_usd"]
-        remaining = budget.monthly_usd_limit - spent
-        if remaining <= 0:
-            return False, 0.0, EXHAUSTED_MESSAGE
-        return True, round(remaining, 6), ""
+        return budget is not None and budget.monthly_usd_limit > 0
+
+
+def lock_project_budget(session: Session, project_id) -> None:
+    """Take the database-level reservation lock on one project's budget row, held until the
+    caller commits or rolls back. Postgres: SELECT ... FOR UPDATE on the row. SQLite: a no-op
+    UPDATE, which takes the database writer lock. On SQLite this must come before any read
+    in the session's transaction (budgets.lock_budget_rows may come first: it also writes)."""
+    from sqlalchemy import update
+
+    pid = int(project_id)
+    if session.get_bind().dialect.name == "postgresql":
+        session.exec(
+            select(ProjectBudget.id).where(ProjectBudget.project_id == pid).with_for_update()
+        ).all()
+        return
+    session.execute(
+        update(ProjectBudget)
+        .where(ProjectBudget.project_id == pid)
+        .values(monthly_usd_limit=ProjectBudget.monthly_usd_limit)
+    )
+
+
+def project_check_locked(
+    session: Session, project_id, now: datetime | None = None
+) -> tuple[bool, float, str]:
+    """project_check() inside a caller-owned transaction that holds the project's reservation
+    lock (security leftover of #891). The caller inserts its Job in
+    the SAME session and commits, so two submits (threads or processes) cannot both pass the
+    check for the last of a project's budget: the second waits for the lock and then counts
+    the first one's queued Job as in-flight spend. Same return contract as project_check;
+    a project with no positive cap is unlimited and takes no lock."""
+    if not has_project_cap(project_id):
+        return True, -1.0, ""
+    lock_project_budget(session, project_id)
+    return _check_in(session, project_id, now)
 
 
 # --- shared render state (one source of truth for every surface) -------------

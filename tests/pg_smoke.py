@@ -34,6 +34,7 @@ ASCII-only output (matches the verify_*.py console convention).
 
 import os
 import sys
+from contextlib import contextmanager
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -42,6 +43,40 @@ if _ROOT not in sys.path:
 
 def _is_postgres(url: str) -> bool:
     return url.startswith("postgres") or url.startswith("postgresql")
+
+
+@contextmanager
+def _rolled_back_session(engine):
+    """A Session whose every write is undone, EVEN IF the code under test commits.
+
+    The slices below call real service functions, and some of them commit (the public
+    ``retention.delete_project_tm`` wrapper does). With a plain ``Session(engine)`` that
+    commit is real, so the slice's closing ``s.rollback()`` undid nothing and its rows
+    (an org, a module glossary with a concept-less entry, ...) leaked into the smoke DB,
+    where the next slice's ``backfill_glossary`` correctly found and backfilled them.
+    Binding the session to ONE outer connection transaction with
+    ``join_transaction_mode="create_savepoint"`` turns those commits into SAVEPOINT
+    releases; the outer rollback then removes everything."""
+    from sqlmodel import Session
+
+    with engine.connect() as conn:
+        outer = conn.begin()
+        try:
+            with Session(conn, join_transaction_mode="create_savepoint") as s:
+                yield s
+        finally:
+            outer.rollback()
+
+
+def _leaked_smoke_orgs(engine) -> list:
+    """Names of 'PGSmoke%' organizations still in the DB (a rolled-back slice leaked)."""
+    from sqlalchemy import text
+
+    with engine.connect() as c:
+        rows = c.execute(
+            text("SELECT name FROM organization WHERE name LIKE 'PGSmoke%' ORDER BY name")
+        ).fetchall()
+    return [r[0] for r in rows]
 
 
 def main() -> int:
@@ -116,6 +151,9 @@ def main() -> int:
         # self-cleaning and leaves the smoke DB byte-unchanged.
         if _functional_fk_slice(engine) != 0:
             return 1
+        if _leaked_smoke_orgs(engine):
+            print(f"FAIL: FK slice leaked committed rows: {_leaked_smoke_orgs(engine)!r}")
+            return 1
 
         # --- 4b. concept/term store FK delete order + idempotent backfill
         # (SPEC-terminology-backend T1, LAW-TERM-2b/6). Postgres enforces the
@@ -134,6 +172,12 @@ def main() -> int:
         # advanced. Rolled back like the slices above.
         if _bulk_import_sequence_slice(engine) != 0:
             return 1
+        # 4d. slices 4-4c are self-cleaning even where the code under test commits.
+        leaked = _leaked_smoke_orgs(engine)
+        if leaked:
+            print(f"FAIL: a rolled-back slice leaked committed rows: {leaked!r}")
+            return 1
+        print("  pg: rolled-back slices left no rows behind (commits held in SAVEPOINTs) OK")
 
         # --- 5. the settings cross-process version machinery on real Postgres ---
         if _settings_version_slice(engine) != 0:
@@ -179,7 +223,7 @@ def _functional_fk_slice(engine) -> int:
     this proves enforcement is LIVE on the Postgres side too, not merely declared.
     Returns 0 on success, 1 on failure (ASCII-only output, matching the file)."""
     from sqlalchemy.exc import IntegrityError
-    from sqlmodel import Session, select
+    from sqlmodel import select
 
     from app.models import (
         Connection,
@@ -199,7 +243,7 @@ def _functional_fk_slice(engine) -> int:
     )
     from app.services import retention
 
-    with Session(engine) as s:
+    with _rolled_back_session(engine) as s:
         try:
             org = Organization(name="PGSmoke Org")
             s.add(org)
@@ -344,7 +388,7 @@ def _concept_store_fk_slice(engine) -> int:
       * backfill_glossary is idempotent (a glossary that already has a concept returns 0).
 
     All inside ONE rolled-back transaction (self-cleaning). Returns 0/1."""
-    from sqlmodel import Session, select
+    from sqlmodel import select
 
     from app.models import (
         Customer,
@@ -356,7 +400,7 @@ def _concept_store_fk_slice(engine) -> int:
     )
     from app.services import glossary_concepts as gc
 
-    with Session(engine) as s:
+    with _rolled_back_session(engine) as s:
         try:
             org = Organization(name="PGSmoke ConceptOrg")
             s.add(org)
@@ -468,7 +512,7 @@ def _bulk_import_sequence_slice(engine) -> int:
     ``glossaryconcept``/``glossaryterm`` sequences would still point at 1 here and this ORM
     insert would raise a duplicate-key IntegrityError. All inside ONE rolled-back
     transaction (self-cleaning). Returns 0/1."""
-    from sqlmodel import Session, select
+    from sqlmodel import select
 
     from app.models import (
         Customer,
@@ -480,7 +524,7 @@ def _bulk_import_sequence_slice(engine) -> int:
     )
     from app.services import glossary_concepts as gc
 
-    with Session(engine) as s:
+    with _rolled_back_session(engine) as s:
         try:
             org = Organization(name="PGSmoke BulkOrg")
             s.add(org)

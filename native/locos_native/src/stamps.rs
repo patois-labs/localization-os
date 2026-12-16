@@ -5,6 +5,6 @@
 pub static STAMPS: &[(&str, &str)] = &[
     ("hash_text", "f8802f80748a844ea7f54af0a5c1c616bdbc74e659d78b291d42cdca33e8701b"),
     ("normalize", "96c485820f6607c2ebeca790751c7fa7fb427ec5121df504799d92ca645ef125"),
-    ("split_sentences", "ea6bfe0d76558e846ef7703e77e97b1f1cb7b6940e6846799a6ec5f8e9f4d10d"),
-    ("tag_damage", "6d80e7c08965c8e9c2a5e3f0ba090e0f68f7ba1caf9379c240f99a222e85b482"),
+    ("split_sentences", "34c54265fb334e322d89859d745cef6454b1e6ebb211fa53d7f3cf3ed22460c6"),
+    ("tag_damage", "7b28e5ce34c1d8938cbe64f7ab4848bffe7c92852fbde81fcc27c0ff109259d2"),
 ];

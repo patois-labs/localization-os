@@ -48,6 +48,9 @@ folds both Job rows and workflow runs into one list.
   memory default re-queues QUEUED and fails RUNNING, the durable backend re-runs interrupted
   RUNNING, and the boot caller reclaims unconditionally while the live sweep reclaims only
   expired leases. Enforced by `verify_job_queue`.
+  A job whose worker was lost three times in a row (the same queue row reclaimed each
+  time; a normal requeue resets the count) is failed instead of re-queued, so an input that
+  kills the process cannot loop at every boot (#1351). Enforced by `verify_sec_locos4_ops`.
 - **A live long job is never dispatched twice.** A process-wide renewer thread extends the
   lease of every job this process's DB-queue workers hold (every 30 s, or lease/3 for a short
   lease; default lease 300 s), so the lease-only live sweep never reclaims it, while a dead

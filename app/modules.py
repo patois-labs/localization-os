@@ -766,6 +766,11 @@ MODULES: tuple[Module, ...] = (
                 "the existing SMTP channel.",
             ),
             (
+                "app/services/worklist.py",
+                "#1603: query lists and counts reuse the hidden-key predicate after the "
+                "queries kill switch and project visibility checks.",
+            ),
+            (
                 "app/services/vendor_return_hub.py",  # SRP split 2026-09-15: the caller moved
                 "Train E: a returned vendor comment calls query_threads.record_vendor_post "
                 "to land on (or open) the buyer thread; the reply is scoped to the leg's own "
@@ -1001,7 +1006,7 @@ MODULES: tuple[Module, ...] = (
             "data_export: the writes-off kill switch lives at the service layer -- "
             "run_export/submit_export raise ExportRefused when data_export_enabled=0 (the job "
             "submission + staging path), while reads/enumeration of already-staged artifacts stay "
-            "up. On an encrypt_uploads/encrypt_db install a submit is ALSO refused unless "
+            "up. On a SQLCipher/encrypt_uploads/encrypt_db install a submit is ALSO refused unless "
             "data_export_allow_plaintext_staging=1 or S3 staging is configured (DX-208). The "
             "artifact ownership gate (_owns: actor + resolved-scope tuple, admin-at-fetch for a "
             "workspace dump) is enforced on every /api read, never widened to can_manage.",

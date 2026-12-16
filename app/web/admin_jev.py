@@ -16,6 +16,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.kernel import jev_inspector, security
+from app.web import deps
 from app.web.deps import _admin_block, _error_page, _ip, _my_org_id, templates
 
 router = APIRouter()
@@ -45,7 +46,7 @@ def setup_ai_engine_inspect(eid: int, request: Request):
 
 
 @router.post("/setup-ai/engines/{eid}/inspect/try")
-def setup_ai_engine_inspect_try(
+async def setup_ai_engine_inspect_try(
     eid: int,
     request: Request,
     source: str = Form(""),
@@ -63,7 +64,9 @@ def setup_ai_engine_inspect_try(
     if prof is None:
         return JSONResponse({"ok": False, "error": "No such engine."}, status_code=404)
     try:
-        out = jev_inspector.try_it(
+        out = await deps.offload_long(
+            request,
+            jev_inspector.try_it,
             prof,
             source,
             target,
@@ -73,6 +76,8 @@ def setup_ai_engine_inspect_try(
             caller="web:" + (getattr(me, "email", "") or "system"),
             org_id=org,
         )
+    except deps.WorkerBusy as exc:
+        return deps.busy_response(exc)
     except jev_inspector.TryBusy as exc:
         return busy_response(exc)
     except jev_inspector.InspectError as exc:

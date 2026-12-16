@@ -117,6 +117,13 @@ def _guarded_vision_call(provider_name: str, model: str, input_chars: int, call_
     if blocked:
         spend.note_trip()
         return None, spend.cap_message(spent, cap)
+    if not spend.ref_is_free(provider_name):
+        # #1415: an upload's OCR answers to the uploader's department and the project budget.
+        from app.services import jobs
+
+        refusal = jobs.paid_ingest_refusal()
+        if refusal:
+            return None, refusal
     text, usage = call_fn()
     # #361: the ledger's free-engine rule: a self-hosted local vision model books nothing even
     # though DEFAULT_MODELS["local"] names a real model id (qwen3-vl, ...); a public `local`
@@ -130,7 +137,7 @@ def _guarded_vision_call(provider_name: str, model: str, input_chars: int, call_
     return text, None
 
 
-def ocr_image(png_bytes: bytes, provider: str | None = None) -> str:
+def ocr_image(png_bytes: bytes, provider: str | None = None, *, timeout_s=None) -> str:
     """Transcribe a PNG page image. `provider` defaults to the configured default.
 
     When the spend cap blocks a real-provider call, this returns a clean
@@ -156,7 +163,9 @@ def ocr_image(png_bytes: bytes, provider: str | None = None) -> str:
                 client = _local_client(
                     base_url=config.LOCAL_BASE_URL,
                     api_key=slot_key_for(config.LOCAL_BASE_URL),
-                    timeout=DEFAULT_TIMEOUT,
+                    timeout=DEFAULT_TIMEOUT if timeout_s is None else timeout_s,
+                    total_s=timeout_s,
+                    max_retries=0 if timeout_s is not None else None,
                 )
                 try:
                     resp = client.chat.completions.create(
@@ -193,7 +202,10 @@ def ocr_image(png_bytes: bytes, provider: str | None = None) -> str:
             def _call():
                 from openai import OpenAI
 
-                client = OpenAI(api_key=config.OPENAI_API_KEY)
+                client = OpenAI(
+                    api_key=config.OPENAI_API_KEY,
+                    **({"timeout": timeout_s, "max_retries": 0} if timeout_s is not None else {}),
+                )
                 resp = client.chat.completions.create(
                     model=model,
                     max_tokens=_MAX,
@@ -222,7 +234,10 @@ def ocr_image(png_bytes: bytes, provider: str | None = None) -> str:
             def _call():
                 import anthropic
 
-                client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
+                client = anthropic.Anthropic(
+                    api_key=config.ANTHROPIC_API_KEY,
+                    **({"timeout": timeout_s, "max_retries": 0} if timeout_s is not None else {}),
+                )
                 msg = client.messages.create(
                     model=model,
                     max_tokens=_MAX,
@@ -255,7 +270,14 @@ def ocr_image(png_bytes: bytes, provider: str | None = None) -> str:
                 from google import genai
                 from google.genai import types
 
-                client = genai.Client(api_key=config.GEMINI_API_KEY)
+                client = genai.Client(
+                    api_key=config.GEMINI_API_KEY,
+                    **(
+                        {"http_options": types.HttpOptions(timeout=max(1, int(timeout_s * 1000)))}
+                        if timeout_s is not None
+                        else {}
+                    ),
+                )
                 resp = client.models.generate_content(
                     model=model,
                     contents=[

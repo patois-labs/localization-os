@@ -56,6 +56,47 @@ def mark_done(item_id) -> None:
         done.add(str(item_id))
 
 
+_PIN: contextvars.ContextVar = contextvars.ContextVar("loc_connector_pin", default=None)
+
+
+def _identity(row) -> tuple:
+    return (getattr(row, "org_id", None), getattr(row, "created_at", None), row.kind)
+
+
+@contextlib.contextmanager
+def pinned(conn):
+    """Pin one connector run to the Connection row it started with (id plus org, creation
+    time and kind). SQLite hands a deleted connection's id to the next one created (another
+    org's too), so a run that outlives its connection must never read or write the row that
+    reuses the id (security, #1216, #1275). Inside the pin,
+    store.get(cid) reads such a row as missing and the status, history and config writers
+    leave it alone. A pin already set for the same id (a nested run) is kept."""
+    cur = _PIN.get()
+    if conn is None or getattr(conn, "id", None) is None or (cur and cur[0] == conn.id):
+        yield
+        return
+    token = _PIN.set((conn.id, _identity(conn)))
+    try:
+        yield
+    finally:
+        _PIN.reset(token)
+
+
+def pin_active(cid) -> bool:
+    """True while the current run is pinned to connection `cid`."""
+    cur = _PIN.get()
+    return cur is not None and cur[0] == cid
+
+
+def pin_refuses(cid, row) -> bool:
+    """True when the current run is pinned to `cid` and `row` (the Connection now holding that
+    id, or None) is not the row the run started with."""
+    cur = _PIN.get()
+    if cur is None or cur[0] != cid:
+        return False
+    return row is None or _identity(row) != cur[1]
+
+
 @contextlib.contextmanager
 def scope(*, full: bool = False, claim_obj=None, full_done=None):
     """Set the per-run switches for the duration of one connector run. `full_done` is a mutable

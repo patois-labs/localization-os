@@ -350,7 +350,14 @@ def project_create(
     from app.services import engines as _engines
 
     try:
-        _engines.assert_ref_role(default_provider, "translate")
+        if access.multi_org_active():
+            # #882: under multi-org the project's own org rings the engine, so another org's
+            # engine:<id> (and a missing one, with the same sentence) is refused at save.
+            _engines.assert_ref_role(
+                default_provider, "translate", proj_org if proj_org is not None else org_id
+            )
+        else:
+            _engines.assert_ref_role(default_provider, "translate")
     except _engines.EngineRoleError as exc:
         from app.services.pair_providers import PairProviderError
 
@@ -1001,9 +1008,41 @@ def delete_project(
     pending = _gdpr.mark_export_artifacts_for_project(
         session, project_id, org_id=_proj_org, customer_id=cust_id
     )
+    # Notification routes and mutes scoped to this project (scope_ref is a bare string, no
+    # FK) and its outbox rows go with it: SQLite reuses project ids, so a new project would
+    # otherwise inherit this one's channels, mute and dedup keys.
+    from app.services import notify as _notify
+
+    _notify.purge_scope(session, "project", project_id)
+    # #1109: the project's LLM Ledger envelopes (TapAction.project_id is a bare id, no FK)
+    # go with it, with their runs, as on org delete: SQLite reuses the project id, and the
+    # next project's members would read them in a self-scope data export.
+    from app.models import TapAction, TapRun
+
+    _tap_ids = list(
+        session.exec(select(TapAction.id).where(TapAction.project_id == project_id)).all()
+    )
+    if _tap_ids:
+        session.exec(sa_delete(TapRun).where(TapRun.action_id.in_(_tap_ids)))
+        session.exec(sa_delete(TapAction).where(TapAction.id.in_(_tap_ids)))
     session.delete(session.get(Project, project_id))
     session.commit()
     _gdpr.finish_export_artifact_purge(pending, actor=actor or "system")
+    if _tap_ids:
+        from app.services import prompt_tap
+
+        for _aid in _tap_ids:
+            try:
+                if prompt_tap.is_action_id(_aid):
+                    _path = prompt_tap._action_path(_aid)
+                    if _path.is_file() and not _path.is_symlink():
+                        _path.unlink()
+            except OSError:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "project delete: could not remove ledger capture %s", _aid, exc_info=True
+                )
     # #543: commit-then-delete for the KeyImage blobs staged in the outbox above.
     _store = blobstore.get()
     for _bk in _ki_blob_keys:

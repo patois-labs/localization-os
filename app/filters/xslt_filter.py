@@ -46,6 +46,7 @@ Documented in: docs/architecture/translation-pipeline.md
 
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 
 from lxml import etree
 
@@ -474,33 +475,63 @@ def _is_xsl(el: _El) -> bool:
     return el.uri == XSL_NS
 
 
+def _may_name_code(name: str | None) -> bool:
+    """True when an xsl:element `name` (entities decoded) may make a script or style element
+    (any case, any prefix). A computed name (an attribute value template) counts unless the
+    fixed text before its first `{` already rules both out: `h{$level}` is a heading,
+    `{$tag}` or `{concat('scr', 'ipt')}` could be anything (#870)."""
+    if name is None:
+        return False
+    value = name.strip()
+    if "{" not in value:
+        return value.rpartition(":")[2].lower() in _CODE_RESULT_ELEMENTS
+    fixed = value[: value.index("{")].rpartition(":")[2].lower()
+    return any(code.startswith(fixed) for code in _CODE_RESULT_ELEMENTS)
+
+
 def _child_ctx(el: _El, ctx: _Ctx) -> _Ctx | None:
     """The context for `el`'s content, or None when nothing under `el` is translated."""
     tvt, preserve = ctx.tvt, ctx.preserve
     a = el.attr("expand-text") if _is_xsl(el) else el.attr("expand-text", XSL_NS)
     if a is not None:
-        v = a.raw.strip().lower()
+        v = _unescape(a.raw).strip().lower()  # #1091: a character reference spells it too
         tvt = True if v in _YES else False if v in _NO else tvt
+    shadow = el.attr("_expand-text") if _is_xsl(el) else el.attr("_expand-text", XSL_NS)
+    if shadow is not None:
+        tvt = True  # #1419: an XSLT 3.0 shadow attribute is computed: it could be yes
     sp = el.attr("space", _XML_NS)
     if sp is not None:
-        preserve = sp.raw.strip() == "preserve"
+        preserve = _unescape(sp.raw).strip() == "preserve"
     if _is_xsl(el):
         if el.local in _SKIP_SUBTREE:
             return None
         if el.local == "text":
+            if el.attr("_disable-output-escaping") is not None:
+                return None  # #1264: an XSLT 3.0 shadow attribute, computed: could be yes
             doe = el.attr("disable-output-escaping")
-            if doe is not None and doe.raw.strip().lower() in _YES:
-                return None  # raw markup written unescaped: never shown as text
+            if doe is not None:
+                v = _unescape(doe.raw)  # #1091: `&#121;es` is yes; an unknown entity may be
+                if "&" in v or v.strip().lower() in _YES:
+                    return None  # raw markup written unescaped: never shown as text
             return _Ctx(ctx.text_ok, tvt, True)
         if el.local == "attribute":
             name = el.attr("name")
             ok = name is not None and name.raw.strip() in TRANSLATABLE_ATTRIBUTES
+            ok = ok and el.attr("_name") is None  # #1264: a shadow name could be anything
             return _Ctx(ok, tvt, preserve)
+        name = el.attr("name") if el.local == "element" else None
+        if el.local == "element" and el.attr("_name") is not None:
+            return None  # #1264: an XSLT 3.0 shadow name is computed: could be script
+        n = _unescape(name.raw) if name is not None else None
+        # #870: <xsl:element name="script"> output is code, as in #694; #1091: a name spelled
+        # with a declared entity could be anything
+        if n is not None and ("&" in n or _may_name_code(n)):
+            return None
         return _Ctx(el.local in _TEXT_CONTEXT, tvt, preserve)
     if el.local.lower() in _CODE_RESULT_ELEMENTS and el.uri in _CODE_RESULT_NAMESPACES:
         return None  # #694: script / style output is code, never document text
     for t in (el.attr("translate"), el.attr("translate", ITS_NS)):
-        if t is not None and t.raw.strip().lower() == "no":
+        if t is not None and _unescape(t.raw).strip().lower() == "no":
             return None
     return _Ctx(True, tvt, preserve)
 
@@ -934,7 +965,289 @@ def _load(raw: bytes, capped: bool):
     return text, codec, bom, doctype, count
 
 
+# #1092: under method="text" every text node is written unescaped, so a translation's markup
+# or code characters reach the deliverable as they are.
+_TEXT_METHOD_CHARS = frozenset("<>&\"';{}")
+
+
+def _output_hazards(root) -> tuple[frozenset, bool]:
+    """(the characters of every xsl:output-character, whether an output is method="text").
+    #1090: an XSLT 2.0+ character map writes its string unescaped; #1092: method="text"
+    writes every text node unescaped (a computed method counts). A stylesheet this one
+    imports or includes is not read."""
+    mapped: set[str] = set()
+    for el in root.iter(f"{{{XSL_NS}}}output-character"):
+        mapped.update(el.get("character") or "")
+    text_method = False
+    for tag in ("output", "result-document"):
+        for el in root.iter(f"{{{XSL_NS}}}{tag}"):
+            method = (el.get("method") or "").strip()
+            # #1264: an XSLT 3.0 shadow _method is computed (it could be text)
+            shadow = el.get("_method") is not None
+            text_method = text_method or method == "text" or "{" in method or shadow
+    return frozenset(mapped), text_method
+
+
+def _literal_strings(root) -> list[str]:
+    """The text the stylesheet writes literally: text nodes, and attribute values of literal
+    result elements."""
+    out: list[str] = []
+    for node in root.iter():
+        if isinstance(node.tag, str):
+            out.append(node.text or "")
+            if etree.QName(node).namespace != XSL_NS:
+                out.extend(node.attrib.values())
+        if node is not root:
+            out.append(node.tail or "")
+    return out
+
+
+_PROSE_MARKS = frozenset(".,!?-:% \t\r\n")
+
+
+def _adds_code(before: str, after: str) -> bool:
+    """#1265: ``after`` holds more of some ASCII character other than a letter, a digit, a
+    blank or ``. , ! ? - : %`` than ``before`` does."""
+    if before == after:
+        return False
+
+    def code(s: str) -> Counter:
+        return Counter(c for c in s if c < "\x80" and not c.isalnum() and c not in _PROSE_MARKS)
+
+    b = code(before)
+    return any(n > b[c] for c, n in code(after).items())
+
+
+def _doe_texts(root) -> list[str]:
+    """#1255 #1264: the text of every xsl:text written without escaping (d-o-e yes in any
+    spelling the parser resolves, a value it could not, or an XSLT 3.0 shadow attribute)."""
+    out = []
+    for el in root.iter(f"{{{XSL_NS}}}text"):
+        doe = el.get("disable-output-escaping")
+        raw = el.get("_disable-output-escaping") is not None
+        if raw or (doe is not None and ("&" in doe or doe.strip().lower() in _YES)):
+            out.append(el.text or "")
+    return out
+
+
+def _doe_yes(el) -> bool:
+    doe = el.get("disable-output-escaping")
+    shadow = el.get("_disable-output-escaping") is not None
+    return shadow or (doe is not None and ("&" in doe or doe.strip().lower() in _YES))
+
+
+def _doe_variable_texts(root) -> list[str]:
+    """#1420 #1562: d-o-e can read any literal via document(''), not only variables."""
+    self_read = any(
+        re.search(r"""\b(?:document\s*\(\s*(?:''|"")|parse-xml(?:-fragment)?\s*\()""", value)
+        for el in root.iter()
+        if isinstance(el.tag, str)
+        for value in el.attrib.values()
+    )
+    if not self_read and not any(_doe_yes(el) for el in root.iter(f"{{{XSL_NS}}}value-of")):
+        return []
+    return _literal_strings(root)
+
+
+def _doe_variable_markup_changed(before: list[str], after: list[str]) -> bool:
+    """#1420: a run that holds markup (a ``<``) before or after the translation changed."""
+    return len(before) != len(after) or any(
+        b != a and ("<" in b or "<" in a) for b, a in zip(before, after, strict=True)
+    )
+
+
+def _indirect_code_texts(root) -> list[str]:
+    """#1563: literals reachable from script/style through templates and variables.
+    Resolve names by namespace, conservatively including every scope with that name.
+    Dynamic template dispatch or self-reading XPath can reach any stylesheet literal.
+    """
+
+    def name(el, value):
+        prefix, sep, local = value.partition(":")
+        return (el.nsmap.get(prefix), local) if sep else (None, prefix)
+
+    bindings = {}
+    pending = []
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        q = etree.QName(el)
+        if q.namespace == XSL_NS:
+            if q.localname in {"template", "variable", "param"} and el.get("name"):
+                kind = "template" if q.localname == "template" else "variable"
+                bindings.setdefault((kind, name(el, el.get("name"))), []).append(el)
+            code = q.localname == "element" and (
+                el.get("_name") is not None or _may_name_code(el.get("name"))
+            )
+        else:
+            code = (
+                q.localname.lower() in _CODE_RESULT_ELEMENTS
+                and q.namespace in _CODE_RESULT_NAMESPACES
+            )
+        if code:
+            pending.append(el)
+    seen = set()
+    out = []
+    while pending:
+        el = pending.pop()
+        if el in seen:
+            continue
+        seen.add(el)
+        out.extend(_literal_strings(el))
+        for node in el.iter():
+            if not isinstance(node.tag, str):
+                continue
+            q = etree.QName(node)
+            if q.namespace == XSL_NS and q.localname == "apply-templates":
+                return _literal_strings(root)
+            if q.namespace == XSL_NS and q.localname == "call-template":
+                pending.extend(bindings.get(("template", name(node, node.get("name") or "")), ()))
+            for value in node.attrib.values():
+                if re.search(r"\b(?:document|doc|parse-xml|parse-xml-fragment)\s*\(", value):
+                    return _literal_strings(root)
+                for ref in re.finditer(r"\$([\w.:-]+)", value):
+                    pending.extend(bindings.get(("variable", name(node, ref.group(1))), ()))
+    return out
+
+
+def _fixed_attribute_texts(root) -> list[str]:
+    """#1414: the content of every xsl:attribute whose name is computed (an XSLT 3.0 shadow
+    _name) or is not a translatable attribute: an address or a handler, never text."""
+    out = []
+    for el in root.iter(f"{{{XSL_NS}}}attribute"):
+        name = (el.get("name") or "").strip()
+        if el.get("_name") is not None or name not in TRANSLATABLE_ATTRIBUTES:
+            out.append("\x00".join(_literal_strings(el)))
+    return out
+
+
+def _tvt_expressions(root) -> Counter:
+    """#1419: every ``{expression}`` the stylesheet evaluates in literal text: text under an
+    element where expand-text is yes (a value the parser resolved, or an XSLT 3.0 shadow
+    _expand-text, which could be yes), and attribute values of literal result elements
+    (always attribute value templates). ``{{`` is a brace, not an expression."""
+    out: Counter = Counter()
+
+    def scan(s: str) -> None:
+        i = s.find("{")
+        while i >= 0:
+            if s.startswith("{{", i):
+                i = s.find("{", i + 2)
+                continue
+            j = s.find("}", i + 1)
+            j = len(s) if j < 0 else j + 1
+            out[s[i:j]] += 1
+            i = s.find("{", j)
+
+    stack = [(root, False)]
+    while stack:
+        el, tvt = stack.pop()
+        xsl = etree.QName(el).namespace == XSL_NS
+        v = el.get("expand-text") if xsl else el.get(f"{{{XSL_NS}}}expand-text")
+        if v is not None:
+            v = v.strip().lower()
+            tvt = True if v in _YES else False if v in _NO else tvt
+        if (el.get("_expand-text") if xsl else el.get(f"{{{XSL_NS}}}_expand-text")) is not None:
+            tvt = True
+        if tvt:
+            scan(el.text or "")
+            for c in el:
+                scan(c.tail or "")
+        if not xsl:
+            for value in el.attrib.values():
+                scan(value)
+        stack.extend((c, tvt) for c in el if isinstance(c.tag, str))
+    return out
+
+
+def check_output_chars(before: bytes, after: bytes) -> None:
+    """#1090 #1092 export check (both writers): under a character map, a translation adds no
+    mapped character and changes no text that holds one (map-encoded code such as
+    `«%@ page ... %»`); under method="text", it adds no markup or code character."""
+    try:
+        b_root = etree.fromstring(bytes(before), parser=make_hardened_parser())
+        a_root = etree.fromstring(bytes(after), parser=make_hardened_parser())
+    except (etree.XMLSyntaxError, ValueError):
+        return  # the XML checks refuse a build that does not parse
+    if _indirect_code_texts(b_root) != _indirect_code_texts(a_root):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This XSLT file cannot be exported safely: a translation changes text used "
+            "by a script or style element, including a referenced template or variable. "
+            "Restore the source text of those segments."
+        )
+    if _doe_texts(a_root) != _doe_texts(b_root):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This XSLT file cannot be exported safely: a translation changes the text of an "
+            'xsl:text written without escaping (disable-output-escaping="yes"), which is raw '
+            "markup in the output. Restore the source text of those segments."
+        )
+    if _doe_variable_markup_changed(_doe_variable_texts(b_root), _doe_variable_texts(a_root)):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(  # #1420
+            "This XSLT file cannot be exported safely: it reads stylesheet text or writes "
+            "a value without escaping, and a translation "
+            "adds or changes markup ('<') in stylesheet text, which could be raw markup "
+            "in the output. Restore the source text of those segments."
+        )
+    if _fixed_attribute_texts(a_root) != _fixed_attribute_texts(b_root):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(  # #1414
+            "This XSLT file cannot be exported safely: a translation changes the content of an "
+            "xsl:attribute whose name is computed or is not a text attribute (it could be an "
+            "address or an event handler). Restore the source text of those segments."
+        )
+    if _tvt_expressions(a_root) - _tvt_expressions(b_root):
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(  # #1419
+            "This XSLT file cannot be exported safely: a translation adds a {...} expression "
+            "the stylesheet would evaluate (a text value template). Write braces as {{ and }} "
+            "or remove them, and export again."
+        )
+    (b_map, b_text), (a_map, a_text) = _output_hazards(b_root), _output_hazards(a_root)
+    mapped = b_map | a_map
+    chars = mapped | (_TEXT_METHOD_CHARS if b_text or a_text else frozenset())
+    if not chars:
+        return
+    b_str, a_str = _literal_strings(b_root), _literal_strings(a_root)
+    b_cnt = Counter(ch for s in b_str for ch in s if ch in chars)
+    a_cnt = Counter(ch for s in a_str for ch in s if ch in chars)
+    added = any(n > b_cnt[c] for c, n in a_cnt.items())
+    if mapped and not added:
+        held = sorted(s for s in b_str if not mapped.isdisjoint(s))
+        added = held != sorted(s for s in a_str if not mapped.isdisjoint(s))
+    if (b_text or a_text) and not added:
+        # #1265: run by run, not summed over the file: a run gains no character outside
+        # plain prose (code moved from one run to another, or code without the characters
+        # above, such as fetch(atob(/.../.source)))
+        added = len(a_str) != len(b_str) or any(
+            _adds_code(b, a) for b, a in zip(b_str, a_str, strict=True)
+        )
+    if added:
+        from app.filters.html_guard import UnsafeMarkupRefused
+
+        raise UnsafeMarkupRefused(
+            "This XSLT file cannot be exported safely: it writes its text without escaping "
+            '(a character map, or method="text"), and a translation adds a character the '
+            "output would turn into markup or code, or changes text that holds one. Check "
+            "those segments and export again."
+        )
+
+
 def _rebuild(original: bytes, paragraph_texts: dict, locale=None) -> bytes:
+    out = _rebuild_text(original, paragraph_texts, locale)
+    if out != bytes(original):
+        check_output_chars(original, out)
+    return out
+
+
+def _rebuild_text(original: bytes, paragraph_texts: dict, locale=None) -> bytes:
     text, codec, bom, doctype, _count = _load(original, capped=False)
     units, root, _ = _plan(text, doctype)
     text_edits, attr_edits = [], []

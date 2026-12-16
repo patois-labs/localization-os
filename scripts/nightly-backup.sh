@@ -83,6 +83,26 @@ stage="checking BACKUP_DIR $BACKUP_DIR"
 [ -w "$BACKUP_DIR" ] || fail 1 "nightly backup: BACKUP_DIR $BACKUP_DIR is not writable"
 umask 077
 
+# Retention helper: delete all but the newest KEEP archives named PREFIX<stamp>.tar.gz.
+# Security run 5 (#1509): never parse `ls` output. A planted name with newlines in it would
+# split into bare names that rm resolved against APP_DIR (the working directory). Only names
+# that match this script's own pattern exactly are considered (no newline can match), they
+# are ordered by the UTC stamp in the name, and each delete names BACKUP_DIR explicitly.
+prune_archives() {
+  for old in "$BACKUP_DIR"/"$1"*.tar.gz; do
+    [ -f "$old" ] && [ ! -L "$old" ] || continue
+    base="${old##*/}"
+    case "$base" in
+      "$1"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.tar.gz)
+        printf '%s\n' "$base" ;;
+    esac
+  done | sort -r | tail -n +"$((KEEP + 1))" | {
+    status=0
+    while IFS= read -r base; do rm -f -- "$BACKUP_DIR/$base" || status=1; done
+    exit "$status"
+  }
+}
+
 archive="nightly-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 building="$archive.partial"
 partial="$BACKUP_DIR/$building"
@@ -113,8 +133,7 @@ if printf '%s' "$verify_json" | grep -q '"verification": "PASSED"'; then
 elif printf '%s' "$verify_json" | grep -q '"verification": "UNVERIFIED"'; then
   # Keep it, but outside the verified set: it must not count toward (or displace) KEEP.
   mv -- "$partial" "$BACKUP_DIR/unverified-$archive" && partial=""
-  ls -1t "$BACKUP_DIR"/unverified-*.tar.gz 2>/dev/null | tail -n +"$((KEEP + 1))" |
-    while IFS= read -r old; do rm -f -- "$old"; done
+  prune_archives unverified-nightly- || :
   alert "nightly backup $archive is UNVERIFIED (could not validate; e.g. pg_restore absent)"
   exit 3
 else
@@ -132,12 +151,7 @@ partial=""
 # verify above, so a bad run never prunes a good older copy, and nightly-*.tar.gz holds only
 # verified archives, so a failed one never counts as a kept copy.
 stage="pruning old archives"
-if ! ls -1t "$BACKUP_DIR"/nightly-*.tar.gz 2>/dev/null | tail -n +"$((KEEP + 1))" |
-  {
-    status=0
-    while IFS= read -r old; do rm -f -- "$old" || status=1; done
-    exit "$status"
-  }; then
+if ! prune_archives nightly-; then
   alert "nightly backup $archive verified, but retention could not delete some old archives"
   exit 4
 fi

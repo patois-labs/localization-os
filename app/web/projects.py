@@ -686,6 +686,11 @@ def project_detail(project_id: int, request: Request, session: Session = Depends
             # --- due date (Feature A): the badge status for the project page ---
             "due_status": content.due_status(project),
             "can_write": (not security.auth_required()) or security.can_write(me),
+            # TM-source and glossary attach/detach: can_tune_ai, as their /api twins (#1010).
+            "can_tune_sources": (not security.auth_required()) or security.can_tune_ai(me),
+            # Project glossary add/import: admin, manager or linguist, as the POSTs (#822).
+            "can_edit_glossary": (not security.auth_required())
+            or security.can_configure_customer(me),
             # SPEC-rename-delete UI: gates the Delete-project link on the page — the
             # GET /projects/{id}/delete route itself is strictly is_admin (every new
             # delete is), so the link must match or a non-admin just bounces off a 403.
@@ -1071,8 +1076,11 @@ def glossary_add(
     if blocked:
         return blocked
     me = security.session_user(request)
-    if security.auth_required() and not security.can_write(me):
-        return _error_page(request, 403, "Adding a glossary term requires a write role.")
+    # Project glossary terms steer every later prompt and the LQA gate (#822).
+    if security.auth_required() and not security.can_configure_customer(me):
+        return _error_page(
+            request, 403, "Adding a glossary term is limited to admins, managers and linguists."
+        )
     src = (source_locale or "").strip() or project.source_locale
     tgt = (target_locale or "").strip()
     entry = glossary.add_term(

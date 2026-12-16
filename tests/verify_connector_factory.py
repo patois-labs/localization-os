@@ -491,7 +491,9 @@ def _mutations():
         # remove the strapi route ONLY from the connector_translate Tool.routes tuple, leaving
         # it in SPEND_ROUTES ("move both entries into one container" mutilation). Balanced scan
         # to the matching ')' (the tuple has nested '(...)' elements).
-        i = text.find('name="connector_translate"')
+        # The routes live in the @locos_tool(...) above `async def connector_translate(` in
+        # server.py (registry.py's TOOLS block is generated from it).
+        i = text.rfind("@locos_tool(", 0, text.find("async def connector_translate("))
         j = text.find("routes=(", i)
         depth, k = 1, j + len("routes=(")
         while depth and k < len(text):
@@ -545,10 +547,12 @@ def _mutations():
         ),
         (
             "move mcp route to one container",
-            "integrations/mcp-server/registry.py",
+            "integrations/mcp-server/server.py",
             drop_tool_route,
             "mcp.tool_routes",
-            [f'("POST", "{route}")'],
+            # tool registry: server.py names the route again in _CONNECTOR_TRANSLATE_ROUTES
+            # ("strapi/translate"), so a naive whole-file search still sees it there.
+            ["strapi/translate"],
         ),
     ]
 

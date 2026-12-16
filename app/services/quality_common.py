@@ -425,9 +425,7 @@ def tag_damage(source_text: str | None, target_text: str | None) -> str:
         src_bodies = segment.paired_span_bodies(source_text or "")
         tgt_bodies = segment.paired_span_bodies(tgt)
         emptied = sorted(
-            name
-            for name, body in src_bodies.items()
-            if body.strip() and not (tgt_bodies.get(name) or "").strip()
+            name for name, nonblank in src_bodies.items() if nonblank and not tgt_bodies.get(name)
         )
         if emptied:
             return "inline tag emptied span " + ", ".join(emptied)

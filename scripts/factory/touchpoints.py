@@ -339,14 +339,17 @@ def _p_cli_handler(s: Spec, t: str) -> bool:
 
 
 # ============================================================================
-# integrations/mcp-server/registry.py — SPEND_ROUTES frozenset + connector_translate Tool.routes
+# integrations/mcp-server/registry.py — SPEND_ROUTES frozenset; server.py — the
+# connector_translate @locos_tool routes (registry.py's TOOLS block is generated)
 # ============================================================================
 def _r_mcp_route_4(s: Spec) -> str:
     return f"    {_route(s)},"
 
 
-def _r_mcp_route_12(s: Spec) -> str:
-    return f"            {_route(s)},"
+def _r_mcp_route_8(s: Spec) -> str:
+    # connector_translate's routes=( ... ) inside its @locos_tool declaration in server.py
+    # (tool registry: tools are declared on their handlers; registry.py's TOOLS is generated).
+    return f"        {_route(s)},"
 
 
 def _p_mcp_spend_routes(s: Spec, t: str) -> bool:
@@ -357,11 +360,17 @@ def _p_mcp_spend_routes(s: Spec, t: str) -> bool:
 def _p_mcp_tool_routes(s: Spec, t: str) -> bool:
     # scope to the connector_translate Tool's own routes=( ... ) tuple, so a route living
     # only in SPEND_ROUTES (the "move both into one container" mutilation) does NOT satisfy it.
+    # tool registry: the tool is declared by the @locos_tool(...) directly above its handler
+    # `async def connector_translate(` in server.py, so the region is that declaration.
     cv = code_view(t, "py")
-    m = re.search(r'name\s*=\s*"connector_translate".*?routes\s*=\s*\(', cv, re.DOTALL)
-    if not m:
+    end = cv.find("async def connector_translate(")
+    start = cv.rfind("@locos_tool(", 0, end) if end >= 0 else -1
+    if start < 0:
         return False
-    region = _region(cv[m.start() :], r"routes\s*=\s*\(", "(")
+    decl = cv[start:end]
+    if not re.search(r"routes\s*=\s*\(", decl):
+        return False
+    region = _region(decl, r"routes\s*=\s*\(", "(")
     return norm(_route(s)) in norm(region)
 
 
@@ -512,8 +521,8 @@ TOUCHPOINTS = [
     ),
     Touchpoint(
         "mcp.tool_routes",
-        "integrations/mcp-server/registry.py",
-        _r_mcp_route_12,
+        "integrations/mcp-server/server.py",
+        _r_mcp_route_8,
         _p_mcp_tool_routes,
     ),
     Touchpoint("mcp.parity_toolified", "tests/verify_mcp_parity.py", _r_mcp_parity, _p_mcp_parity),

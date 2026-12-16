@@ -278,7 +278,11 @@ def test_stream_isolation():
                 await asyncio.gather(*tasks)
                 default.total_tokens = old
 
-    with patch.object(config, "STREAM_WORKERS", 2, create=True):
+    # #1249: streams take the long half of the pool (4 // 2 = 2); per-person caps aside here.
+    with (
+        patch.object(config, "STREAM_WORKERS", 4, create=True),
+        patch("app.web.streaming.long_caps", lambda: (99, 99)),
+    ):
         asyncio.run(exercise())
     # Every streaming surface must use the same adapter, including local imports.
     import ast
@@ -568,7 +572,9 @@ def test_round3_wait_capacity():
                 default.total_tokens = old
 
     with (
-        patch.object(config, "STREAM_WORKERS", 2),
+        # #1243: waits take the long half of the pool (4 // 2 = 2); per-person caps aside.
+        patch.object(config, "STREAM_WORKERS", 4),
+        patch("app.web.streaming.long_caps", lambda: (99, 99)),
         patch.object(config, "STREAM_WAIT_S", 0.1),
         patch_api_cli("_drain_run_to_terminal", drain),
         patch_api_cli("_WAIT_POLL_CEILING_S", 0.1),
@@ -646,7 +652,12 @@ def test_round3_stream_capacity():
                 await asyncio.gather(*tasks)
             assert len(closed) == 2
 
-    with patch.object(config, "STREAM_WORKERS", 2), patch.object(config, "STREAM_WAIT_S", 0.1):
+    # #1249: streams take the long half of the pool (4 // 2 = 2); per-person caps aside here.
+    with (
+        patch.object(config, "STREAM_WORKERS", 4),
+        patch("app.web.streaming.long_caps", lambda: (99, 99)),
+        patch.object(config, "STREAM_WAIT_S", 0.1),
+    ):
         asyncio.run(exercise())
 
 

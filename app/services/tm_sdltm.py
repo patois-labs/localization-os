@@ -35,6 +35,7 @@ Documented in: docs/architecture/tm-and-glossary.md
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import sqlite3
@@ -42,6 +43,8 @@ import tempfile
 from pathlib import Path
 
 from lxml import etree
+
+_logger = logging.getLogger(__name__)
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
@@ -340,9 +343,15 @@ def read_sdltm_units(data: bytes) -> dict:
             fh.write(data)
         try:
             conn = _open_readonly(path)
-            return _read_units(conn, seed_caps)
+            return _read_units(conn, seed_caps, budget=len(data))
         except sqlite3.DatabaseError as exc:
-            raise SdltmError(f"could not read the SDLTM database ({str(exc)[:120]}).") from None
+            # #1478: SQLite's message can quote names from the file's own schema (an
+            # attacker's sentence); it is logged, and the refusal is fixed product text.
+            _logger.info("sdltm: database not readable: %s", str(exc)[:300])
+            raise SdltmError(
+                "could not read the SDLTM database: the file is damaged or is not a "
+                "Trados translation memory."
+            ) from None
     finally:
         if conn is not None:
             conn.close()
@@ -350,7 +359,28 @@ def read_sdltm_units(data: bytes) -> dict:
             os.unlink(path)
 
 
-def _read_units(conn, seed_caps) -> dict:
+_LANG_TAG_RE = re.compile(r"[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8}){0,5}")
+
+
+def _lang_shown(value) -> str:
+    """Security run 4 (#1333): the SDLTM's language column as a language tag, or a fixed
+    placeholder. The language-pair refusal names it on the web page as the product's own
+    error, so free text from the file must never ride along."""
+    s = str(value or "").strip()[:35]
+    return s if _LANG_TAG_RE.fullmatch(s) else "(not a language tag)"
+
+
+def _value_size(v) -> int:
+    return len(v) if isinstance(v, (str, bytes, bytearray, memoryview)) else 0
+
+
+def _read_units(conn, seed_caps, budget: int) -> dict:
+    """`budget` is the upload's own byte length. An honest SQLite file cannot hold more
+    segment payload than its size (a str's length never exceeds its stored bytes), but a
+    hand-built file whose cells share one overflow chain can make every row re-read the
+    same large value (security, #824). The running total of segment
+    data read is checked against it inside the loop, so the reads and the retained text
+    stop at the first excess."""
     tables = _tables(conn)
     if "translation_units" not in tables:
         raise SdltmError(
@@ -370,7 +400,7 @@ def _read_units(conn, seed_caps) -> dict:
                 "SELECT source_language, target_language FROM translation_memories LIMIT 1"
             ).fetchone()
             if row and row[0] and row[1]:
-                tm_langs = (str(row[0])[:35], str(row[1])[:35])
+                tm_langs = (_lang_shown(row[0]), _lang_shown(row[1]))
 
     total = conn.execute("SELECT count(*) FROM translation_units").fetchone()[0] or 0
     seed_caps.check_import_rows(int(total), what="This SDLTM file")
@@ -384,9 +414,16 @@ def _read_units(conn, seed_caps) -> dict:
     by_code: dict[str, int] = {}
     rows: list[dict] = []
     walked = 0
+    read_total = 0
     for tu_id, src_raw, tgt_raw in cur:
         walked += 1
         seed_caps.check_import_rows(walked, what="This SDLTM file")
+        read_total += _value_size(src_raw) + _value_size(tgt_raw)
+        if read_total > budget:
+            raise SdltmError(
+                "this SDLTM file holds more segment data than its own size, so it is "
+                "damaged or was built to exhaust memory. Nothing was imported."
+            )
         try:
             src, tgt, src_lang, tgt_lang = _unit_pair(src_raw, tgt_raw)
         except _Skip as sk:

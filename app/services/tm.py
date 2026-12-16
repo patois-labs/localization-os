@@ -190,7 +190,7 @@ def example_matches_hybrid(session, project_id, sources, *args, **kwargs) -> dic
 # BOM and expands the entities identically, while those encodings interleave NUL
 # bytes so the raw payload never spells "<!ENTITY". NUL is not a legal XML character,
 # so stripping it can never hide a legitimate file's content.
-_ENTITY_DECL = re.compile(rb"<!ENTITY", re.IGNORECASE)
+_ENTITY_DECL = re.compile(rb"<!(?:ENTITY|ATTLIST)", re.IGNORECASE)  # #1544: DTD defaults expand too
 
 # How many processed <tu>s import_tmx buffers before pushing them to the DB
 # (session.flush()) and dropping every ORM object it holds (expunge + no Python
@@ -262,6 +262,25 @@ def cached_ft_count(session: Session, project_id: int | None) -> int:
 # Issue #567: how many withheld units an import reports row by row (the counts are exact
 # for every unit; only the row list is bounded, so a hostile file cannot grow the reply).
 TMX_IMPORT_REPORT_ROWS = 20
+
+# #898: a TMX unit whose source or target is over MAX_SEGMENT_CHARS is skipped with this
+# code, and one <tu> may span at most this many file bytes per MAX_SEGMENT_CHARS character
+# (several languages of escaped 4-byte text) before the whole import is refused.
+TM_SKIP_TOO_LARGE = "tmx_unit_too_large"
+TMX_UNIT_MAX_BYTES_PER_CHAR = 200
+# #1070: ElementTree keeps every element of an open <tu> (and every still-open element) until
+# its end tag, about 22 times the bytes of an empty tag such as <a/>. A real unit has a few
+# languages with a few inline codes each, and TMX nests a handful of levels.
+TMX_UNIT_MAX_ELEMENTS = 10_000
+TMX_MAX_DEPTH = 256
+# #1239: the parser keeps every distinct element name, attribute name and namespace for the
+# whole parse (about 13 times the file in empty elements of new names), whatever is cleared.
+# TMX uses about twenty element names; inline markup and extensions add a few dozen more.
+TMX_MAX_DISTINCT_NAMES = 1024
+# #1400: and their length: 1024 names of about 20 MB each were held for the whole parse
+# (about 3.3 times the file). Real names are a few dozen characters ("{namespace}local"
+# included); the cap is per name, so the tables stay under about half a megabyte.
+TMX_MAX_NAME_CHARS = 512
 
 
 def import_tmx(
@@ -580,7 +599,11 @@ def _import_tmx_attempt(
             )
         has_entity, _tus = tstream.scan_tmx_file(path)
         if has_entity:
-            raise ValueError("this TMX file declares XML entities, which are not accepted.")
+            raise ValueError(
+                "this TMX file declares XML entities or DTD attribute defaults, which are "
+                "not accepted. "
+                "Nothing was stored."
+            )
 
         def _check_units(n: int) -> None:
             if n > config.TMX_IMPORT_MAX_UNITS:
@@ -602,7 +625,11 @@ def _import_tmx_attempt(
         if _ENTITY_DECL.search(data) or (
             b"\x00" in data and _ENTITY_DECL.search(data.replace(b"\x00", b""))
         ):
-            raise ValueError("this TMX file declares XML entities, which are not accepted.")
+            raise ValueError(
+                "this TMX file declares XML entities or DTD attribute defaults, which are "
+                "not accepted. "
+                "Nothing was stored."
+            )
         # #576: far more <tu> elements than MAX_DOCUMENT_ROWS is refused by a C-speed count
         # before anything is parsed or read from the DB. (A UTF-16 file interleaves NULs, so
         # the count also runs on the NUL-stripped view; the loop below re-checks the count it
@@ -734,12 +761,46 @@ def _import_tmx_attempt(
 
     fh = _open()
     reader = tstream.CountingReader(fh)
+    # #898: one <tu> may span at most this many bytes of the file (generous: a multilingual
+    # unit of escaped, 4-byte text at MAX_SEGMENT_CHARS per language), and a unit whose
+    # source or target is longer than MAX_SEGMENT_CHARS is skipped like the SDLTM reader's.
+    reader.unit_cap = TMX_UNIT_MAX_BYTES_PER_CHAR * config.MAX_SEGMENT_CHARS
     # Parse progress is reported at most about once a second (bytes read of the file).
     last_tick = _monotonic()
     try:
         stack: list = []
-        for event, elem in ET.iterparse(reader, events=("start", "end")):  # noqa: S314 -- _ENTITY_DECL / scan_tmx_file refused entity declarations
+        tu_elements = 0
+        names: set = set()
+        for event, elem in ET.iterparse(reader, events=("start", "end", "start-ns")):  # noqa: S314 -- _ENTITY_DECL / scan_tmx_file refused entity declarations
+            if event == "start-ns" or event == "start":
+                # #1239: refuse a file of ever new names before the parser's tables grow
+                new = elem if event == "start-ns" else (elem.tag, *elem.attrib)
+                if any(len(n) > TMX_MAX_NAME_CHARS for n in new):
+                    raise seed_caps.InputLimitError(
+                        f"this TMX file has an element, attribute or namespace name longer "
+                        f"than {TMX_MAX_NAME_CHARS} characters. Nothing was stored."
+                    )
+                names.update(new)
+                if len(names) > TMX_MAX_DISTINCT_NAMES:
+                    raise seed_caps.InputLimitError(
+                        f"this TMX file uses more than {TMX_MAX_DISTINCT_NAMES} different "
+                        "element, attribute or namespace names. Nothing was stored."
+                    )
+                if event == "start-ns":
+                    continue
             if event == "start":
+                if len(stack) >= TMX_MAX_DEPTH:
+                    raise seed_caps.InputLimitError(
+                        f"this TMX file nests elements more than {TMX_MAX_DEPTH} deep. "
+                        "Nothing was stored."
+                    )
+                if open_tu is not None:
+                    tu_elements += 1
+                    if tu_elements > TMX_UNIT_MAX_ELEMENTS:
+                        raise seed_caps.InputLimitError(
+                            f"one translation unit of this TMX file holds more than "
+                            f"{TMX_UNIT_MAX_ELEMENTS} elements. Nothing was stored."
+                        )
                 parent = stack[-1] if stack else None
                 if elem.tag == "header" and len(stack) == 1:
                     own_export = elem.get("creationtool") == branding.brand_name()
@@ -752,8 +813,11 @@ def _import_tmx_attempt(
                     and parent is root_body
                 ):
                     open_tu = elem
+                    tu_elements = 0
+                    reader.unit_start = reader.bytes_read
                 stack.append(elem)
                 continue
+            reader.last_end = reader.bytes_read
             stack.pop()
             parent = stack[-1] if stack else None
             if elem is not open_tu:
@@ -767,6 +831,7 @@ def _import_tmx_attempt(
                         parent.clear()
                 continue
             open_tu = None
+            reader.unit_start = None
 
             _ensure_loaded()
             langs: dict[str, str] = {}
@@ -779,6 +844,19 @@ def _import_tmx_attempt(
             src = _pick(langs, source_locale)
             tgt = _pick(langs, target_locale)
             cand = None
+            if src and tgt and max(len(src), len(tgt)) > config.MAX_SEGMENT_CHARS:
+                skipped_integrity += 1
+                skipped_by_code[TM_SKIP_TOO_LARGE] = skipped_by_code.get(TM_SKIP_TOO_LARGE, 0) + 1
+                if len(skipped_rows) < TMX_IMPORT_REPORT_ROWS:
+                    skipped_rows.append(
+                        {
+                            "row": processed + 1,
+                            "code": TM_SKIP_TOO_LARGE,
+                            "reason": "a segment is longer than MAX_SEGMENT_CHARS",
+                            "source": src[:80],
+                        }
+                    )
+                src = tgt = None  # not a pair for the TM (and never hashed)
             if src and tgt:
                 # Refusal GATE (Deliverable 3): a hedged TARGET is skipped outright
                 # — never inserted, updated, or embedded — so an MT-exported TMX

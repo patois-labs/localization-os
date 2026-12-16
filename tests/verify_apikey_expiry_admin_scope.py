@@ -442,7 +442,10 @@ def main() -> None:
     # owner is disabled), so enable REVIVES them, admin-scoped keys included: a docs key
     # must not be able to resurrect an admin credential. Disable stays docs scope.
     victim = security.get_by_email("scopebob@x.com")
+    # security run 4 (#1241): promoting to admin over /api is remote administration
+    settings.set_many({"remote_admin_enabled": "1"})
     r = c.post(f"/api/users/{victim.id}/role", json={"role": "admin"}, headers=_h(f_admin))
+    settings.set_many({"remote_admin_enabled": "0"})
     assert r.status_code == 200, r.text
     _kv, f_victim_admin = apikeys.create_key(victim.id, "victim admin key", "api docs admin")
     assert apikeys.verify_key(f_victim_admin) is not None
@@ -453,7 +456,10 @@ def main() -> None:
     assert r.status_code == 403 and r.json().get("error") == _SCOPE_MSG, (r.status_code, r.text)
     assert security.get_by_email("scopebob@x.com").active is False, "docs key re-enabled a user"
     assert apikeys.verify_key(f_victim_admin) is None, "docs key revived an admin-scoped key"
+    # security run 5 (#1487): re-enabling an administrator over /api is remote administration
+    settings.set_many({"remote_admin_enabled": "1"})
     r = c.post(f"/api/users/{victim.id}/enable", headers=_h(f_admin))
+    settings.set_many({"remote_admin_enabled": "0"})
     assert r.status_code == 200 and r.json()["active"] is True, r.text
     print("  gate fix: enable needs the admin scope (docs key refused, admin key allowed)")
 

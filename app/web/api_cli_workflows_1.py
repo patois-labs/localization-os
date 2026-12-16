@@ -19,7 +19,6 @@ from app.kernel import (
 from app.kernel import ids as ids
 from app.kernel import workflow_shapes as wshapes
 from app.models import (
-    Glossary,
     StepType,
     Workflow,
     WorkflowStep,
@@ -115,12 +114,14 @@ def api_workflows_show(wid: int, request: Request):
         # Issue #17/#19 (remote read-back parity): resolve pinned glossary names in
         # one batch query, exactly like the in-process `workflow show` CLI path, so
         # --remote never drops fields the local path has.
-        gnames = {}
-        gids = {st.glossary_id for st in steps if st.glossary_id is not None}
-        if gids:
-            gnames = {
-                g.id: g.name for g in s.exec(select(Glossary).where(Glossary.id.in_(gids))).all()
-            }
+        # #1162: through the glossary read ring, so a pin the caller cannot open shows
+        # neither its id nor its name.
+        from app.kernel import package_view as _pv
+
+        gnames = _pv.visible_glossary_names(s, steps, org_id=org_id, customer_id=_cust_of(ident))
+        hidden_gids = {gid for gid, n in gnames.items() if n == _pv.HIDDEN_GLOSSARY}
+        # #1132: a bound prompt template outside the reader's ring reads as unbound.
+        hidden_tids = _pv.hidden_template_ids(s, steps, _cust_of(ident), org_id)
         payload = [
             {
                 "index": st.order_index,
@@ -136,9 +137,13 @@ def api_workflows_show(wid: int, request: Request):
                 # Issue #19: the pinned glossary (id + name), the step's own
                 # prompt/instruction text (or saved template id), and the
                 # engine-layer quality toggles -- previously write-only over --remote.
-                "glossary_id": st.glossary_id,
-                "glossary_name": gnames.get(st.glossary_id) if st.glossary_id else None,
-                "prompt_template_id": st.prompt_template_id,
+                "glossary_id": None if st.glossary_id in hidden_gids else st.glossary_id,
+                "glossary_name": gnames.get(st.glossary_id)
+                if st.glossary_id and st.glossary_id not in hidden_gids
+                else None,
+                "prompt_template_id": None
+                if st.prompt_template_id in hidden_tids
+                else st.prompt_template_id,
                 "prompt_text": st.prompt_text or "",
                 "adaptive_feedback": st.adaptive_feedback,
                 "adaptive_feedback_window": st.adaptive_feedback_window,
@@ -218,7 +223,15 @@ def api_workflows_show(wid: int, request: Request):
         from app.kernel import package_view as pv
 
         for row, pview in zip(
-            payload, pv.workflow_package_view(s, wf, steps, glossary_names=gnames), strict=False
+            payload,
+            pv.workflow_package_view(
+                s,
+                wf,
+                steps,
+                glossary_names=gnames,
+                template_reader=(_cust_of(ident), org_id),
+            ),
+            strict=False,
         ):
             row["package"] = pview["package"]
             row["verify"] = pview["verify"]

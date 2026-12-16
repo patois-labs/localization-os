@@ -466,7 +466,7 @@ class ConfluenceConnector(Connector, ConnectorPlugin):
     def _fetch_page(self, c, pid: str) -> dict | None:
         pid = _valid_page_id(pid)
         r = self._get2(c, f"/pages/{pid}", {"body-format": "storage", "include-labels": "true"})
-        if r.status_code in (404, 410):
+        if r.status_code in (400, 404, 410):
             return None
         if r.status_code != 200:
             raise ConnectorError(
@@ -557,7 +557,23 @@ class ConfluenceConnector(Connector, ConnectorPlugin):
                         "specific page ids can't be scope-checked. Translate by CQL/space "
                         "instead, or add a space key to the connection."
                     )
-                for pid in [_valid_page_id(p) for p in list(article_ids)[:cap]]:
+                # #1574: named ids (a webhook batch of up to _MAX_CHANGED_IDS, or a retry
+                # of a capped run's failures) are all fetched, never silently cut at the
+                # listing cap; a longer list is refused, not truncated.
+                from app.services.connectors.webhooks import _MAX_CHANGED_IDS
+
+                limit = max(cap, _MAX_CHANGED_IDS)
+                if len(article_ids) > limit:
+                    raise ConnectorError(f"At most {limit} page ids may be requested at once.")
+                pids = [_valid_page_id(p) for p in article_ids]
+                if scope_cql and pids:
+                    # #1215: a declared scope CQL holds for named ids too (both declared =
+                    # both hold): keep only the ids the scope CQL itself returns.
+                    in_scope = set(
+                        self._cql_ids(c, f"id in ({','.join(pids)}) AND ({scope_cql})", len(pids))
+                    )
+                    pids = [p for p in pids if p in in_scope]
+                for pid in pids:
                     pg = self._fetch_page(c, pid)
                     if pg is None or (scope_sid and pg["space_id"] != scope_sid):
                         continue
@@ -1092,7 +1108,9 @@ def _confluence_page_ids(body_json) -> list[str]:
 
     def _add(v):
         s = str(v or "").strip()
-        if s and s not in ids:
+        # #1437: only well-formed page ids reach a job (a planted one would fail the job
+        # other deliveries' ids were folded into)
+        if s and s not in ids and _PAGE_ID_RE.match(s):
             ids.append(s)
 
     for key in ("page", "content"):

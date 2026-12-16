@@ -79,17 +79,26 @@ def profile_ruleset_bytes(prof: SegmentationProfile) -> bytes:
 
 def _blob_resolver(want_hash: str) -> bytes | None:
     """srx.register_profile_blob_resolver callback: find a stored profile's custom
-    ruleset bytes whose sha1 prefix matches ``want_hash`` (export hash resolution).
+    ruleset bytes whose hash matches ``want_hash`` (export hash resolution).
     NULL-blob profiles resolve to the default, which srx already checks, so we only
     scan custom blobs here."""
+    from app.services import access
+
+    org = srx._PROFILE_ORG.get()
+    scoped = access.multi_org_active()  # single-org: profiles carry no org (org_id NULL)
+    if scoped and org is srx._UNSCOPED:
+        return None  # No document scope: never search another tenant's blobs.
     with Session(engine) as s:
-        rows = s.exec(
-            select(SegmentationProfile).where(SegmentationProfile.srx_blob.is_not(None))
-        ).all()
-    for p in rows:
-        data = (p.srx_blob or "").encode("utf-8")
-        if srx._ruleset_hash(data) == want_hash:
-            return data
+        q = select(SegmentationProfile.srx_blob).where(SegmentationProfile.srx_blob.is_not(None))
+        if scoped:  # the document's org, or an install-wide (NULL-org) profile
+            q = q.where(
+                (SegmentationProfile.org_id == org) | (SegmentationProfile.org_id.is_(None))
+            )
+        # #1599: bounded memory, scoped to this document, once per export (including misses).
+        for blob in s.exec(q.execution_options(yield_per=16)):
+            data = (blob or "").encode("utf-8")
+            if srx._hash_matches(data, want_hash):
+                return data
     return None
 
 
@@ -129,9 +138,22 @@ def get_by_name(name: str) -> SegmentationProfile | None:
         return s.exec(select(SegmentationProfile).where(SegmentationProfile.name == name)).first()
 
 
-def name_taken(name: str, exclude_id: int | None = None) -> bool:
-    row = get_by_name(name)
-    return bool(row and row.id != exclude_id)
+def name_taken(name: str, exclude_id: int | None = None, org_id=None) -> bool:
+    """Is `name` used by another profile? Under multi-org an org's profile is checked only
+    against its own org's and the host's (org-less) profiles, so a create or rename never
+    tells a tenant whether another org uses a name, and no tenant can squat another's names
+    (security, #1284). A host profile (org None) checks every org."""
+    from app.services import access
+
+    with Session(engine) as s:
+        stmt = select(SegmentationProfile.id).where(SegmentationProfile.name == name)
+        if exclude_id is not None:
+            stmt = stmt.where(SegmentationProfile.id != exclude_id)
+        if access.multi_org_active() and org_id is not None:
+            stmt = stmt.where(
+                (SegmentationProfile.org_id == org_id) | (SegmentationProfile.org_id.is_(None))
+            )
+        return s.exec(stmt).first() is not None
 
 
 def validate_ruleset(raw: bytes) -> tuple[bool, str]:
@@ -140,6 +162,19 @@ def validate_ruleset(raw: bytes) -> tuple[bool, str]:
     if len(raw) > MAX_SRX_BYTES:
         return False, "SRX ruleset too large (max 1MB)."
     return srx.validate(raw)
+
+
+def _customer_in_scope(s: Session, cust_id: int, org_id) -> bool:
+    """The customer exists and, for an org-scoped caller (`org_id` given, multi-org), belongs
+    to that org. #831: a foreign customer answers exactly like a missing one."""
+    cust = s.get(Customer, cust_id)
+    if cust is None:
+        return False
+    from app.services import access
+
+    if org_id is None or not access.multi_org_active():
+        return True
+    return getattr(cust, "org_id", None) == org_id
 
 
 def create_profile(
@@ -160,12 +195,12 @@ def create_profile(
     name = (name or "").strip()
     if not name:
         raise SegProfileError("segmentation profile name is required")
-    if name_taken(name):
+    if name_taken(name, org_id=org_id):
         raise SegProfileError(f"a segmentation profile named {name!r} already exists")
     cust_id = _coerce_id(customer_id)
     if cust_id is not None:
         with Session(engine) as s:
-            if s.get(Customer, cust_id) is None:
+            if not _customer_in_scope(s, cust_id, org_id):
                 raise SegProfileError(f"no such customer: {cust_id}")
     if srx_blob is not None:
         ok, msg = validate_ruleset(srx_blob.encode("utf-8"))
@@ -253,14 +288,14 @@ def update_profile(
                 # must match it instead of quietly doing nothing (FIX 3).
                 raise SegProfileError("segmentation profile name is required")
             if new != prof.name:
-                if name_taken(new, exclude_id=pid):
+                if name_taken(new, exclude_id=pid, org_id=prof.org_id):
                     raise SegProfileError(f"a segmentation profile named {new!r} already exists")
                 prof.name = new
         if description is not None:
             prof.description = description.strip()
         if customer_id is not _UNSET:
             cid = _coerce_id(customer_id)
-            if cid is not None and s.get(Customer, cid) is None:
+            if cid is not None and not _customer_in_scope(s, cid, org_id):
                 raise SegProfileError(f"no such customer: {cid}")
             prof.customer_id = cid
         if is_system_default is not None:
@@ -390,10 +425,9 @@ def _assert_assignable(s: Session, prof: SegmentationProfile, customer_id) -> No
     (customer_id NULL) or scoped to THAT customer (the P4 isolation pattern). A
     profile private to another customer is rejected."""
     if prof.customer_id is not None and prof.customer_id != customer_id:
-        raise SegProfileError(
-            f"segmentation profile {prof.id} belongs to another customer — a "
-            "project/customer default must use a global or its own profile."
-        )
+        # #1111: answered like a missing profile, so the refusal is no oracle for which ids
+        # other customers hold.
+        raise SegProfileError(f"no such segmentation profile: {prof.id}")
 
 
 def validate_for_create(session: Session, profile_id, customer_id, org_id=None) -> int | None:
@@ -441,6 +475,14 @@ def assign_to_project(session: Session, project_id: int, profile_id, org_id=None
             raise SegProfileError(f"no such segmentation profile: {pid}")
         if org_id is not None and getattr(prof, "org_id", None) != org_id:
             raise SegProfileError(f"no such segmentation profile: {pid}")
+        from app.services import access
+
+        # Under multi-org the project's own org rings the profile even when the caller passed
+        # no org (the web route, template apply): another org's profile reads as missing.
+        if access.multi_org_active() and getattr(prof, "org_id", None) != getattr(
+            proj, "org_id", None
+        ):
+            raise SegProfileError(f"no such segmentation profile: {pid}")
         _assert_assignable(session, prof, proj.customer_id)
     proj.segmentation_profile_id = pid
     session.add(proj)
@@ -454,15 +496,27 @@ def validate_customer_default(session: Session, customer_id: int, profile_id) ->
     (called from customers.set_customer_defaults). A blank/None clears it (always
     OK). A profile that EXISTS must be global or this customer's — a profile private
     to a DIFFERENT customer is rejected (SegProfileError), mirroring the P4
-    default_workflow_id cross-customer guard. A nonexistent id is harmless (the
-    default is display/resolution-only and dereferences to None → next chain rung),
-    so it passes — keeping the 'set any id' ergonomics."""
+    default_workflow_id cross-customer guard. A nonexistent id (harmless to resolution,
+    it dereferences to None → next chain rung) used to pass; it is now refused with the
+    SAME answer as a foreign profile (#1111), so
+    a customer-bound caller cannot tell another customer's private profile id from a
+    missing one."""
     pid = _coerce_id(profile_id)
     if pid is None:
         return
     prof = session.get(SegmentationProfile, pid)
-    if prof is not None:
-        _assert_assignable(session, prof, customer_id)
+    from app.services import access
+
+    if access.multi_org_active():
+        # #829: under multi-org a profile of another org (or a missing one, so the answer
+        # cannot tell the two apart) is never stored as this customer's default.
+        cust = session.get(Customer, customer_id)
+        cust_org = getattr(cust, "org_id", None)
+        if prof is None or cust_org is None or getattr(prof, "org_id", None) != cust_org:
+            raise SegProfileError(f"no such segmentation profile: {pid}")
+    if prof is None:
+        raise SegProfileError(f"no such segmentation profile: {pid}")
+    _assert_assignable(session, prof, customer_id)
 
 
 # --- the resolution chain ----------------------------------------------------
@@ -482,18 +536,21 @@ def resolve_profile(session: Session, project: Project) -> SegmentationProfile |
         prof = session.get(SegmentationProfile, project.segmentation_profile_id)
         if prof is not None:
             return prof
-    # 2) customer default
+    from app.services import access
+
+    # 2) customer default (#829: under multi-org only a profile of the project's own org)
     if project.customer_id:
         cust = session.get(Customer, project.customer_id)
         if cust and cust.default_segmentation_profile_id:
             prof = session.get(SegmentationProfile, cust.default_segmentation_profile_id)
-            if prof is not None:
+            if prof is not None and (
+                not access.multi_org_active()
+                or getattr(prof, "org_id", None) == getattr(project, "org_id", None)
+            ):
                 return prof
     # 3) system default — the PROJECT's own org's, under the multi-org gate (a
     # no-op filter while the gate is off, so single-tenant stays byte-identical:
     # org B's system default must never silently govern org A's ingest).
-    from app.services import access
-
     q = select(SegmentationProfile).where(SegmentationProfile.is_system_default == True)  # noqa: E712
     if access.multi_org_active():
         q = q.where(SegmentationProfile.org_id == getattr(project, "org_id", None))
@@ -529,16 +586,25 @@ def resolve_profile_summary(session: Session, project: Project) -> tuple[int, st
         ).first()
         if row is not None:
             return (row[0], row[1])
+    from app.services import access
+
     if project.customer_id:
         cust = session.get(Customer, project.customer_id)
         if cust and cust.default_segmentation_profile_id:
             row = session.exec(
-                db.prebuilt("segmentation_profiles.summary_by_id", _by_id),
+                db.prebuilt(
+                    "segmentation_profiles.summary_org_by_id",
+                    lambda: select(
+                        SegmentationProfile.id, SegmentationProfile.name, SegmentationProfile.org_id
+                    ).where(SegmentationProfile.id == bindparam("sid")),
+                ),
                 params={"sid": cust.default_segmentation_profile_id},
             ).first()
-            if row is not None:
+            # #829: under multi-org only a profile of the project's own org (resolve_profile).
+            if row is not None and (
+                not access.multi_org_active() or row[2] == getattr(project, "org_id", None)
+            ):
                 return (row[0], row[1])
-    from app.services import access
 
     if access.multi_org_active():
         org = getattr(project, "org_id", None)

@@ -448,8 +448,13 @@ _SIGN_RE = re.compile(
     rf"(?:^|(?<=[\s(\[{{:;'“‘«$€£¥]))[{_MINUS}]"
     r"(?=(?:[$€£¥₹]\s?)?\d)"
 )
+# #1138: the amount is digit groups split by whitespace runs, never a class that also
+# matches the whitespace before the ")": "\d[\d.,\s]*" followed by "\s*" backtracked
+# quadratically on "($1" plus a long space run. Same matches; the groups lose only the
+# trailing whitespace, which every caller strips.
 _ACCOUNTING_RE = re.compile(
-    r"\(\s*(?:[$€£¥]\s?(\d[\d.,\s]*)|(\d[\d.,\s]*)\s?(?:[$€£¥]|[A-Z]{3}))\s*\)"
+    r"\(\s*(?:[$€£¥]\s?(\d[\d.,]*(?:\s+[\d.,]+)*)"
+    r"|(\d[\d.,]*(?:\s+[\d.,]+)*)\s*(?:[$€£¥]|[A-Z]{3}))\s*\)"
 )
 _MINUS_WORD_RE = re.compile(
     r"(?<![^\W\d_])(?:minus|moins|menos|meno|negativ\w*|n[eé]gatif\w*|negativo|miinus|mínus"

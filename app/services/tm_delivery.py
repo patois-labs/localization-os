@@ -558,10 +558,14 @@ def approve_doc(session: Session, doc, locale: str, *, approved_by: str) -> Deli
 
 
 def approve_keys(
-    session: Session, project, locale: str, *, approved_by: str
+    session: Session, project, locale: str, *, approved_by: str, include_hidden: bool = True
 ) -> DeliveryEmptyApproval:
     """Record (upsert) a KEY/project-mode approval (document_id IS NULL) covering the
-    CURRENT empty key set for (project, locale)."""
+    CURRENT empty key set for (project, locale).
+
+    `include_hidden=False` is for an approver below manager: the approval covers only the
+    empties that person can see, so a key hidden from translators stays held until a manager
+    approves it (#977)."""
     from app.services import key_files as key_files_svc
     from app.services import keys as keys_svc
 
@@ -579,7 +583,9 @@ def approve_keys(
     # (include_archived=True, include_hidden=True) -- a superset is subset-safe for BOTH a plain
     # and a `--archived` export, so a covering approval never leaves an archived empty un-covered
     # (which was a permanent 409). A2-L2: compute `ids` ONCE and reuse for the check + `covered`.
-    ids = _key_empty_ids(session, proj, locale, include_archived=True, include_hidden=True)
+    ids = _key_empty_ids(
+        session, proj, locale, include_archived=True, include_hidden=include_hidden
+    )
     row = _key_approval_row(session, proj.id, locale)
     # A2-H2 -- THE MINT CONFINEMENT (the sole gate; LAW-TM-18 byte-inertness depends on it): a
     # row may be minted ONLY for a genuinely-gated target -- live empties present AND (an

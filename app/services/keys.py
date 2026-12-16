@@ -235,6 +235,7 @@ from app.services.keys_hub2 import (
     namespaces,
     page_keys,
     parse_modified_after_cursor,
+    run_doc_hides_keys,
     search_keys,
 )
 from app.services.keys_hub3 import (
@@ -380,6 +381,7 @@ __all__ = [
     "rename_key",
     "restore_key",
     "retention_days",
+    "run_doc_hides_keys",
     "sa_inspect",
     "search_keys",
     "select",

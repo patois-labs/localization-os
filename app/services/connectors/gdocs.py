@@ -78,6 +78,7 @@ from app.services.connectors.base import (
     FieldSpec,
     PulledItem,
     fetch_cap,
+    flag_on_by_default,
     harvest_context_field,
 )
 from app.services.connectors.base import (
@@ -380,8 +381,7 @@ class GoogleDocsConnector(GoogleMixin, Connector, ConnectorPlugin):
             )
 
     def _recursive(self) -> bool:
-        raw = str(self.config.get("include_subfolders") or "1").strip().lower()
-        return raw not in ("0", "false", "no", "off")
+        return flag_on_by_default(self.config.get("include_subfolders"))
 
     def _inplace(self) -> bool:
         raw = str(self.config.get("update_in_place") or "1").strip().lower()

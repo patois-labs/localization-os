@@ -102,7 +102,7 @@ _TMX = (
     b'<tu><tuv xml:lang="en-US"><seg>hello</seg></tuv>'
     b'<tuv xml:lang="fr-FR"><seg>bonjour</seg></tuv></tu></body></tmx>'
 )
-_CSV = b"source,target\nhello,bonjour\n"
+_CSV = b"source_term,target_term\nhello,bonjour\n"
 
 
 _SEED_N = 0
@@ -270,7 +270,7 @@ def _writes(api: TestClient, d):
             ),
         ),
         (
-            "can_write",
+            "can_configure_customer",  # #822
             "POST /api/projects/{id}/glossary/import",
             lambda h: api.post(
                 f"/api/projects/{pid}/glossary/import",
@@ -279,7 +279,7 @@ def _writes(api: TestClient, d):
             ),
         ),
         (
-            "can_write",
+            "can_configure_customer",  # #822
             "POST /api/projects/{id}/glossary",
             lambda h: api.post(
                 f"/api/projects/{pid}/glossary",

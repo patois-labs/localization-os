@@ -578,8 +578,13 @@
 {% else %}
 <section class="card" data-card="spend" id="ai-spend">
   <h2><span aria-hidden="true">💳</span> Spend cap</h2>
+  {% if spend_host_only %}
+  <p class="help">In multi-org mode this month's AI spend and the spend cap cover every
+    organization on the install, so only the host operator sees them (CLI on the host).</p>
+  {% else %}
   <p class="help">This month's AI spend and the monthly spend cap are visible to
     <strong>managers</strong>. You can still configure engines, keys, models and prompts here.</p>
+  {% endif %}
 </section>
 {% endif %}
 

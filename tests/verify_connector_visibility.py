@@ -408,7 +408,11 @@ def check_oauth(cids):
 
     def _fake_req():
         # base_url is only reached AFTER the kind check (in the sabotage arm); provide it so
-        # the sabotaged call gets far enough to egress.
+        # the sabotaged call gets far enough to egress. #1550: the state is also one-shot on
+        # the server, so register it the way begin_authorize does.
+        from app.services import shared_state
+
+        shared_state.put("conn-oauth:S", "pending", ttl_s=600)
         return types.SimpleNamespace(
             base_url="http://testserver/",
             session={"conn_oauth_state": "S", "conn_oauth_cid": cid, "conn_oauth_kind": "jira"},

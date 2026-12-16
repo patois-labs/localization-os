@@ -509,7 +509,8 @@ def test_scanned_hands_png_to_ocr() -> None:
     captured = {}
     orig = ocr.ocr_image
 
-    def _capture(png_bytes, provider=None):
+    def _capture(png_bytes, provider=None, *, timeout_s=None):
+        assert 0 < timeout_s <= pdf_filter.PDF_OCR_TOTAL_S
         captured["bytes"] = png_bytes
         captured["provider"] = provider
         return "captured scanned page"
@@ -537,7 +538,7 @@ def test_parse_thread_safety() -> None:
     this — proof recorded in the errata."""
     doc = mixed_pdf()
 
-    def _stub_ocr(png_bytes, provider=None):
+    def _stub_ocr(png_bytes, provider=None, *, timeout_s=None):
         return "STUB OCR TEXT for the scanned page of this document."
 
     orig = ocr.ocr_image
@@ -590,7 +591,7 @@ def test_parse_page_at_a_time_memory() -> None:
     sizes = []
     orig = ocr.ocr_image
 
-    def _stub(png_bytes, provider=None):
+    def _stub(png_bytes, provider=None, *, timeout_s=None):
         sizes.append(len(png_bytes))
         return "stub ocr text"
 
@@ -861,7 +862,7 @@ def test_isolated_ocr_render_is_bounded() -> None:
     sizes = []
     orig = ocr.ocr_image
 
-    def _capture(png, provider=None):
+    def _capture(png, provider=None, *, timeout_s=None):
         sizes.append(Image.open(io.BytesIO(png)).size)
         return ""
 
@@ -926,7 +927,7 @@ def test_garbage_page_goes_to_ocr() -> None:
     seen = []
     orig = ocr.ocr_image
 
-    def _stub(png, provider=None):
+    def _stub(png, provider=None, *, timeout_s=None):
         seen.append(len(png))
         return "Recognised text from the scan."
 

@@ -27,6 +27,7 @@ from app.web.api_cli_common import (
     _ai_block,
     _b64,
     _cust_of,
+    _customer_config_block,
     _gate,
     _glossary_in_scope,
     _glossary_window,
@@ -456,7 +457,7 @@ async def _api_tm_import_background(pid: int, request: Request, ident, org_id):
     imported by a background `tm_import` job. Answers 202 with the job id at once; the result
     (the same counts as the JSON import) is on GET /api/jobs/{id} when it completes."""
     try:
-        form = await request.form()
+        form = await request.form(max_files=1, max_fields=8, max_part_size=64 * 1024)
     except Exception:
         return JSONResponse({"ok": False, "error": "could not read the multipart form."}, 400)
     upload = form.get("file")
@@ -527,7 +528,7 @@ async def api_tm_import(pid: int, request: Request):
         return await _api_tm_import_background(pid, request, ident, org_id)
     body = await _json(request)
     source, target = str(body.get("source") or ""), str(body.get("target") or "")
-    data = _b64(body.get("tmx_b64"))
+    data = await _b64(body.get("tmx_b64"))
     if data is None or not source or not target:
         return JSONResponse(
             {"ok": False, "error": "tmx_b64, source and target are required."}, status_code=400
@@ -703,7 +704,9 @@ async def api_glossary_import(pid: int, request: Request):
     ident, org_id, blocked = _gate(request)
     if blocked:
         return blocked
-    blocked = _write_block(ident)  # web /projects/{id}/glossary/import is a write action
+    # Project glossary terms are binding prompt instructions and approved terminology for
+    # the LQA gate: admin, manager or linguist, like the web twin (#822).
+    blocked = _customer_config_block(ident)
     if blocked:
         return blocked
     body = await _json(request)
@@ -712,7 +715,7 @@ async def api_glossary_import(pid: int, request: Request):
     # glossary CSV or a native TBX termbase. The optional `filename` hint is what a
     # remote CLI sends so the .tbx extension rule holds end-to-end; without it the
     # server sniffs the content, so an older client still lands in the right parser.
-    data = _b64(body.get("csv_b64"))
+    data = await _b64(body.get("csv_b64"))
     filename = str(body.get("filename") or "")
     if data is None or not source or not target:
         return JSONResponse(
@@ -737,7 +740,7 @@ async def api_glossary_add(pid: int, request: Request):
     ident, org_id, blocked = _gate(request)
     if blocked:
         return blocked
-    blocked = _write_block(ident)  # web /projects/{id}/glossary/add is a write action
+    blocked = _customer_config_block(ident)  # same gate as the web twin (#822)
     if blocked:
         return blocked
     body = await _json(request)

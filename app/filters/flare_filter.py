@@ -192,7 +192,11 @@ def _check_xml(text: str, name: str, structured: bool) -> None:
         if tag_budget_exceeded(text):  # #792 gate: before lxml
             raise _refuse(f"file {_shown(name)} has a start tag with far too many attributes.")
         parser = etree.XMLParser(
-            resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False
+            resolve_entities=False,
+            no_network=True,
+            load_dtd=False,
+            huge_tree=False,
+            encoding="utf-8",  # #1372: parse the UTF-8 that was counted
         )
         try:
             etree.fromstring(text.encode("utf-8"), parser)
@@ -538,13 +542,13 @@ class FlareFilter(Filter):
                 if kind is None:
                     continue
                 text, _bom = _decode(zf.read(info), info.filename)
-                _check_xml(text, info.filename, structured=kind != "topic")
-                markup += text.count("<")
+                markup += text.count("<")  # #1361: counted before lxml builds a tree
                 if enforce_caps and markup > 10 * config.MAX_DOCUMENT_SEGMENTS:
                     raise InputLimitError(
                         "This Flare project has far more markup than MAX_DOCUMENT_SEGMENTS allows "
                         f"({config.MAX_DOCUMENT_SEGMENTS} segments). Split it into smaller ones."
                     )
+                _check_xml(text, info.filename, structured=kind != "topic")
                 found = _topic_units(text, budget) if kind == "topic" else _xml_units(kind, text)
                 start = len(units)
                 for u in found:

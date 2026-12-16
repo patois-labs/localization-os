@@ -296,6 +296,11 @@ def delete(session: Session, ct_id: int) -> None:
                 refs["tm_rows"],
             )
         )
+    # #1110: notification routes and mutes scoped to this type (a bare string ref, no FK) go
+    # with it; SQLite reuses the id, and the next type's projects would inherit the channel.
+    from app.services import notify as _notify
+
+    _notify.purge_scope(session, "content_type", ct_id)
     session.delete(ct)
     session.commit()
 

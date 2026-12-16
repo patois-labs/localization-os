@@ -190,25 +190,19 @@
 {% if can_delete %}
 {% call m.card() %}
   <h2 id="tm-delete">Bulk delete by filter</h2>
-  {% if request.query_params.get('confirm_n') is not none %}
-    {% set cn = request.query_params.get('confirm_n')|int %}
+  {% if confirm is not none %}
+    {% set cn = confirm.n %}
     {% if cn > 0 %}
     <p class="error">This will delete <strong>{{ cn }}</strong> entr{{ 'y' if cn == 1 else 'ies' }} matching the current filters. This cannot be undone.</p>
     <form method="post" action="/tm/bulk-delete">
       {% include "_csrf.html" %}
       <input type="hidden" name="customer" value="{{ selected_customer.id }}">
-      <input type="hidden" name="source_locale" value="{{ filters.source_locale or '' }}">
-      <input type="hidden" name="target_locale" value="{{ filters.target_locale or '' }}">
-      <input type="hidden" name="project_id" value="{{ raw_query.get('project_id', '') }}">
-      <input type="hidden" name="content_type_id" value="{{ raw_query.get('content_type_id', '') }}">
-      <input type="hidden" name="q" value="{{ raw_query.get('q', '') }}">
-      <input type="hidden" name="created_before" value="{{ raw_query.get('created_before', '') }}">
-      <input type="hidden" name="created_after" value="{{ raw_query.get('created_after', '') }}">
-      <input type="hidden" name="min_use" value="{{ raw_query.get('min_use', '') }}">
-      <input type="hidden" name="max_use" value="{{ raw_query.get('max_use', '') }}">
-      <input type="hidden" name="unused" value="{{ '1' if filters.unused else '' }}">
+      {# #1179: every filter from the strict parse the count above used #}
+      {% for k, v in confirm.post.items() %}
+      <input type="hidden" name="{{ k }}" value="{{ v }}">
+      {% endfor %}
       <input type="hidden" name="confirm" value="1">
-      {% if request.query_params.get('confirm_all') %}<input type="hidden" name="confirm_all" value="1">{% endif %}
+      {% if confirm.all %}<input type="hidden" name="confirm_all" value="1">{% endif %}
       <button type="submit" class="danger-btn">Yes, delete {{ cn }} entr{{ 'y' if cn == 1 else 'ies' }}</button>
       <a href="/tm?customer={{ selected_customer.id }}" class="ghost">Cancel</a>
     </form>

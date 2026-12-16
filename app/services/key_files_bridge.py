@@ -58,6 +58,7 @@ import logging
 import os
 import re
 
+from app.filters.base import MAX_KEY_PARENT_PATH_CHARS
 from app.services.key_files_po_parse_render import (
     FORMATS,
     KeyCollisionError,
@@ -204,18 +205,59 @@ def _raw(rec):
     return None
 
 
+def _align_from(pieces: list, raw: str, pos: int) -> list | None:
+    """The literal between each pair of pieces, leftmost-shortest, with pieces[0] already
+    consumed up to `pos` and only whitespace allowed after the last piece. str.find only,
+    never a backtracking regex (#856)."""
+    groups: list[str] = []
+    for piece in pieces[1:-1]:
+        at = raw.find(piece, pos)
+        if at < 0:
+            return None
+        groups.append(raw[pos:at])
+        pos = at + len(piece)
+    last = pieces[-1]
+    # The smallest end with only whitespace after it and the last piece just before it.
+    for end in range(max(len(raw.rstrip()), pos + len(last)), len(raw) + 1):
+        if raw.startswith(last, end - len(last)):
+            groups.append(raw[pos : end - len(last)])
+            return groups
+    return None
+
+
+def _align(pieces: list, raw: str) -> list | None:
+    """The groups re.fullmatch(r"\\s*" + "(.*?)".join(pieces) + r"\\s*", raw, re.S) would
+    give, without the regex: that pattern backtracks combinatorially when raw cannot match."""
+    lead = len(raw) - len(raw.lstrip())
+    first = pieces[0]
+    if first and not first[0].isspace():
+        starts = [lead] if raw.startswith(first, lead) else []
+    else:
+        starts = [s for s in range(lead + 1) if raw.startswith(first, s)]
+    # The regex takes the most leading whitespace that still matches. Whether the rest
+    # matches only gets easier the earlier it starts, so binary search for that start.
+    best, lo, hi = None, 0, len(starts) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        groups = _align_from(pieces, raw, starts[mid] + len(first))
+        if groups is None:
+            hi = mid - 1
+        else:
+            best, lo = groups, mid + 1
+    return best
+
+
 def _form(unit: int, unit_text: str, raw) -> tuple:
     """(unit, key text, unit text, {literal: [tokens]}) for one value slot."""
     toks = _TOKEN_RE.findall(unit_text)
     if not toks or not isinstance(raw, str):
         return (unit, unit_text, unit_text, {})
     pieces = _TOKEN_RE.split(unit_text)
-    pattern = "\\s*" + "(.*?)".join(re.escape(x) for x in pieces) + "\\s*"
-    m = re.fullmatch(pattern, raw, re.S)
-    if m is None:
+    groups = _align(pieces, raw)
+    if groups is None:
         return (unit, unit_text, unit_text, {})
     shown, lits = [pieces[0]], {}
-    for tok, lit, after in zip(toks, m.groups(), pieces[1:], strict=True):
+    for tok, lit, after in zip(toks, groups, pieces[1:], strict=True):
         if not lit or _TOKEN_RE.search(lit):
             return (unit, unit_text, unit_text, {})
         lits.setdefault(lit, []).append(tok)
@@ -262,6 +304,13 @@ def _scan(fmt: str, data: bytes, notes: list | None = None) -> list[_Entry]:
             continue
         index = _field(rec, "index")
         if isinstance(index, int):
+            if len(name) > MAX_KEY_PARENT_PATH_CHARS:
+                # #1032: an Android string-array name is copied into every item's key.
+                raise KeyFileError(
+                    f"the key {name[:60]!r}... is longer than {MAX_KEY_PARENT_PATH_CHARS} "
+                    "characters and holds a list of values; this file nests too deeply to "
+                    "import. Shorten it."
+                )
             name = f"{name}{NESTED_SEP}{index}"
         context = str(_field(rec, "context") or "")
         desc = str(_field(rec, "comment") or _field(rec, "description") or "")
@@ -398,16 +447,45 @@ def template_key(project, namespace: str, fmt: str) -> str:
 
 
 def save_template(project, namespace: str, fmt: str, data: bytes) -> None:
+    import json
+
+    from sqlalchemy.orm import object_session
+    from sqlmodel import select
+
+    from app.models import StringKey
     from app.ports import blobstore
 
-    blobstore.get().put(template_key(project, namespace, fmt), bytes(data))
+    session = object_session(project)
+    identities = []
+    if session is not None:
+        identities = [
+            [k.name, k.context or "", k.id]
+            for k in session.exec(
+                select(StringKey).where(
+                    StringKey.project_id == project.id,
+                    StringKey.namespace == (namespace or ""),
+                    StringKey.deleted_at.is_(None),
+                )
+            ).all()
+        ]
+    key = template_key(project, namespace, fmt)
+    blobstore.get().put(key, bytes(data))
+    blobstore.get().put(
+        key + ".provenance",
+        json.dumps(
+            {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "identities": identities,
+            }
+        ).encode(),
+    )
 
 
 def load_template(project, namespace: str, fmt: str) -> bytes | None:
     from app.ports import blobstore
 
     try:
-        return blobstore.get().get(template_key(project, namespace, fmt))
+        return blobstore.get().get(template_key(project, namespace, fmt)) or None
     except (OSError, ValueError):
         return None
 
@@ -426,10 +504,99 @@ def template_blob_keys(session, project) -> list[str]:
         ).all()
     )
     return [
-        template_key(project, ns or "", fmt)
+        template_key(project, ns or "", fmt) + suffix
         for ns in sorted(n or "" for n in namespaces)
         for fmt in bridge_formats()
+        for suffix in ("", ".provenance")
     ]
+
+
+def purge_namespace_templates(session, project, namespace: str) -> int:
+    """A namespace's stored templates outlive its keys: once the last key (live or
+    soft-deleted) has left it, `template_blob_keys` no longer names them, so project
+    delete would never find them. Remove them now. A blob the store fails to delete is
+    queued on BlobDeleteOutbox like project delete does. Best-effort; returns the count
+    removed. Caller has committed the move."""
+    from sqlmodel import select
+
+    from app.models import BlobDeleteOutbox, StringKey
+    from app.ports import blobstore
+    from app.services import retention
+
+    ns = namespace or ""
+    in_ns = StringKey.namespace == ns
+    if ns == "":
+        in_ns = in_ns | StringKey.namespace.is_(None)
+    still = session.exec(
+        select(StringKey.id).where(StringKey.project_id == project.id, in_ns)
+    ).first()
+    if still is not None:
+        return 0
+    store = blobstore.get()
+    removed = 0
+    for fmt in bridge_formats():
+        for suffix in ("", ".provenance"):
+            bk = template_key(project, ns, fmt) + suffix
+            status = retention._delete_blob_key(store, bk)
+            if status == blobstore.DeleteStatus.REMOVED:
+                removed += 1
+            elif status == blobstore.DeleteStatus.FAILED:
+                try:
+                    session.add(BlobDeleteOutbox(blob_key=bk))
+                    session.commit()
+                except Exception:
+                    session.rollback()
+    return removed
+
+
+def template_names_hidden_key(session, project, namespace: str, template: bytes, fmt: str) -> bool:
+    """True when `template` has an entry a caller below manager may not see: once the
+    project holds a key hidden from translators, any entry that is not a visible key of
+    `namespace` (any state: a deleted key's line is still in the stored file).
+    A build over the template keeps every entry, so such an export would show the hidden
+    key's name and source text (#886)."""
+    from sqlmodel import select
+
+    from app.models import StringKey
+
+    any_hidden = session.exec(
+        select(StringKey.id).where(
+            StringKey.project_id == project.id, StringKey.is_hidden.is_(True)
+        )
+    ).first()
+    if any_hidden is None:
+        return False
+    # #1538: a name alone is not provenance. A newly visible key must not inherit
+    # bytes stored for a different (hidden) key. Legacy or mismatched metadata fails
+    # closed until a source import records the current key identities.
+    import json
+
+    from app.ports import blobstore
+
+    try:
+        provenance = json.loads(
+            blobstore.get().get(template_key(project, namespace, fmt) + ".provenance")
+        )
+        if provenance["sha256"] != hashlib.sha256(template).hexdigest():
+            return True
+        stored = {(name, ctx): kid for name, ctx, kid in provenance["identities"]}
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+    visible = {
+        (k.name, k.context or ""): k.id
+        for k in session.exec(
+            select(StringKey).where(
+                StringKey.project_id == project.id,
+                StringKey.namespace == (namespace or ""),
+                StringKey.is_hidden.is_(False),
+            )
+        ).all()
+    }
+    return any(
+        stored.get((ent.name, ent.context or "")) != visible.get((ent.name, ent.context or ""))
+        or (ent.name, ent.context or "") not in visible
+        for ent in _scan(fmt, template)
+    )
 
 
 # --- export ----------------------------------------------------------------------------

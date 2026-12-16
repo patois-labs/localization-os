@@ -183,7 +183,7 @@ def _raises(fn) -> bool:
 # --------------------------------------------------------------------------- #
 def nonembedded_child_main() -> None:
     assert config.IS_EMBEDDED is False, "child must NOT be embedded"
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://127.0.0.1") as c:
         # Even with the switch ON and the full trust env set, a non-embedded boot must
         # ignore trust entirely: active() is False, configure is a no-op, tokenless 401.
         _set(embedded_trust_host_auth="1")
@@ -219,7 +219,7 @@ def embedded_main() -> None:
         "(refused over /api by the enumerating R3 suite); remote_admin_enabled also immutable"
     )
 
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://127.0.0.1") as c:
         # A real per-user key + user, to prove the TOKEN path is untouched by trust mode.
         real = security.create_user("real@x.com", "Real", Role.ADMIN, "real-password-1234")
         _row, real_key = apikeys.create_key(real.id, "real", scopes="api docs")
@@ -756,7 +756,7 @@ def _hardening_arms(c) -> None:
         AssertionError("source_permitted must not consult active() (B-2)")
     )
     try:
-        assert trust_auth.source_permitted(_StubRequest([])) is True, (
+        assert trust_auth.source_permitted(_StubRequest([("host", "127.0.0.1")])) is True, (
             "source_permitted must short-circuit True on an unconfigured secret WITHOUT "
             "consulting active()"
         )

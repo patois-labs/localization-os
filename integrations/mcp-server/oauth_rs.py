@@ -23,7 +23,9 @@ request body is buffered for a caller that proved nothing):
     token passthrough), and an /api token sent here is refused (it is not an MCP-audience
     token). Exchanges are cached by token digest for at most 5 minutes; failures for 60 s.
   * a per-user lsu_ key (Authorization: Bearer lsu_... or X-Loc-Token) passes through unchanged:
-    the documented static-key alternative for Claude Code / Codex keeps working.
+    the documented static-key alternative for Claude Code / Codex keeps working. It is checked
+    first (GET /api/account at the app, cached like an exchange), so a made-up lsu_ string
+    gets the same 401 as no token and never reaches the SDK or the admission budget.
 
 Documented in: docs/architecture/mcp-oauth.md
 """
@@ -205,7 +207,28 @@ class OAuthResourceGate:
         alias = (headers.get("x-loc-token") or "").strip()
         token = bearer or alias
         if token.startswith(STATIC_PREFIX):
-            # The static per-user key path, byte-identical to before (the app verifies it).
+            # The static per-user key path: the request goes on unchanged, but only for a key
+            # the app accepts (run 2: any lsu_-prefixed string used to skip the gate).
+            ok = await self._static_key_ok(token)
+            if ok == "unavailable":
+                return await PlainTextResponse(
+                    "The authorization server is unavailable; retry shortly.",
+                    503,
+                    headers={"Retry-After": "5"},
+                )(scope, receive, send)
+            if not ok:
+                return await self._deny(
+                    scope,
+                    receive,
+                    send,
+                    401,
+                    _challenge(
+                        self.cfg,
+                        error="invalid_token",
+                        desc="The access token is invalid, expired or not for this server.",
+                    ),
+                    "Invalid token.",
+                )
             return await self.app(scope, receive, send)
         bearer = token
         if not bearer:
@@ -311,6 +334,35 @@ class OAuthResourceGate:
             if sc in SCOPES:
                 need.add(sc)
         return need
+
+    async def _static_key_ok(self, token: str):
+        """True (the app accepts this lsu_ key) / False / "unavailable" (app unreachable)."""
+        if any(ord(c) < 0x21 or ord(c) > 0x7E for c in token) or len(token) > 512:
+            return False
+        key = "lsu:" + hashlib.sha256(token.encode("ascii")).hexdigest()
+        hit = self.cache.get(key)
+        if hit is not None:
+            return hit == "valid"
+        base = self.cfg.token_url[: -len("/oauth/token")]
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                follow_redirects=False,
+                transport=self.transport,
+            ) as client:
+                r = await client.get(
+                    base + "/api/account",
+                    headers={"X-Loc-Token": token, "Accept": "application/json"},
+                )
+        except httpx.HTTPError:
+            return "unavailable"
+        if r.status_code >= 500 or r.status_code == 429:
+            return "unavailable"
+        if r.status_code != 200:
+            self.cache.put(key, "invalid", _NEG_TTL)
+            return False
+        self.cache.put(key, "valid", _POS_TTL)
+        return True
 
     async def _exchange(self, token: str):
         """(api_token, granted scopes) / None (invalid) / "unavailable" (AS unreachable)."""

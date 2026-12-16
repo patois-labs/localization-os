@@ -30,6 +30,7 @@ from app.services.glossary_concepts_common import (
     _pick_target_term,
     _require_concept_editor,
     _sanitize,
+    _target_picker,
     _touch_draft,
     _usable_source_terms,
     _utcnow,
@@ -746,6 +747,7 @@ def create_entry_bindings(
                 for e in existing
                 if (e.target_locale or "") == (tl or "")
             }
+            pick = _target_picker(cterms, tl, source_locale=sl)  # #1380: O(terms) per pair
             for src in _usable_source_terms(cterms, sl):
                 src_exact = (src.locale or "") == (sl or "") or (src.locale or "") == ""
                 eff_sl = (src.locale or "") if src_exact else (sl or "")
@@ -753,7 +755,7 @@ def create_entry_bindings(
                     continue
                 if (eff_sl, src.term) in claimed:
                     continue
-                tgt = _pick_target_term(cterms, tl, exclude_id=src.id, source_locale=sl)
+                tgt = pick(src.id)
                 if tgt is None and not src.dnt:
                     continue
                 e = GlossaryEntry(

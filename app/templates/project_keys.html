@@ -242,7 +242,8 @@
   </details>
 {% endcall %}
 
-{# --- settings ------------------------------------------------------------- #}
+{# --- settings (manager and up, #1175) -------------------------------------- #}
+{% if can_manage_keys %}
 {% call m.card() %}
   <details class="rail-collapse">
     <summary><h2>Key settings</h2></summary>
@@ -261,6 +262,7 @@
       translation for review, so a source edit can never silently ship a stale string.</p>
   </details>
 {% endcall %}
+{% endif %}
 {% endif %}
 
 {% with assist_module = 'keys' %}{% include "_assist_panel.html" %}{% endwith %}
@@ -437,7 +439,7 @@
               <label>Context <input type="text" name="context" value="{{ row.context }}" /></label>
               <label>Tags <input type="text" name="tags" value="{{ row.tags|join(', ') }}" placeholder="comma,separated" /></label>
               <label>Char limit <input type="text" name="char_limit" value="{{ row.char_limit or '' }}" size="5" /></label>
-              <label class="checkbox"><input type="checkbox" name="is_hidden" value="1" {% if row.is_hidden %}checked{% endif %} /> hidden from translators</label>
+              {% if sees_hidden %}<label class="checkbox"><input type="checkbox" name="is_hidden" value="1" {% if row.is_hidden %}checked{% endif %} /> hidden from translators</label>{% endif %}
               <label class="checkbox"><input type="checkbox" name="is_archived" value="1" {% if row.is_archived %}checked{% endif %} /> archived (retired from the build)</label>
               <button type="submit" class="btn-small">Save</button>
             </form>

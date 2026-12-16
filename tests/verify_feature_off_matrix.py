@@ -245,6 +245,12 @@ def assert_matrix(client, urls, probes, baseline, covered, off):
     for slug in off:
         for method, url in sorted(covered.get(slug, ())):
             response = client.request(method, url, follow_redirects=False)
+            if url.startswith("/webhooks/"):
+                # security run 5 (#1514): a signed webhook checks the signature before its
+                # switch, so an unsigned call gets the live route's refusal (403, or 405 for
+                # a method it does not take), never a 404 that maps the switch.
+                assert response.status_code in (403, 405), (slug, method, url, response.status_code)
+                continue
             assert response.status_code == 404, (slug, method, url, response.status_code)
             if url.startswith("/api/") and method != "HEAD":
                 assert response.json() == {"ok": False, "error": F.REMOVED_REFUSAL}, (

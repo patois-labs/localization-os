@@ -481,10 +481,8 @@ def no_raw_pool_fanout():
         # tm_import_job.submit only wraps jobs.submit (ADR 0094), the cost-sink seam
         ("api_cli_projects_2.py", "jid = tm_import_job.submit("),
         ("projects_glossary.py", "jid = tm_import_job.submit("),
-        (
-            "notify.py",
-            "_POOL.submit(deliver_ids, row_ids)",
-        ),  # sends queued messages: no engine calls
+        # sends queued messages per organization (#1588 rotation): no engine calls
+        ("notify.py", "_POOL.submit(_deliver_queued, oid, rid)"),
     }
     root = Path(__file__).resolve().parent.parent / "app"
     bad = []

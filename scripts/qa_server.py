@@ -34,6 +34,21 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 
+def prepare_env(data_dir: str, host: str) -> None:
+    """Set the environment BEFORE importing app.config (it resolves these once, at
+    import time). A throwaway data dir + blanked keys = zero risk to real data."""
+    os.environ["LOC_TMS_DATA_DIR"] = data_dir
+    os.environ["LOC_TMS_TEST_MODE"] = "1"  # #291: explicit test mode (loopback only)
+    for key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "LOCAL_BASE_URL"):
+        os.environ[key] = ""
+    # #925: test mode turns the loopback Host pin off, so pin Host here: a DNS-rebinding
+    # page (Host: rebind.attacker) must not reach this auth-off server's web UI.
+    bound = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    os.environ["LOC_TMS_SECURITY_ALLOWED_HOSTS"] = ",".join(
+        dict.fromkeys(["localhost", "127.0.0.1", "[::1]", bound])
+    )
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(
@@ -49,12 +64,25 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     data_dir = args.data_dir or tempfile.mkdtemp(prefix="loctms_qa_")
-    # Set the environment BEFORE importing app.config (it resolves these once, at
-    # import time). A throwaway data dir + blanked keys = zero risk to real data.
-    os.environ["LOC_TMS_DATA_DIR"] = data_dir
-    os.environ["LOC_TMS_TEST_MODE"] = "1"  # #291: explicit test mode (loopback only)
-    for key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "LOCAL_BASE_URL"):
-        os.environ[key] = ""
+    prepare_env(data_dir, args.host)
+    # The app reads its bind from HOST/PORT: without them it believed it was on 127.0.0.1
+    # whatever --host said, so the #291 loopback guard never fired and sign-in stayed off
+    # for the network (security run 2). A test-mode server is loopback only.
+    os.environ["HOST"] = args.host
+    os.environ["PORT"] = str(args.port)
+    os.environ.pop("LOC_TMS_SERVER", None)  # never the remote-serving opt-in
+    try:
+        from app import config  # raises on a non-loopback HOST in test mode (#291)
+
+        loopback = config.loopback_bind()
+    except RuntimeError:
+        loopback = False
+    if not loopback:
+        sys.stderr.write(
+            f"[qa_server] refusing --host {args.host}: the QA server runs in test mode with "
+            "sign-in off and serves loopback only (127.0.0.1, ::1 or localhost).\n"
+        )
+        return 2
 
     import uvicorn
 

@@ -94,6 +94,7 @@ from app.filters.md_emphasis import (
     fold_line_breaks,
     restore_cell_escapes,
 )
+from app.filters.md_safety import check_build, html_block_lines, inert_added
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
 # leading markup that should stay verbatim (one or more, e.g. "> - ")
@@ -637,10 +638,13 @@ def list_content_col(line: str, col: int, p: int) -> int | None:
     return col + marker + (gap if 1 <= gap <= 4 else 1)
 
 
-def _iter_md(lines, start: int = 0, walk: int = MD_WALK_VERSION):
+def _iter_md(lines, start: int = 0, walk: int = MD_WALK_VERSION, fenced: set | None = None):
     """Yield (line_index, start, end, text, prefix, title_delim) for each unit from
     `start` on: a line core (`title_delim` "") or, walk 3, a link reference definition's
-    title (`text` decoded, `start:end` the span inside the delimiter `title_delim`)."""
+    title (`text` decoded, `start:end` the span inside the delimiter `title_delim`).
+    #1364 ``fenced``: the index of every line read as a code fence or fenced code is added
+    to it, so the export guard's HTML block walk sees the same fences."""
+    fenced = set() if fenced is None else fenced
     if walk < 3:
         in_fence = False
         for i, line in enumerate(lines):
@@ -648,7 +652,10 @@ def _iter_md(lines, start: int = 0, walk: int = MD_WALK_VERSION):
                 continue
             if _FENCE.match(line):
                 in_fence = not in_fence
+                fenced.add(i)
                 continue
+            if in_fence:
+                fenced.add(i)
             if in_fence or not line.strip() or _is_skip_line(line):
                 continue
             prefix = _PREFIX.match(line).group(1)
@@ -672,6 +679,7 @@ def _iter_md(lines, start: int = 0, walk: int = MD_WALK_VERSION):
             if line.strip() and col < fbase:
                 fence = None  # the list item ended: this line is read below
             else:
+                fenced.add(i - 1)
                 m = _FENCE_CLOSE.match(line, p)
                 if m and m.group(1)[0] == fch and len(m.group(1)) >= flen and col - fbase < 4:
                     fence = None
@@ -695,6 +703,7 @@ def _iter_md(lines, start: int = 0, walk: int = MD_WALK_VERSION):
         elif opens:
             g = opens.group(1) or opens.group(2)
             fence, para = (g[0], len(g), base), False
+            fenced.add(i - 1)
             continue
         if _is_skip_line(line):
             para = False
@@ -741,7 +750,9 @@ class MarkdownFilter(Filter):
         n_images = 0
         missing: list[dict] = []
         spans = []
-        images: list[tuple] = []  # (line index, alt, target) outside code fences
+        # (line index, target) of empty-alt images outside code fences; #865: at most
+        # a11y.MAX_MISSING_ALT kept, every image counted
+        images: list[tuple] = []
         fm_keys = front_matter_keys()
         fm = front_matter_for(lines, MD_WALK_VERSION, fm_keys)
         start = fm.end if fm else 0
@@ -753,7 +764,10 @@ class MarkdownFilter(Filter):
                 in_fence = not in_fence
                 continue
             if not in_fence:
-                images.extend((li, m.group(1), m.group(2)) for m in _IMAGE.finditer(line))
+                for m in _IMAGE.finditer(line):
+                    n_images += 1
+                    if not m.group(1).strip() and len(images) < a11y.MAX_MISSING_ALT:
+                        images.append((li, m.group(2)))
         for f in fm.fields if fm else ():
             idx = len(units)
             units.append(TextUnit(p_index=idx, text=f.text))
@@ -765,11 +779,10 @@ class MarkdownFilter(Filter):
             units.append(TextUnit(p_index=idx, text=core, style=style))
             check_segment_cap(idx + 1)  # #571: stop before building the rest
             spans.append((li, li, idx))
-        for li, alt, target in images:
-            n_images += 1
-            if not alt.strip():
-                where = target.strip().split(" ")[0].rsplit("/", 1)[-1]
-                missing.append(a11y.missing_alt("empty", a11y.anchor_for(li, spans), where))
+        anchor = a11y.AnchorIndex(spans)  # #860
+        for li, target in images:
+            where = target.strip().split(" ")[0].rsplit("/", 1)[-1]
+            missing.append(a11y.missing_alt("empty", anchor(li), where))
         skeleton = {
             "format": "md",
             "md_walk": MD_WALK_VERSION,  # #731
@@ -815,7 +828,10 @@ class MarkdownFilter(Filter):
                     bare = lines[f.line]
                     out[f.line] = bare[: f.start] + val + bare[f.end :] + out[f.line][len(bare) :]
         off = len(fields)
-        units = _iter_md(lines, fm.end if fm else 0, md_walk)
+        fenced: set = set()
+        units = list(_iter_md(lines, fm.end if fm else 0, md_walk, fenced))
+        # #1204: lines inside an HTML block; #1364: with the fences the units were read with
+        raw = html_block_lines(lines, fenced)
         for k, (li, cs, ce, core, prefix, delim) in enumerate(units):
             new = paragraph_texts.get(str(k + off))
             if new is not None and delim:  # #735: a link title, inside its delimiters
@@ -835,6 +851,11 @@ class MarkdownFilter(Filter):
                     # translated `1. ` / `# ` (`## 1. x` reads back as `x`); escaped, it prints
                     # the same
                     new = escape_block_start(core, new)
+                    # #930: no raw HTML or script link added
+                    new = inert_added(core, new, raw=raw[li])
                 out[li] = prefix + new + tail + out[li][len(bare) :]
-        body = encode_text_lossless("".join(out))
+        built = "".join(out)
+        if built != text:
+            check_build(text, built)  # #1261: a tag that continues on a translated line
+        body = encode_text_lossless(built)
         return _UTF8_BOM + body if bytes(original).startswith(_UTF8_BOM) else body

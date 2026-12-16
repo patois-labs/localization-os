@@ -42,6 +42,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from app.filters.base import check_json_depth
+
 _TOKEN_RE = re.compile(r"⟦(/?)([gx])(\d+)⟧")
 
 # Inline nodes that wrap translatable text (their children are text / more inlines).
@@ -203,6 +205,7 @@ def extract(doc) -> list:
     """One RtUnit per translatable inline container, in document order."""
     out: list = []
     if is_document(doc):
+        check_json_depth(doc, "Rich Text value")
         _walk(doc, (), out)
     return out
 

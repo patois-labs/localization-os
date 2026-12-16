@@ -126,6 +126,14 @@ def assert_quotable(leg: VendorDispatch) -> None:
     )
 
 
+def _vendor_cut_off(session: Session, leg: VendorDispatch) -> bool:
+    """#1314: the customer link is the dispatch authorization (#1152). A vendor unlinked
+    from the leg's customer, or archived, takes no quote action and gets no notice."""
+    from app.services import vendors
+
+    return vendors.vendor_for_customer(session, leg.vendor_id, leg.customer_id) is None
+
+
 # --- quote intake (manual + wire share this) ---------------------------------
 def record_quote(
     session: Session,
@@ -145,16 +153,43 @@ def record_quote(
     if org_id is not None and getattr(leg, "org_id", None) != org_id:
         raise QuoteStateError(f"no such dispatch: {leg.id}")  # non-enumerable, like returns
     assert_quotable(leg)
+    if _vendor_cut_off(session, leg):
+        raise QuoteStateError(
+            f"dispatch {leg.id}: the vendor is no longer linked to this customer or was "
+            "archived; the quote was not recorded."
+        )
     amount = _finite_amount(quoted_cost_usd)
     if amount is None:
         raise QuoteContractError("a quote must carry a numeric `quoted_cost_usd`.")
-    leg.quoted_cost_usd = amount
-    leg.quote_currency = _clean_currency(currency) or leg.quote_currency or "USD"
-    leg.quoted_at = datetime.utcnow()
+    values = {
+        "quoted_cost_usd": amount,
+        "quote_currency": _clean_currency(currency) or leg.quote_currency or "USD",
+        "quoted_at": datetime.utcnow(),
+    }
     if note:
-        leg.quote_note = str(note)[:2000]
-    session.add(leg)
+        values["quote_note"] = str(note)[:2000]
+    # #1151: compare-and-set on the leg still awaiting approval. A quote read before an
+    # approval and committed after it must not rewrite the approved figure.
+    from sqlalchemy import update as _sa_update
+
+    res = session.execute(
+        _sa_update(VendorDispatch)
+        .where(
+            VendorDispatch.id == leg.id,
+            VendorDispatch.status == VendorDispatchStatus.QUOTED,
+            VendorDispatch.quote_approved_at.is_(None),
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        session.rollback()
+        raise QuoteStateError(
+            f"dispatch {leg.id} is no longer awaiting a quote (it may have been approved, "
+            "declined or cancelled); the quote was not recorded."
+        )
     session.commit()
+    session.refresh(leg)
     from app.services import audit
 
     audit.log(
@@ -217,6 +252,41 @@ def apply_quote_message(session: Session, leg: VendorDispatch, raw) -> dict:
 
 
 # --- approval (a spend decision) ---------------------------------------------
+def _check_shown_quote(session: Session, leg: VendorDispatch, expected, expected_cur) -> None:
+    """Raise QuoteStateError unless the leg still carries the quote the operator was shown
+    (`expected` in `expected_cur`), then compare-and-set on it, so a re-quote that lands
+    between this read and the commit cannot be approved either. Runs before any change to
+    the leg's quote fields."""
+    shown = leg.quoted_cost_usd
+    shown_cur = leg.quote_currency or "USD"
+    if shown is None or abs(float(shown) - expected) > 0.005 or shown_cur != expected_cur:
+        raise QuoteStateError(
+            f"dispatch {leg.id}: the quote changed since it was shown (shown "
+            f"{expected:.2f} {expected_cur}, now {shown} {shown_cur}); review the new "
+            "quote and approve again."
+        )
+    from sqlalchemy import update as _sa_update
+
+    res = session.execute(
+        _sa_update(VendorDispatch)
+        .where(
+            VendorDispatch.id == leg.id,
+            VendorDispatch.status == VendorDispatchStatus.QUOTED,
+            VendorDispatch.quoted_cost_usd == shown,
+            VendorDispatch.quote_currency.is_(None)
+            if leg.quote_currency is None
+            else VendorDispatch.quote_currency == leg.quote_currency,
+        )
+        .values(quoted_cost_usd=shown)
+    )
+    if res.rowcount != 1:
+        session.rollback()
+        raise QuoteStateError(
+            f"dispatch {leg.id}: the quote changed while it was being approved; review "
+            "the new quote and approve again."
+        )
+
+
 def approve_quote(
     session: Session,
     leg: VendorDispatch,
@@ -227,6 +297,8 @@ def approve_quote(
     org_id=None,
     actor: str = "system",
     transport=None,
+    expected_quoted_cost_usd=None,
+    expected_quote_currency=None,
 ) -> dict:
     """Approve a QUOTED leg's quote (a SPEND decision): record the approved amount (if one is
     passed and none was recorded, or to override), stamp `quote_approved_at`, flip QUOTED ->
@@ -235,9 +307,23 @@ def approve_quote(
 
     A quote figure must exist (recorded earlier, or supplied here) -- approving a $0/unknown
     quote is refused, since approval is a spend authorization. Raises QuoteStateError /
-    QuoteContractError. Returns a summary dict."""
+    QuoteContractError. Returns a summary dict.
+
+    `expected_quoted_cost_usd` (security, #981) is the recorded quote
+    the operator was SHOWN. When it is given and no override amount is passed, the approval
+    goes through only if the leg still carries that quote: a vendor re-quote between view and
+    approve is refused (QuoteStateError), never approved at the new figure.
+
+    #1149/#1150: without an override amount the pin is REQUIRED (QuoteContractError when it is
+    missing), so no surface approves a quote nobody was shown, and it binds the currency too:
+    `expected_quote_currency` (default USD) must match the recorded quote's currency."""
     if org_id is not None and getattr(leg, "org_id", None) != org_id:
         raise QuoteStateError(f"no such dispatch: {leg.id}")
+    pin = _finite_amount(expected_quoted_cost_usd)
+    expected = pin if quoted_cost_usd is None else None
+    expected_cur = _clean_currency(expected_quote_currency) or "USD"
+    if pin is not None:
+        session.refresh(leg)
     assert_quotable(leg)
     # Finding #4: mirror decline_quote's run-terminal guard. If the run is gone or terminal
     # (cancelled / finished), approval must NOT re-open the leg DISPATCHED, restart the clock,
@@ -257,13 +343,29 @@ def approve_quote(
             f"dispatch {leg.id}: its run is no longer active; the quote cannot be approved "
             "(the leg was closed)."
         )
+    if _vendor_cut_off(session, leg):
+        # #1314: never authorize spend on (or notify) a vendor cut off from this customer;
+        # its return would be refused anyway (#1152). Close the leg like a terminal run.
+        leg.status = VendorDispatchStatus.CANCELLED
+        leg.escalated_at = datetime.utcnow()
+        vendor_dispatch._clear_or_keep_frozen(leg, VendorDispatchStatus.CANCELLED)
+        session.add(leg)
+        session.commit()
+        raise QuoteStateError(
+            f"dispatch {leg.id}: the vendor is no longer linked to this customer or was "
+            "archived; the quote cannot be approved (the leg was closed)."
+        )
     if quoted_cost_usd is not None:
+        if pin is not None:
+            # #1313: an override still pins the quote the operator was shown, so a vendor
+            # re-quote between view and approve is refused here too.
+            _check_shown_quote(session, leg, pin, expected_cur)
         amount = _finite_amount(quoted_cost_usd)
         leg.quoted_cost_usd = amount
         leg.quoted_at = leg.quoted_at or datetime.utcnow()
-        cur = _clean_currency(currency)
-        if cur:
-            leg.quote_currency = cur
+        # #1313: the approved figure is the operator's, in the operator's currency (USD
+        # unless one is given), never the vendor's recorded currency.
+        leg.quote_currency = _clean_currency(currency) or "USD"
     # Finding #10: a quote figure must exist AND be positive -- approval is a SPEND
     # authorization, so a $0/unknown quote is refused (aligning the guard with the docstring).
     if leg.quoted_cost_usd is None or leg.quoted_cost_usd <= 0:
@@ -271,6 +373,13 @@ def approve_quote(
             f"dispatch {leg.id} has no positive quote to approve; record the vendor's quote "
             "(> 0) first, or pass the amount to approve in one step."
         )
+    if quoted_cost_usd is None and expected is None:
+        raise QuoteContractError(
+            f"dispatch {leg.id}: pass the quote you reviewed (expected_quoted_cost_usd, CLI "
+            "--expect) or the amount to approve; a quote nobody was shown is never approved."
+        )
+    if expected is not None:
+        _check_shown_quote(session, leg, expected, expected_cur)
     if note:
         leg.quote_note = str(note)[:2000]
     now = datetime.utcnow()
@@ -381,6 +490,8 @@ def notify_quote_decision(
     vendor = session.get(Vendor, leg.vendor_id) if leg.vendor_id else None
     if vendor is None or not (vendor.endpoint_url or "").strip():
         return False
+    if _vendor_cut_off(session, leg):
+        return False  # #1314: no signed notice (claim token, amount) to a cut-off vendor
     if vendor_dispatch.vendor_protocol(vendor) != vendor_dispatch.NATIVE_PROTOCOL:
         # F7 (ACCEPTED RESIDUAL): this keys off the vendor's LIVE protocol rather than the
         # leg's F2 snapshot, on purpose. The quote-decision notice is a best-effort COURTESY

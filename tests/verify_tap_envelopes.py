@@ -409,6 +409,7 @@ def test_r1_batch_leg_rowid_reuse_no_adopt():
         s.commit()
         s.refresh(b)
         m = WorkflowRun(
+            id=run1,  # SQLite no longer reuses ids (run-5 AUTOINCREMENT): take it explicitly
             workflow_id=wf_id,
             document_id=doc_id,
             target_locale="es-ES",

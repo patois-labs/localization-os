@@ -47,6 +47,7 @@ from app.filters.base import (
     TextUnit,
     UnsupportedEncodingError,
     _looks_binary,
+    check_key_path,
     check_line_budget,
     check_segment_cap,
     check_unit_texts,
@@ -55,6 +56,10 @@ from app.filters.base import (
 
 _BOM = b"\xef\xbb\xbf"
 _MAX_DEPTH = 64  # nested arrays / inline tables
+# #1417: every string record holds its whole key path (dotted key parts and array
+# indices), so the path is bounded where it is built: a 900-part key over 50k strings
+# held about 600x the upload. Real TOML uses a handful of parts.
+_MAX_PATH_PARTS = 64
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _SCALAR = re.compile(r"[^,\]\}#\r\n]*")
 _TOKEN_RE = re.compile(r"⟦(/?)([a-z]?)(\d+)⟧")
@@ -230,8 +235,10 @@ class _Scan:
             return self._ml(start, "'", False)
         if t[start] == "'":
             end = t.find("'", start + 1)
-            nl = t.find("\n", start + 1)
-            if end < 0 or (0 <= nl < end):
+            # #1262: a newline matters only before the closing quote; searching on to the
+            # line's end scanned a long same-line comment once per literal string
+            nl = t.find("\n", start + 1, end) if end >= 0 else -1
+            if end < 0 or nl >= 0:
                 self._err("unterminated literal string")
             self.i = end + 1
             return "literal", t[start + 1 : end], start, end + 1, ""
@@ -312,7 +319,7 @@ class _Scan:
 
     # -- values
     def _value(self, path: list, depth: int):
-        if depth > _MAX_DEPTH:
+        if depth > _MAX_DEPTH or len(path) > _MAX_PATH_PARTS:
             raise InputLimitError("This TOML file is nested too deeply.")
         c = self.t[self.i : self.i + 1]
         if c in ('"', "'"):
@@ -471,6 +478,7 @@ class _Doc:
         except RecursionError as exc:
             raise InputLimitError("This TOML file is nested too deeply.") from exc
         self.units: list[dict] = []
+        messages: dict[int, bool] = {}
         for s in self.strings:
             parent, val = _lookup(self.data, s["path"])
             if val != s["value"]:
@@ -479,6 +487,9 @@ class _Doc:
                     f"(value at {_key_text(s['path'])}); check it with a TOML validator."
                 )
             s["parent"] = parent
+            if id(parent) not in messages:
+                messages[id(parent)] = _is_message(parent)
+            s["message"] = messages[id(parent)]
             self._classify(s)
             if s["unit"]:
                 self.units.append(s)
@@ -490,7 +501,7 @@ class _Doc:
     def _classify(s: dict) -> None:
         path, parent = s["path"], s["parent"]
         key = path[-1] if path else ""
-        is_message = isinstance(key, str) and _is_message(parent)
+        is_message = isinstance(key, str) and s["message"]
         lkey = key.lower() if isinstance(key, str) else ""
         style = "toml"
         delims = ("{{", "}}")
@@ -632,6 +643,7 @@ class TomlFilter(Filter):
         out = []
         for s in doc.strings:
             path, parent = s["path"], s["parent"]
+            check_key_path(path)  # #887: no huge parent copied per value
             rec = {
                 "key": _key_text(path),
                 "value": s["value"],

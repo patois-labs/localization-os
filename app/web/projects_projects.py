@@ -278,6 +278,7 @@ def customer_detail(customer_id: int, request: Request, session: Session = Depen
             # Customer configuration (preferences, defaults, context cards, language
             # pairs): admin, manager or linguist, the same predicate as those POSTs.
             "can_edit": (not security.auth_required()) or security.can_configure_customer(me),
+            "rename_blocked": bool(customer_service.bound_rename_block(me)),  # #1279
             # Content-type CRUD stays can_tune_ai (app/web/content_types.py): a manager
             # must not see Add/Delete buttons whose POST would 403.
             "can_edit_content_types": (not security.auth_required()) or security.can_tune_ai(me),
@@ -782,6 +783,9 @@ def customer_rename(
         return _error_page(
             request, 403, "Renaming a customer is limited to admins, managers and linguists."
         )
+    refused = customer_service.bound_rename_block(me)  # #1279
+    if refused:
+        return _error_page(request, 403, refused)
     from urllib.parse import quote
 
     try:
@@ -795,7 +799,8 @@ def customer_rename(
         )
     except content.DuplicateNameError as exc:
         # #617: same refusal as create (a rename may not take another customer's name).
-        return _error_page(request, 409, str(exc))
+        # #1113: a customer-bound caller learns no other customer's id.
+        return _error_page(request, 409, customer_service.rename_refusal_for(me, exc)[0])
     except ValueError as exc:
         return RedirectResponse(f"/customers/{customer_id}?err=" + quote(str(exc)), status_code=303)
     return RedirectResponse(f"/customers/{customer_id}?saved=1", status_code=303)

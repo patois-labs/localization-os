@@ -26,12 +26,16 @@ from tests._cli_runner import run_cli
 init_db()
 
 
-_U = {"cur": 0o022}  # a simulated process umask: Windows keeps only the write bit
+_U = {"cur": 0o022}  # the umask last set (Windows keeps only the write bit of the real one)
+_REAL_UMASK = os.umask
 
 
 def _spy_umask(mask):
+    # Record the mask and really apply it: since #1252 (security run 4) the backup checks the
+    # new file is private on POSIX before it moves it into place.
     prev = _U["cur"]
     _U["cur"] = mask
+    _REAL_UMASK(mask)
     return prev
 
 
@@ -43,69 +47,72 @@ def _tmp_dst():
     return d, os.path.join(d, "plain.db")
 
 
+def _is_backup_tmp(path, dst) -> bool:
+    """#1252: the copy is written to <dir of dst>/.loc-backup-*/backup.db, then moved onto dst."""
+    path = str(path)
+    parent = os.path.dirname(path)
+    return os.path.dirname(parent) == os.path.dirname(dst) and os.path.basename(parent).startswith(
+        ".loc-backup-"
+    )
+
+
 def test_sqlite_backup_private():
     import sqlite3
 
     _d, dst = _tmp_dst()
-    chmods = []
-    real_chmod = os.chmod
     umasks = []
+    direct = []
     real_connect = sqlite3.connect
 
     def spy_connect(path, *a, **kw):
         if str(path) == dst:
+            direct.append(path)
+        if _is_backup_tmp(path, dst):
             umasks.append(_U["cur"])
         return real_connect(path, *a, **kw)
 
-    def spy_chmod(path, mode, *a, **kw):
-        chmods.append((str(path), mode))
-        return real_chmod(path, mode, *a, **kw)
-
     sqlite3.connect = spy_connect
-    os.chmod = spy_chmod
     try:
         code, out, err = run_cli(["db", "backup", dst])
     finally:
         sqlite3.connect = real_connect
-        os.chmod = real_chmod
     assert code == 0, (code, out, err)
     assert umasks == [0o077], f"backup file created under umask {umasks}"
-    assert (dst, 0o600) in chmods, chmods
+    assert not direct, "the backup must be written to a new file, never straight into dst"
+    assert os.path.isfile(dst), dst
     if os.name == "posix":
         assert os.stat(dst).st_mode & 0o077 == 0, oct(os.stat(dst).st_mode)
     print("  sqlite plain backup: private umask + 0600 OK")
 
 
 def test_force_overwrite_narrows_existing_file_before_writing():
+    """#1252 (security run 4): --force never writes into the existing destination inode (it
+    may be another account's file or a symlink); a new private file replaces it."""
     import sqlite3
 
     _d, dst = _tmp_dst()
     open(dst, "wb").close()  # an empty file is a valid (empty) SQLite database
-    events = []
-    real_chmod = os.chmod
+    old_ino = os.stat(dst).st_ino
+    direct = []
     real_connect = sqlite3.connect
 
     def spy_connect(path, *a, **kw):
         if str(path) == dst:
-            events.append("write")
+            direct.append(path)
         return real_connect(path, *a, **kw)
 
-    def spy_chmod(path, mode, *a, **kw):
-        if str(path) == dst:
-            events.append(("chmod", mode))
-        return real_chmod(path, mode, *a, **kw)
-
     sqlite3.connect = spy_connect
-    os.chmod = spy_chmod
     try:
         code, out, err = run_cli(["db", "backup", dst, "--force"])
     finally:
         sqlite3.connect = real_connect
-        os.chmod = real_chmod
     assert code == 0, (code, out, err)
-    # a kept file has its OLD (possibly 0644) mode: it is narrowed before the data lands
-    assert events[0] == ("chmod", 0o600) and "write" in events, events
-    print("  --force: existing file narrowed to 0600 before the new data is written OK")
+    assert not direct, "--force wrote into the existing destination file"
+    assert os.path.getsize(dst) > 0, "the backup did not replace the destination"
+    if os.name == "posix":
+        assert os.stat(dst).st_ino != old_ino, "--force reused the existing inode"
+        assert os.stat(dst).st_mode & 0o077 == 0, oct(os.stat(dst).st_mode)
+    print("  --force: the existing file is replaced by a new private file, never written OK")
 
 
 def test_postgres_backup_private():

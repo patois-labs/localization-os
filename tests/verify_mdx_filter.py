@@ -186,13 +186,13 @@ def test_gate_790_structure():
         assert len(F.parse(out).units) == n, (bad, out)
     # an opener is a whole backtick run: ``<z` has none (pre-fix `<z` read as a span, <z live)
     out = F.build(src, {"1": "w ``<z` w"})
-    assert b"``\\<z`" in out and len(F.parse(out).units) == n, out
+    assert b"\\`\\`\\<z\\`" in out and len(F.parse(out).units) == n, out  # #1524
     out = F.build(src, {"1": "a `{b}` c ``{d}`` \\``{e}`"})  # real code spans stay as they are
     assert b"`{b}` c ``{d}`` \\``{e}`" in out, out
     # a table row splits cells first: no code span crosses a `|`
     tab = b"| A | B |\n|---|---|\n| c | d |\n"
     out = F.build(tab, {"0": "| w`{ | w` |"})
-    assert out.startswith(b"| w`\\{ | w` |\n"), out
+    assert out.startswith(b"| w\\`\\{ | w\\` |\n"), out  # #1524: unmatched cell ticks too
     assert len(F.parse(out).units) == 2, out
     for bad in ("``` w", "~~~js", "  ``` code"):
         out = F.build(src, {"1": bad})

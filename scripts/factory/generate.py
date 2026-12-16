@@ -263,6 +263,9 @@ def cmd_new(sp, root: Path, dry_run: bool) -> int:
         f"app/services/connectors/{sp.module_name}.py and tests/verify_{sp.kind}.py "
         f"(see docs/connectors/BUILD-TODO-{sp.kind}.md)."
     )
+    # tool registry: the new route went into connector_translate's @locos_tool in server.py;
+    # registry.py's TOOLS block and app/tools/manifest.json are generated from it.
+    print("[factory] then run: python -m app.tools.build_manifest (regenerates the MCP tool files)")
     return 0
 
 

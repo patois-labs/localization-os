@@ -1,5 +1,7 @@
 ---
 paths:
+  - "app/tools/**"
+  - "scripts/factory/**"
   - "integrations/mcp-server/**"
   - "app/cli/cmd_mcp.py"
   - "tests/verify_mcp*"
@@ -21,3 +23,5 @@ Why: ADR 0028 (mcp 2.2.0 port).
 - Every feature ships on API + MCP + help + `llms.txt` (ADR 0011).
 - A new MCP tool changes the pinned tool count in `verify_release_manifest` and `verify_feature_flag_admin`: update both in the same change.
 - `tools/list` is filtered in `_LocMCPServer.list_tools` / `call_tool` only: toolsets (`LOC_STUDIO_MCP_TOOLSETS`, `X-Loc-Toolsets`, `?toolsets=`; registry `toolsets()`) and the key's scopes from `GET /api/account` `scopes` (cached 60 s per key; `LOC_STUDIO_MCP_SCOPE_FILTER=off` lists all). A new tool joins its family toolset automatically; a new connector or admin tool must be added to `_CONNECTOR_TOOLS` / `_ADMIN_TOOLS`, and a new toolset name to `app/cli/cmd_mcp.py` `TOOLSET_NAMES` (`verify_mcp_tool_filter` pins both).
+- Tools are declared once (ADR 0113): `@locos_tool(...)` on the handler in server.py or an `app/tools/<name>.tool.json`; then run `python -m app.tools.build_manifest`. Never hand-edit registry.py's GENERATED TOOLS block or `app/tools/manifest.json` (verify_tool_manifest fails, server.py refuses to start). tools/list order is append-only; a changed tool needs a reviewed re-capture of `tests/mcp_tools_list_golden.json` and `tests/mcp_registry_tools_golden.json` (`tests/capture_mcp_tools_list.py`).
+- A model-supplied value spliced into a URL path goes through `_seg()` (it refuses bare `..`, `.` and empty: `quote()` leaves dots and httpx removes dot segments), so a request always reaches the route the tool was reviewed for.

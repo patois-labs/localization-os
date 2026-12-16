@@ -71,6 +71,9 @@ def main():
     assert audit.verify_chain() == (True, 1, None)
     with Session(engine) as s:
         s.exec(delete(AuditLog))
+        # a fresh pre-keying install starts its ids at 1 (SQLite AUTOINCREMENT keeps the
+        # high-water mark of the rows just deleted, so reset it to model a new DB)
+        s.connection().exec_driver_sql("DELETE FROM sqlite_sequence WHERE name = 'auditlog'")
         s.commit()
     # Pre-keying installations must remain readable until their first anchored write.
     with Session(engine) as s:
@@ -80,6 +83,7 @@ def main():
     assert audit.verify_chain() == (True, 0, None)
     with Session(engine) as s:
         s.exec(delete(AuditLog))
+        s.connection().exec_driver_sql("DELETE FROM sqlite_sequence WHERE name = 'auditlog'")
         s.commit()
     for i in range(20):
         audit.log(action="user.role", target=str(i))

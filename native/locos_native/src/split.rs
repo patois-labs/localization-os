@@ -344,9 +344,29 @@ fn protected_spans(text: &[u32]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// segment._protected_cover: the union of the open intervals as sorted, disjoint runs, so each
+/// cut is one binary search instead of a scan of every span. Runs that only touch stay apart.
+fn protected_cover(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut cover: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        match cover.last_mut() {
+            Some(last) if s < last.1 => {
+                if e > last.1 {
+                    last.1 = e;
+                }
+            }
+            _ => cover.push((s, e)),
+        }
+    }
+    cover
+}
+
+/// segment._in_protected_span over a `protected_cover`.
 #[inline]
-fn in_protected(idx: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|&(s, e)| s < idx && idx < e)
+fn in_protected(idx: usize, cover: &[(usize, usize)]) -> bool {
+    let k = cover.partition_point(|&(s, _)| s < idx);
+    k > 0 && idx < cover[k - 1].1
 }
 
 /// The pieces as (start, end) code-point ranges of `text` (already stripped by the caller's
@@ -357,7 +377,7 @@ pub fn split(text: &[u32], locale: &[u32], version: u8) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let t = &text[a..b];
-    let spans = protected_spans(t);
+    let spans = protected_cover(protected_spans(t));
     let lang = Lang::of(locale);
     let mut cuts: Vec<usize> = vec![0, t.len()];
     let n = t.len();

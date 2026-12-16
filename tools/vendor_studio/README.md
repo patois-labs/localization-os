@@ -130,7 +130,10 @@ Studio API key at `/login`, which Vendor Studio verifies by calling
 `{VSTUDIO_LOCSTUDIO_URL}/api/account` over the wire (rate-limited per IP; the key is
 never logged). The session role is bound to the key owner's real role there: admin and
 manager become PM, reviewer and linguist become Reviewer, translator becomes Translator;
-anything else (viewer, unknown, an unreadable answer) is refused. `/persona` can only
+anything else (viewer, unknown, an unreadable answer) is refused. So is an account that
+does not see every project of its org (`sees_all_projects` false: customer-bound, or
+project-scoped under `project_scoping`), because Vendor Studio has no customer or project
+ring of its own (#919). `/persona` can only
 switch a PM session between personas; every other session is pinned to its own role.
 PM-only routes (assign, cost, quote, cancel, deliver, complete, QA settings, wire log,
 autopilot) return 403 to other roles, and approve/reject need the Reviewer persona.

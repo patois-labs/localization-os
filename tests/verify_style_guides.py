@@ -183,10 +183,12 @@ def test_render():
     assert "&lt;/style_guide&gt;" in ho, "hostile tag must be entity-encoded"
     assert "PWNED" in ho, "body still reaches as inert data"
 
-    # own budget cap ~2000 with head-first truncation marker
-    big = sg.render_style_guide(_G("x" * 5000))
-    assert "truncated at %d" % sg.BODY_CAP in big, "truncation marker present"  # noqa: UP031
-    assert len(big) < sg.BODY_CAP + 120, ("body capped near BODY_CAP", len(big))
+    # own budget cap (style_guide_body_cap, default BODY_CAP) with head-first truncation marker
+    cap = sg.body_cap()
+    assert cap == sg.BODY_CAP == 16000, ("#843 default budget", cap)
+    big = sg.render_style_guide(_G("x" * (cap + 3000)))
+    assert "truncated at %d" % cap in big, "truncation marker present"  # noqa: UP031
+    assert len(big) < cap + 120, ("body capped near the budget", len(big))
     assert big.startswith("<style_guide"), big[:20]
     print(
         "  render: fenced block, multi-line preserved, fence-break neutralized, "
@@ -364,13 +366,14 @@ def _canned():
 
 class _CaptureRC:
     def __init__(self, module):
-        self.module, self.prompts, self._orig = module, [], None
+        self.module, self.prompts, self.kws, self._orig = module, [], [], None
 
     def __enter__(self):
         self._orig = self.module.run_completion
 
         def fake(spec, prompt, system=None, task=None, payload=None, **kw):
             self.prompts.append(prompt)
+            self.kws.append(kw)
             return _canned()
 
         set_pieces(self.module.__name__, "run_completion", fake)
@@ -413,19 +416,33 @@ def _mk_doc(project_id, sources=("Hello world.",), mode=TransMode.SEGMENTED):
         return doc.id
 
 
-def _mk_wf(prompt_text="", redact=False):
+def _mk_wf(prompt_text="", redact=False, providers=("claude",)):
     with Session(engine) as s:
         wf = Workflow(name="sgwf-%d" % _seq(), scope="global")  # noqa: UP031
         s.add(wf)
         s.commit()
         s.refresh(wf)
+        for i, prov in enumerate(providers[1:], start=1):
+            s.add(
+                WorkflowStep(
+                    workflow_id=wf.id,
+                    order_index=i,
+                    name=f"Step{i}",
+                    step_type=StepType.LLM_AGENT,
+                    provider=prov,
+                    prompt_text="Review this translation: {text}",
+                    chunk_policy="none",
+                    retry_max=1,
+                    backoff_base=0.0,
+                )
+            )
         s.add(
             WorkflowStep(
                 workflow_id=wf.id,
                 order_index=0,
                 name="Step0",
                 step_type=StepType.LLM_AGENT,
-                provider="claude",
+                provider=providers[0],
                 prompt_text=prompt_text,
                 chunk_policy="none",
                 retry_max=1,
@@ -497,6 +514,230 @@ def test_injection_end_to_end():
     print(
         "  injection: an APPROVED guide's body REACHES the workflow prompt, "
         "seated before the task OK"
+    )
+
+
+def _long_guide_body():
+    """A normal long guide like the #843 repro (35 numbered rules, about 9,000 characters), with
+    a marker in the LAST rule so a head-first cut is visible."""
+    rules = [
+        f"R{n:02d}. Rule number {n} of the house style: keep this convention in every string, "
+        "in UI labels, in help text and in error messages alike, without exception. Apply it to "
+        "buttons, menus, tabs, tooltips, notifications and emails. Example: one, two, "
+        "three. Not: uno, dos, tres."
+        for n in range(1, 35)
+    ]
+    rules.append("R35. LAST-RULE-MARKER-843: task headings start with an infinitive.")
+    return "# House style\n\n" + "\n\n".join(rules)
+
+
+def test_long_guide_reaches_whole_843():
+    # #843: a normal guide (~9,000 chars) used to reach the model as its first 2,000 chars only.
+    body = _long_guide_body()
+    assert 8000 < len(body) < sg.BODY_CAP, len(body)
+    cust = _mk_customer(org_id=7004)
+    gid = _mk_guide(org_id=7004, customer_id=cust, body=body)
+    pid = _mk_project(customer_id=cust, org_id=7004)
+    p_wf = _run_wf(_mk_wf(), _mk_doc(pid))[0]
+    assert "LAST-RULE-MARKER-843" in p_wf, "workflow prompt carries the whole guide"
+    assert "truncated at" not in p_wf, p_wf[:200]
+    p_mt = _run_mt(_mk_doc(pid))
+    assert p_mt and "LAST-RULE-MARKER-843" in p_mt[0], "plain MT prompt carries the whole guide"
+
+    # #843 follow-up: plain MT marks the run's stable head (the guide) as a cache prefix, so
+    # Claude reads it from cache on every segment after the first. Same head on every segment;
+    # the per-segment source sits after it.
+    doc2 = _mk_doc(pid, sources=("First sentence here.", "Second sentence here."))
+    with Session(engine) as s, _CaptureRC(translate) as cap:
+        list(translate.pretranslate_stream(s, doc2, "es-ES"))
+    assert len(cap.prompts) == 2, cap.prompts
+    heads = []
+    for prompt, kw in zip(cap.prompts, cap.kws, strict=True):
+        n = kw.get("cache_prefix")
+        assert n and 0 < n < len(prompt), (n, len(prompt))
+        head, rest = prompt[:n], prompt[n:]
+        assert "LAST-RULE-MARKER-843" in head and "<style_guide" in head, head[:200]
+        assert "sentence here." in rest and "LAST-RULE-MARKER-843" not in rest, rest
+        heads.append(head)
+    assert heads[0] == heads[1], "every segment shares the same cached head"
+    # No guide, no context, no brief: no cache prefix (the call is unchanged).
+    bare = _mk_project(org_id=7005)
+    with Session(engine) as s, _CaptureRC(translate) as cap:
+        list(translate.pretranslate_stream(s, _mk_doc(bare), "es-ES"))
+    assert cap.kws and all(k.get("cache_prefix") is None for k in cap.kws), cap.kws
+
+    # P0: an llm_agent workflow step marks the same head (injected guide + template up to the
+    # first per-segment placeholder) on every segment.
+    doc3 = _mk_doc(pid, sources=("Third sentence here.", "Fourth sentence here."))
+    with Session(engine) as s, _CaptureRC(orchestrator) as cap:
+        for _ in orchestrator.run_workflow_stream(s, _mk_wf(), doc3, "es-ES"):
+            pass
+    assert len(cap.prompts) == 2, cap.prompts
+    wf_heads = []
+    for prompt, kw in zip(cap.prompts, cap.kws, strict=True):
+        n = kw.get("cache_prefix")
+        assert n and 0 < n < len(prompt), (n, len(prompt), prompt[:300])
+        head, rest = prompt[:n], prompt[n:]
+        assert "LAST-RULE-MARKER-843" in head and "sentence here." in rest, (head[-200:], rest)
+        wf_heads.append(head)
+    assert wf_heads[0] == wf_heads[1], "every workflow segment shares the same cached head"
+    # A template that opens with the text has no head (the call is unchanged).
+    with Session(engine) as s, _CaptureRC(orchestrator) as cap:
+        for _ in orchestrator.run_workflow_stream(
+            s,
+            _mk_wf(prompt_text="{text}\n\nTranslate to {target_locale}."),
+            _mk_doc(bare),
+            "es-ES",
+        ):
+            pass
+    assert cap.kws and all(k.get("cache_prefix") is None for k in cap.kws), cap.kws
+
+    # P0: a segment split into pieces (#683) marks the same head on every piece.
+    from app import config as _cfg
+
+    long_src = " ".join(f"Sentence number {i} of a very long paragraph." for i in range(160))
+    saved_chunk = _cfg.MAX_CHUNK_TOKENS
+    _cfg.MAX_CHUNK_TOKENS = 400
+    try:
+        with Session(engine) as s, _CaptureRC(translate) as cap:
+            list(translate.pretranslate_stream(s, _mk_doc(pid, sources=(long_src,)), "es-ES"))
+    finally:
+        _cfg.MAX_CHUNK_TOKENS = saved_chunk
+    assert len(cap.prompts) >= 2, ("the long segment must go in pieces", len(cap.prompts))
+    piece_heads = set()
+    for prompt, kw in zip(cap.prompts, cap.kws, strict=True):
+        n = kw.get("cache_prefix")
+        assert n and "LAST-RULE-MARKER-843" in prompt[:n], (n, prompt[:200])
+        assert "Sentence number" in prompt[n:] and "Sentence number" not in prompt[:n]
+        piece_heads.add(prompt[:n])
+    assert len(piece_heads) == 1, "every piece shares the same cached head"
+    with Session(engine) as s:
+        d = sg.to_dict(s, s.get(StyleGuide, gid))
+    assert d["prompt_cap"] == sg.BODY_CAP and d["prompt_truncated"] is False, d
+    # Whole for a cloud engine; the only note is that a local engine gets its first 7,000.
+    assert "local engine" in d.get("warning", "") and "raise" not in d["warning"], d
+
+    # Over the budget (an admin lowers it): cut head-first, and every surface says so.
+    settings.set_many({"style_guide_body_cap": "2000"})
+    try:
+        assert sg.body_cap() == 2000
+        with Session(engine) as s:
+            d = sg.to_dict(s, s.get(StyleGuide, gid))
+        assert d["prompt_truncated"] is True and "first 2000" in d["warning"], d
+        doc = _mk_doc(pid)
+        with Session(engine) as s, _CaptureRC(translate) as cap:
+            events = list(translate.pretranslate_stream(s, doc, "es-ES"))
+        assert "LAST-RULE-MARKER-843" not in cap.prompts[0], "the budget still applies"
+        summary = [e for e in events if e.get("type") == "summary"][-1]
+        note = summary.get("style_guide_truncated")
+        assert note and note["sent_chars"] == 2000 and note["chars"] > 8000, summary
+    finally:
+        settings.set_many({"style_guide_body_cap": str(sg.BODY_CAP)})
+
+    # A guide that fits leaves no note in the job result (other results unchanged).
+    with Session(engine) as s:
+        events = list(translate.pretranslate_stream(s, _mk_doc(pid), "es-ES"))
+    summary = [e for e in events if e.get("type") == "summary"][-1]
+    assert "style_guide_truncated" not in summary, summary
+
+    # The setting is refused at the door (validate_values, used by web, CLI, /api and MCP)
+    # outside 2,000..100,000 or when not a whole number; blank means the default.
+    for bad in ("1999", "100001", "abc", "16000.5", "-5"):
+        try:
+            settings.validate_values({"style_guide_body_cap": bad})
+        except settings.InvalidSettingValue:
+            continue
+        raise AssertionError(f"style_guide_body_cap={bad!r} must be refused")
+    for good in ("2000", "16000", "100000", ""):
+        settings.validate_values({"style_guide_body_cap": good})
+    settings.set_many({"style_guide_body_cap": ""})
+    assert sg.body_cap() == sg.BODY_CAP, "blank reads as the default"
+    settings.set_many({"style_guide_body_cap": str(sg.BODY_CAP)})
+    print(
+        "  #843: a 9,000-char guide reaches workflow + MT prompts whole; over the budget it is "
+        "cut and the guide summary and job result say so; the budget setting is validated OK"
+    )
+
+
+def test_local_engine_cap():
+    # A local engine gets its own, smaller guide budget (style_guide_body_cap_local, default
+    # 7,000): the guide-size test found a local model (Gemma 4 26B-A4B) follows a guide at 99 % up
+    # to about 7,000 characters and slips above it, while Claude holds to 16,000.
+    from app.services import engines
+    from app.services.providers import ProviderSpec
+
+    assert sg.BODY_CAP_LOCAL == 7000
+    assert sg.body_cap() == sg.BODY_CAP and sg.body_cap("claude") == sg.BODY_CAP
+    assert sg.body_cap("local") == sg.BODY_CAP_LOCAL
+    for cloud in ("openai", "gemini", "mock", "engine:999999", "", None):
+        assert not sg.is_local_engine(cloud), cloud
+    oc = engines.create_profile(
+        f"sg-local-oc-{_seq()}",
+        "openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+    )
+    assert sg.is_local_engine(f"engine:{oc.id}") and sg.body_cap(f"engine:{oc.id}") == 7000
+    assert sg.cap_for_providers(["claude", "local"]) == 7000
+    assert sg.cap_for_providers(["claude", "openai"]) == sg.BODY_CAP
+    assert sg.cap_for_providers([]) == sg.BODY_CAP
+
+    body = _long_guide_body()  # about 9,000 characters, marker in the last rule
+    assert sg.BODY_CAP_LOCAL < len(body) < sg.BODY_CAP, len(body)
+    cust = _mk_customer(org_id=7006)
+    gid = _mk_guide(org_id=7006, customer_id=cust, body=body)
+    pid = _mk_project(customer_id=cust, org_id=7006)
+
+    # Workflows: a Claude-only workflow gets the guide whole; a local one, a local engine
+    # profile, and a mixed workflow (any AI step on a local engine) get the first 7,000.
+    p = _run_wf(_mk_wf(), _mk_doc(pid))[0]
+    assert "LAST-RULE-MARKER-843" in p and "truncated at" not in p, "claude: whole guide"
+    for provs in (("local",), (f"engine:{oc.id}",), ("claude", "local")):
+        p = _run_wf(_mk_wf(providers=provs), _mk_doc(pid))[0]
+        assert "LAST-RULE-MARKER-843" not in p, (provs, "a local reader gets the local budget")
+        assert "truncated at 7000 chars" in p, (provs, p[:200])
+
+    # Plain MT on a local engine: cut at 7,000, and the job result says so with the local cap.
+    with Session(engine) as s, _CaptureRC(translate) as cap:
+        events = list(
+            translate.pretranslate_stream(s, _mk_doc(pid), "es-ES", spec=ProviderSpec("local"))
+        )
+    assert "LAST-RULE-MARKER-843" not in cap.prompts[0] and "truncated at 7000" in cap.prompts[0]
+    note = [e for e in events if e.get("type") == "summary"][-1].get("style_guide_truncated")
+    assert note and note["sent_chars"] == 7000, note
+    # The same guide on Claude is whole and leaves no note.
+    with Session(engine) as s, _CaptureRC(translate) as cap:
+        events = list(
+            translate.pretranslate_stream(s, _mk_doc(pid), "es-ES", spec=ProviderSpec("claude"))
+        )
+    assert "LAST-RULE-MARKER-843" in cap.prompts[0]
+    assert "style_guide_truncated" not in [e for e in events if e.get("type") == "summary"][-1]
+
+    # The guide summary warns that a local engine gets only the first 7,000.
+    with Session(engine) as s:
+        d = sg.to_dict(s, s.get(StyleGuide, gid))
+    assert d["prompt_truncated"] is False and d["prompt_truncated_local"] is True, d
+    assert d["prompt_cap_local"] == 7000 and "local engine" in d["warning"], d
+
+    # The setting is validated like style_guide_body_cap, and an admin can move it.
+    for bad in ("1999", "100001", "abc", "7000.5"):
+        try:
+            settings.validate_values({"style_guide_body_cap_local": bad})
+        except settings.InvalidSettingValue:
+            continue
+        raise AssertionError(f"style_guide_body_cap_local={bad!r} must be refused")
+    settings.set_many({"style_guide_body_cap_local": "10000"})
+    try:
+        assert sg.body_cap("local") == 10000
+        p = _run_wf(_mk_wf(providers=("local",)), _mk_doc(pid))[0]
+        assert "LAST-RULE-MARKER-843" in p, "a raised local budget sends the whole guide"
+    finally:
+        settings.set_many({"style_guide_body_cap_local": ""})
+    assert sg.body_cap("local") == sg.BODY_CAP_LOCAL, "blank reads as the default"
+    print(
+        "  local cap: a 9,000-char guide reaches Claude whole and local engines (built-in, "
+        "openai_compatible profile, mixed workflow, plain MT) as their first 7,000; summary, job "
+        "result and setting OK"
     )
 
 
@@ -658,6 +899,8 @@ def main():
     test_resolution_pair_and_approved_and_tiebreak()
     test_injection_byte_identical_regression()
     test_injection_end_to_end()
+    test_long_guide_reaches_whole_843()
+    test_local_engine_cap()
     test_injection_respects_redact_ordering()
     test_archived_customer_refusal()
     test_api_crud_rbac_and_lifecycle()

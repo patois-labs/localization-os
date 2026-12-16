@@ -150,7 +150,7 @@ def mcp_read(http, planner):
             if not planner:
                 assert result == b"first\nsecond\n"
             else:
-                assert "source_bytes" in str(result) and "source_lines" in str(result)
+                assert "source_bytes" in str(result)  # #1020: size only, never read
 
 
 def service_scopes(aid, bid, cid):

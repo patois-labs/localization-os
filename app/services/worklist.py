@@ -209,7 +209,9 @@ def _review_items(session: Session, me: str, allowed) -> list[dict]:
 
 
 # --- section 2: queries waiting on me / my answered ones (§8.2) -------------- #
-def _query_items(session: Session, me: str, allowed) -> list[dict]:
+def _query_items(
+    session: Session, me: str, allowed, *, user=None, trusted_operator=False
+) -> list[dict]:
     """Query threads assigned to me (open/answered) OR my OWN answered ones (§8.2).
 
     KILL SWITCH (§5.2): the WHOLE section disappears when queries_enabled is off, while
@@ -251,6 +253,9 @@ def _query_items(session: Session, me: str, allowed) -> list[dict]:
         )
         if clause is not None:
             stmt = stmt.where(clause)
+        from app.services.query_threads import visible_key_threads
+
+        stmt = visible_key_threads(stmt, user, trusted_operator)
         for tid, subject, pid, doc_id, loc, status, updated, assignee, author in session.exec(  # noqa: B007
             stmt
         ).all():
@@ -438,7 +443,7 @@ def my_work(
     if "review" in sections:
         items += _review_items(session, me, allowed)
     if "query" in sections:
-        items += _query_items(session, me, allowed)
+        items += _query_items(session, me, allowed, user=user, trusted_operator=trusted_operator)
     if "quality" in sections:  # noqa: SIM102
         # Quality is reviewer+ only (§8.2). The trusted console is root => shown; a
         # translator does not see the section at all (test 30).
@@ -517,5 +522,7 @@ def my_open_query_count(session: Session, user) -> int:
         )
         if clause is not None:
             stmt = stmt.where(clause)
-        total += int(session.exec(stmt).one())
+        from app.services.query_threads import visible_key_threads
+
+        total += int(session.exec(visible_key_threads(stmt, user)).one())
     return total
