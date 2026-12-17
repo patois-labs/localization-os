@@ -1,5 +1,8 @@
 # Localization OS
 
+Upgrading an existing install: read [UPGRADING.md](UPGRADING.md) first. It is the one ordered upgrade
+checklist (versions, install type, backup, migrations, health checks, rollback, per-release steps).
+
 Connector access: credentialed Drupal API prefixes and enabling Jira comment translation
 require an admin. Restricted Jira comments and Service Management internal notes are skipped.
 Changing a Zendesk email requires a replacement API token. Non-admin scope lists must be text,
@@ -865,6 +868,8 @@ segments are collapsed by default.
   SemIf on a GPU box, on the same PC or over Tailscale, Kev notes, auto-fix, troubleshooting.
 - [Deployment](docs/DEPLOY.md); the generic hosted-instance kit is in
   [deploy/aws-hosted](deploy/aws-hosted/README.md).
+- [Upgrading (start here)](UPGRADING.md): the ordered checklist for every upgrade; then apply each release's
+  steps below in version order, never skipping one.
 - [Upgrading to 1.4](docs/releases/1.4.0.md): the tool registry (one declaration per MCP tool, JSON tool files),
   a style guide budget per engine, broad security hardening, base image updates and four additive migrations.
 - [Upgrading to 1.3.1](docs/releases/1.3.1.md): opentelemetry-api 1.45.2 (security update); no migration.

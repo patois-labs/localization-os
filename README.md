@@ -8,6 +8,9 @@ its original format.
 It runs on your own machine or server, on cloud AI engines or fully local models, and nothing leaves your network
 unless you tell it to.
 
+**Upgrading an existing install: read [UPGRADING.md](UPGRADING.md) first.** It is the one ordered checklist,
+written so a person or a coding agent can follow it step by step.
+
 - **License:** Apache 2.0 ([LICENSE](LICENSE)). Documentation is CC BY 4.0 ([docs/LICENSE.md](docs/LICENSE.md)).
 - **Maintainer:** [Patois Labs, LLC](https://patoislabs.com). See [GOVERNANCE.md](GOVERNANCE.md) and our
   [stewardship promise](STEWARDSHIP.md).
